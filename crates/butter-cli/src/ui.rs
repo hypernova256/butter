@@ -1,6 +1,7 @@
 //! Helpers shared by commands: opening the repository and formatting output.
 
 use std::env;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use butter_core::Repo;
@@ -16,11 +17,31 @@ pub fn stdout() -> std::io::BufWriter<std::io::StdoutLock<'static>> {
     std::io::BufWriter::new(std::io::stdout().lock())
 }
 
-/// Opens the repository containing the current directory and snapshots the
+/// Options that apply to every command.
+#[derive(clap::Args)]
+pub struct Global {
+    /// Use the repository containing this directory instead of the current
+    /// one.
+    #[arg(short = 'R', long, global = true, value_name = "PATH")]
+    pub repository: Option<PathBuf>,
+}
+
+impl Global {
+    /// The directory the command works in.
+    pub fn dir(&self) -> Result<PathBuf> {
+        let cwd = env::current_dir()?;
+        Ok(match &self.repository {
+            Some(path) => cwd.join(path),
+            None => cwd,
+        })
+    }
+}
+
+/// Opens the repository containing the working directory and snapshots the
 /// working copy, so every command sees the latest files.
-pub fn open_repo() -> Result<Repo> {
-    let cwd = env::current_dir()?;
-    let mut repo = Repo::open(&cwd, global_config_path().as_deref(), &mut || {
+pub fn open_repo(global: &Global) -> Result<Repo> {
+    let dir = global.dir()?;
+    let mut repo = Repo::open(&dir, global_config_path().as_deref(), &mut || {
         eprintln!("Waiting for another butter command to finish...");
     })?;
     let result = snapshot(&mut repo)?;

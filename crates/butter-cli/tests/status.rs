@@ -44,3 +44,20 @@ fn commands_outside_a_repository_fail() {
     let error = repo.butter_fails(&["status"]);
     assert!(error.contains("no butter repository"), "{error}");
 }
+
+#[test]
+fn repository_option_selects_another_directory() {
+    let repo = TestRepo::empty();
+    let elsewhere = repo.root.parent().unwrap().join("other");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let other = elsewhere.to_str().unwrap();
+
+    repo.butter(&["-R", other, "init"]);
+    std::fs::write(elsewhere.join("file"), "x").unwrap();
+    let status = repo.butter(&["status", "-R", other]);
+    assert!(
+        status.starts_with("Working copy changes:\nA file\n"),
+        "{status}"
+    );
+    assert!(!repo.exists(".butter"));
+}

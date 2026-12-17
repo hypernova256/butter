@@ -44,6 +44,9 @@ Every command first records the files on disk in the working-copy commit,
 | `butter op log [-n N]` | Show the operation log |
 | `butter undo` | Undo the latest operation; repeat to go further back |
 
+Every command takes `-R PATH` to work on the repository containing `PATH`
+instead of the current directory.
+
 A revision is `@`, `root`, or a prefix of a change ID (letters `k` to `z`) or
 commit ID (hex). Add `-` for its parent, so `@-` is the working copy's parent.
 
@@ -68,7 +71,7 @@ from any directory in the checkout:
 | --- | --- |
 | `nix run . -- ARGS` | Build and run the packaged `butter` |
 | `nix build` | Build the package into `./result` and run its tests |
-| `nix run .#dev -- ARGS` | Build `butter` from source and run it in the current directory |
+| `nix run .#dev -- ARGS` | Build `butter` from source and run it; use `-R PATH` to point it at a test repository |
 | `nix run .#build -- ARGS` | `cargo build --release` |
 | `nix run .#test -- ARGS` | `cargo test`, passing extra arguments such as a test filter |
 | `nix run .#lint` | Clippy with warnings as errors |

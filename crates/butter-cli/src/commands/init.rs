@@ -1,9 +1,10 @@
-use std::env;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use butter_core::Repo;
 use butter_core::config::global_config_path;
+
+use crate::ui;
 
 /// Create a repository.
 #[derive(clap::Args)]
@@ -12,10 +13,11 @@ pub struct Args {
     path: Option<PathBuf>,
 }
 
-pub fn run(args: Args) -> Result<()> {
+pub fn run(global: &ui::Global, args: Args) -> Result<()> {
+    let dir = global.dir()?;
     let path = match args.path {
-        Some(path) => path,
-        None => env::current_dir()?,
+        Some(path) => dir.join(path),
+        None => dir,
     };
     std::fs::create_dir_all(&path)?;
     let path = path.canonicalize()?;

@@ -11,8 +11,8 @@ pub struct Args {
     message: String,
 }
 
-pub fn run(args: Args) -> Result<()> {
-    let mut repo = ui::open_repo()?;
+pub fn run(global: &ui::Global, args: Args) -> Result<()> {
+    let mut repo = ui::open_repo(global)?;
     let commit_id = new_commit(&mut repo, args.message)?;
     println!(
         "Working copy  (@) : {}",

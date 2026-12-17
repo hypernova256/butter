@@ -25,8 +25,8 @@ pub struct Args {
 /// Bytes scanned for a NUL to decide whether a file is binary, as Git does.
 const BINARY_CHECK_LEN: usize = 8000;
 
-pub fn run(args: Args) -> Result<()> {
-    let repo = ui::open_repo()?;
+pub fn run(global: &ui::Global, args: Args) -> Result<()> {
+    let repo = ui::open_repo(global)?;
     let id = resolve(&repo, &args.revision)?;
     let commit = repo.read_commit(&id)?;
     let parent_tree = match commit.parents.first() {

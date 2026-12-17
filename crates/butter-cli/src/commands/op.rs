@@ -22,14 +22,14 @@ enum Command {
     },
 }
 
-pub fn run(args: Args) -> Result<()> {
+pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     match args.command {
-        Command::Log { limit } => log(limit),
+        Command::Log { limit } => log(global, limit),
     }
 }
 
-fn log(limit: Option<usize>) -> Result<()> {
-    let repo = ui::open_repo()?;
+fn log(global: &ui::Global, limit: Option<usize>) -> Result<()> {
+    let repo = ui::open_repo(global)?;
     let operations = butter_core::operation::log(&repo)?;
     let mut out = ui::stdout();
     for (index, (id, operation)) in operations

@@ -9,6 +9,9 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(name = "butter", version)]
 struct Cli {
+    #[command(flatten)]
+    global: ui::Global,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -28,14 +31,14 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Describe(args) => commands::describe::run(args),
-        Command::Diff(args) => commands::diff::run(args),
-        Command::Init(args) => commands::init::run(args),
-        Command::Log(args) => commands::log::run(args),
-        Command::New(args) => commands::new::run(args),
-        Command::Op(args) => commands::op::run(args),
-        Command::Status(args) => commands::status::run(args),
-        Command::Undo(args) => commands::undo::run(args),
+        Command::Describe(args) => commands::describe::run(&cli.global, args),
+        Command::Diff(args) => commands::diff::run(&cli.global, args),
+        Command::Init(args) => commands::init::run(&cli.global, args),
+        Command::Log(args) => commands::log::run(&cli.global, args),
+        Command::New(args) => commands::new::run(&cli.global, args),
+        Command::Op(args) => commands::op::run(&cli.global, args),
+        Command::Status(args) => commands::status::run(&cli.global, args),
+        Command::Undo(args) => commands::undo::run(&cli.global, args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

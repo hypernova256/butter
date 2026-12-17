@@ -16,8 +16,8 @@ pub struct Args {
     message: String,
 }
 
-pub fn run(args: Args) -> Result<()> {
-    let mut repo = ui::open_repo()?;
+pub fn run(global: &ui::Global, args: Args) -> Result<()> {
+    let mut repo = ui::open_repo(global)?;
     let id = resolve(&repo, &args.revision)?;
     let new_id = describe(&mut repo, id, args.message)?;
     if new_id == id {

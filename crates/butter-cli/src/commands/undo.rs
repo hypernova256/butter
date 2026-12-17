@@ -7,8 +7,8 @@ use crate::ui;
 #[derive(clap::Args)]
 pub struct Args {}
 
-pub fn run(_args: Args) -> Result<()> {
-    let mut repo = ui::open_repo()?;
+pub fn run(global: &ui::Global, _args: Args) -> Result<()> {
+    let mut repo = ui::open_repo(global)?;
     let undone = undo(&mut repo)?;
     let operation: butter_store::Operation = repo.store().read(&undone)?;
     println!(
