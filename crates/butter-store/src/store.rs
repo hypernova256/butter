@@ -17,7 +17,6 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-#[cfg(not(target_os = "linux"))]
 use crate::durable::sync_dir;
 use crate::durable::{random_suffix, sync_files};
 use crate::encoding::DecodeError;
@@ -27,6 +26,10 @@ use crate::object::{ObjectKind, StoredObject};
 /// zstd's fastest level. Snapshots hash and store every changed file, so
 /// speed matters more than size here.
 const COMPRESSION_LEVEL: i32 = 1;
+
+/// Flushing this many objects or fewer syncs each one, rather than the whole
+/// filesystem.
+const FEW_OBJECTS: usize = 64;
 
 /// The largest blob the store accepts.
 pub const MAX_BLOB_SIZE: u64 = 4 << 30;
@@ -434,11 +437,22 @@ impl Store {
     }
 
     fn move_into_place(&self, staged: &[(ObjectId, PathBuf)]) -> Result<()> {
-        sync_files(
-            &self.objects_dir,
-            staged.iter().map(|(_, tmp)| tmp.as_path()),
-        )
-        .map_err(io_error("syncing new objects"))?;
+        // A filesystem-wide sync flushes other processes' writes too, so
+        // it's only worth it for many objects. A few get synced one by one.
+        let few = staged.len() <= FEW_OBJECTS;
+        if few {
+            for (_, tmp) in staged {
+                fs::File::open(tmp)
+                    .and_then(|file| file.sync_all())
+                    .map_err(io_error("syncing new objects"))?;
+            }
+        } else {
+            sync_files(
+                &self.objects_dir,
+                staged.iter().map(|(_, tmp)| tmp.as_path()),
+            )
+            .map_err(io_error("syncing new objects"))?;
+        }
 
         let mut touched_dirs = Vec::new();
         for (id, tmp) in staged {
@@ -455,15 +469,13 @@ impl Store {
 
         touched_dirs.sort();
         touched_dirs.dedup();
-        #[cfg(target_os = "linux")]
-        {
+        if few || !cfg!(target_os = "linux") {
+            for dir in &touched_dirs {
+                sync_dir(dir).map_err(io_error(format!("syncing {}", dir.display())))?;
+            }
+        } else {
             // One syncfs covers every directory on the filesystem.
-            let _ = &touched_dirs;
             sync_files(&self.objects_dir, []).map_err(io_error("syncing the object store"))?;
-        }
-        #[cfg(not(target_os = "linux"))]
-        for dir in &touched_dirs {
-            sync_dir(dir).map_err(io_error(format!("syncing {}", dir.display())))?;
         }
         Ok(())
     }

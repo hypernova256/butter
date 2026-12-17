@@ -392,6 +392,9 @@ impl Repo {
         revert: Option<Revert>,
         edit: impl FnOnce(&mut View) -> Result<()>,
     ) -> Result<ObjectId> {
+        // Make the commits, trees, and files this operation refers to durable
+        // before taking the lock, so other workspaces don't wait on it.
+        self.store.flush()?;
         let _lock = lock_file(&self.repo_dir.join(OP_LOCK_FILE), &mut || {})?;
         self.reload()?;
         let mut view = self.view.clone();
