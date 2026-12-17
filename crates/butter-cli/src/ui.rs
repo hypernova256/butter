@@ -63,6 +63,13 @@ pub fn open_repo(global: &Global) -> Result<Repo> {
     if !result.watched {
         crate::commands::watch::start_if_wanted(&repo);
     }
+    if let Some(kept) = result.kept_edits {
+        eprintln!(
+            "warning: an earlier command stopped before updating the files, and they were \
+             edited since; the edits are kept in {}, and the files now match the working copy",
+            commit_line(&repo, &kept)?
+        );
+    }
     if let Some(error) = result.timeline_error {
         eprintln!("warning: couldn't update the timeline: {error}");
     }

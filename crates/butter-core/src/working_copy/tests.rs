@@ -791,3 +791,102 @@ fn finishes_an_interrupted_redo() {
         "v2 is longer"
     );
 }
+
+#[test]
+fn edits_made_after_an_interrupted_undo_are_kept_and_the_undo_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, "file", "v1");
+    snapshot(&mut repo).unwrap();
+    let before = repo.view().clone();
+    let undone_tree = repo
+        .read_commit(&repo.working_copy_commit_id().unwrap())
+        .unwrap()
+        .tree;
+    write(root, "file", "v2 is longer");
+    snapshot(&mut repo).unwrap();
+    let edited_on = repo.working_copy_commit_id().unwrap();
+
+    // Record the undo, but "crash" before updating the files; then someone
+    // edits them.
+    repo.transact("undo operation x", None, |view| {
+        *view = before;
+        Ok(())
+    })
+    .unwrap();
+    write(root, "file", "v2, edited after the crash");
+
+    let result = snapshot(&mut repo).unwrap();
+    // The undo is finished.
+    assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "v1");
+    let working_copy = repo
+        .read_commit(&repo.working_copy_commit_id().unwrap())
+        .unwrap();
+    assert_eq!(working_copy.tree, undone_tree);
+    // The edits are kept, on the commit they were made on.
+    let kept = result.kept_edits.expect("the edits were kept");
+    let kept_commit = repo.read_commit(&kept).unwrap();
+    assert_eq!(kept_commit.parents, [edited_on]);
+    let contents = crate::tree::flatten(repo.store(), &kept_commit.tree).unwrap();
+    let file = repo
+        .store()
+        .read_blob(&contents[b"file".as_slice()].id)
+        .unwrap();
+    assert_eq!(file, b"v2, edited after the crash");
+    assert!(repo.view().heads.contains(&kept));
+    let events = timeline::events(&repo, &kept_commit.change_id).unwrap();
+    assert!(matches!(
+        events[..],
+        [butter_store::Event {
+            kind: butter_store::EventKind::Edit { .. },
+            ..
+        }]
+    ));
+
+    // Nothing more to do next time.
+    let again = snapshot(&mut repo).unwrap();
+    assert!(again.operation.is_none() && again.kept_edits.is_none());
+}
+
+#[test]
+fn edits_made_after_an_interrupted_operation_that_kept_the_files_go_on_its_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, "file", "v1");
+    snapshot(&mut repo).unwrap();
+
+    // A describe, stopped before recording that the files belong to the
+    // described commit; then someone edits them.
+    let old = repo.working_copy_commit_id().unwrap();
+    let described = repo
+        .store()
+        .write(&Commit {
+            description: "described".to_owned(),
+            ..repo.read_commit(&old).unwrap()
+        })
+        .unwrap();
+    repo.transact("describe", None, |view| {
+        move_workspace(view, "default", old, described)
+    })
+    .unwrap();
+    write(root, "file", "v2 is longer");
+
+    let result = snapshot(&mut repo).unwrap();
+    assert!(result.kept_edits.is_none());
+    assert_eq!(
+        fs::read_to_string(root.join("file")).unwrap(),
+        "v2 is longer"
+    );
+    let working_copy = repo
+        .read_commit(&repo.working_copy_commit_id().unwrap())
+        .unwrap();
+    assert_eq!(working_copy.description, "described");
+    let contents = crate::tree::flatten(repo.store(), &working_copy.tree).unwrap();
+    let file = repo
+        .store()
+        .read_blob(&contents[b"file".as_slice()].id)
+        .unwrap();
+    assert_eq!(file, b"v2 is longer");
+}

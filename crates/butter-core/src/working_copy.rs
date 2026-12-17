@@ -29,6 +29,9 @@ pub struct Snapshot {
     /// Whether a filesystem watcher answered, so the snapshot could skip
     /// what it said didn't change.
     pub watched: bool,
+    /// A commit holding edits made to the files after an operation that
+    /// would change them stopped partway, before it changed them.
+    pub kept_edits: Option<ObjectId>,
 }
 
 /// Events to record in the working-copy change's timeline along with a
@@ -157,8 +160,44 @@ fn snapshot_watched(
         skipped: changes.skipped,
         timeline_error: record_events(repo, &events),
         watched: false,
+        kept_edits: None,
     })
 }
+
+/// Records `tree`, the files as edited after an operation stopped before
+/// updating them, as a new commit on `parent`, the commit they were made
+/// on, with the edit in its timeline. Returns the operation and the commit.
+fn keep_edits(
+    repo: &mut Repo,
+    parent: ObjectId,
+    parent_tree: ObjectId,
+    tree: ObjectId,
+    editor: Actor,
+) -> Result<(ObjectId, ObjectId)> {
+    let signature = repo.signature();
+    let commit = Commit {
+        tree,
+        parents: vec![parent],
+        change_id: butter_store::ChangeId::random(),
+        author: signature.clone(),
+        committer: signature,
+        description: String::new(),
+    };
+    let commit_id = repo.store().write(&commit)?;
+    let operation = repo.transact(KEEP_EDITS_OPERATION, None, |view| {
+        view.heads.remove(&parent);
+        view.heads.insert(commit_id);
+        Ok(())
+    })?;
+    let edit = timeline::edit_event(editor, parent_tree, tree);
+    // The commit and operation are what keep the edits; a timeline problem
+    // costs only its entry.
+    let _ = timeline::record(repo, &commit.change_id, &[edit]);
+    Ok((operation, commit_id))
+}
+
+/// What the operation keeping edits made while another stopped is called.
+const KEEP_EDITS_OPERATION: &str = "keep edits made while an operation was unfinished";
 
 /// What every snapshot's operation is called. Recovery tells a snapshot
 /// whose working-copy state wasn't saved by it.
@@ -236,9 +275,26 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
     let previous_tree = state.tree_id;
     let scan = scan::scan(repo.store(), repo.root(), state, rebuild)?;
 
-    if previous_commit != commit_id && scan.tree_id == previous_tree {
+    let edited = scan.tree_id != previous_tree;
+    let unfinished = previous_commit != commit_id
+        && (!edited || repo.read_commit(&commit_id)?.tree != previous_tree);
+    if unfinished {
         // An operation changed the working-copy commit, but butter stopped
-        // before updating the files. Finish updating them.
+        // before updating the files. Finish updating them. Edits made since
+        // would be overwritten, or else recorded on a commit meant to have
+        // other files, such as an undo's: they go in a commit of their own,
+        // on the one they were made on.
+        let kept = if edited {
+            Some(keep_edits(
+                repo,
+                previous_commit,
+                previous_tree,
+                scan.tree_id,
+                recording.editor.clone(),
+            )?)
+        } else {
+            None
+        };
         State {
             commit_id: previous_commit,
             tree_id: scan.tree_id,
@@ -253,10 +309,11 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
             .chain(recording.after_edit)
             .collect();
         return Ok(Snapshot {
-            operation: None,
+            operation: kept.map(|(operation, _)| operation),
             skipped: scan.skipped,
             timeline_error: record_events(repo, &events),
             watched: false,
+            kept_edits: kept.map(|(_, commit)| commit),
         });
     }
 
@@ -285,6 +342,7 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
         skipped: scan.skipped,
         timeline_error: record_events(repo, &events),
         watched: false,
+        kept_edits: None,
     })
 }
 
