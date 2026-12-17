@@ -404,9 +404,23 @@ The scanner runs on every push, so it has to be fast. Like gitleaks, it checks
 for each rule's keywords with Aho-Corasick before running any regex, and it
 compiles the rules into one multi-pattern matcher with `regex-automata`.
 
-Teams add rules or turn off default ones in the project's `.butter.toml`,
-using the same gitleaks format, so existing gitleaks configs work. The toasty.sh server can run Betterleaks on
-pushed timelines as a second check.
+Teams add rules in the project's `.butter.toml`, in the gitleaks format, so
+existing gitleaks rules work:
+
+```toml
+[[secrets.rules]]
+id = "acme-token"
+regex = 'acme_[a-z0-9]{12}'
+keywords = ["acme_"]
+```
+
+Rules from every config file add up. Turning default rules off
+(`[secrets] disabled = ["rule-id"]`) and allowlists (`[[secrets.allowlists]]`)
+only work in the global config: a shared file, or an agent editing one,
+could otherwise hide a real secret, while an extra rule can only redact
+more. A rule whose regex doesn't compile is skipped, and `butter timeline`
+says so. The toasty.sh server can run Betterleaks on pushed timelines as a
+second check.
 
 Butter never sends a finding to an outside service to check whether it is a
 live credential.
@@ -574,7 +588,8 @@ fixed before sync brings in other people's trees.
    filesystem watcher moves to after review.
 4. **Review.** In progress. Done: signed review attestations, the root-owned
    trust root, platform keychains, trust grants, and secret scanning with
-   auto-redaction in `butter timeline`. Left: custom rules in `.butter.toml`,
+   auto-redaction in `butter timeline`, custom secret rules, and signing with
+   the system password. Left:
    redaction by reviewers, and dropping reviewed timelines, which waits for
    sync so the host keeps the copy.
 5. **Sync.** Pushing to and fetching from butter hosts such as toasty.sh over
