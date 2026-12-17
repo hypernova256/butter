@@ -328,14 +328,21 @@ mod tests {
         Undo,
         Redo,
         KeepEdits,
+        /// An undo (or a redo, if `redo`) of any earlier operation, as a
+        /// damaged or hostile log could hold.
+        Stray {
+            pick: usize,
+            redo: bool,
+        },
     }
 
     fn action() -> impl Strategy<Value = (bool, Action)> {
         let action = prop_oneof![
-            Just(Action::Work),
-            Just(Action::Undo),
-            Just(Action::Redo),
-            Just(Action::KeepEdits),
+            4 => Just(Action::Work),
+            4 => Just(Action::Undo),
+            4 => Just(Action::Redo),
+            1 => Just(Action::KeepEdits),
+            1 => (any::<usize>(), any::<bool>()).prop_map(|(pick, redo)| Action::Stray { pick, redo }),
         ];
         (any::<bool>(), action)
     }
@@ -371,39 +378,55 @@ mod tests {
         (undo, redo)
     }
 
+    fn assert_walks_match(log: &[(ObjectId, Operation)]) -> std::result::Result<(), TestCaseError> {
+        for workspace in ["default", "agent"] {
+            let (undo, redo) = targets(log, workspace);
+            let (undoable, redoable) = replay(log, workspace);
+            prop_assert_eq!(undo, undoable.last().copied(), "undo in {}", workspace);
+            prop_assert_eq!(redo, redoable.last().copied(), "redo in {}", workspace);
+        }
+        Ok(())
+    }
+
     proptest! {
         /// Two workspaces work, undo, and redo in any order, and the walks
         /// always find the same targets as a full replay.
         #[test]
         fn walks_match_a_full_replay(actions in proptest::collection::vec(action(), 0..60)) {
-            let root = operation(ObjectId::ROOT, "default", "initialize repository", None);
-            let mut log = vec![(ObjectId::from_bytes([0xff; ObjectId::LEN]), Operation { parents: Vec::new(), ..root })];
+            let first = Operation {
+                parents: Vec::new(),
+                ..operation(ObjectId::ROOT, "default", "initialize repository", None)
+            };
+            let mut log = vec![(ObjectId::from_bytes([0xff; ObjectId::LEN]), first)];
             for (index, (other, action)) in actions.into_iter().enumerate() {
+                assert_walks_match(&log)?;
                 let workspace = if other { "agent" } else { "default" };
                 let (undo, redo) = targets(&log, workspace);
-                let (undoable, redoable) = replay(&log, workspace);
-                prop_assert_eq!(undo, undoable.last().copied());
-                prop_assert_eq!(redo, redoable.last().copied());
-
-                let parent = log[0].0;
-                let next = match action {
-                    Action::Work => operation(parent, workspace, "work", None),
+                let revert = match action {
+                    Action::Work | Action::KeepEdits => None,
                     Action::Undo => match undo {
-                        Some(target) => operation(parent, workspace, "undo", Some(Revert::Undo(target))),
+                        Some(target) => Some(Revert::Undo(target)),
                         None => continue,
                     },
                     Action::Redo => match redo {
-                        Some(target) => operation(parent, workspace, "redo", Some(Revert::Redo(target))),
+                        Some(target) => Some(Revert::Redo(target)),
                         None => continue,
                     },
-                    Action::KeepEdits => {
-                        operation(parent, workspace, working_copy::KEEP_EDITS_OPERATION, None)
+                    Action::Stray { pick, redo } => {
+                        let target = log[pick % log.len()].0;
+                        Some(if redo { Revert::Redo(target) } else { Revert::Undo(target) })
                     }
+                };
+                let description = match action {
+                    Action::KeepEdits => working_copy::KEEP_EDITS_OPERATION,
+                    _ => "work",
                 };
                 let mut id = [0; ObjectId::LEN];
                 id[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                let next = operation(log[0].0, workspace, description, revert);
                 log.insert(0, (ObjectId::from_bytes(id), next));
             }
+            assert_walks_match(&log)?;
         }
     }
 }
