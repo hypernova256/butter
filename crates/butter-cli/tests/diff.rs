@@ -78,7 +78,6 @@ fn a_diff_waiting_on_its_reader_lets_other_commands_run() {
     let mut diff = repo
         .std_command(&["diff"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
         .unwrap();
     // Once it prints, it's done with the workspace.
@@ -87,7 +86,7 @@ fn a_diff_waiting_on_its_reader_lets_other_commands_run() {
         .as_mut()
         .unwrap()
         .read_exact(&mut first)
-        .unwrap();
+        .expect("diff printed nothing; see its errors above");
 
     let mut status = repo
         .std_command(&["status"])

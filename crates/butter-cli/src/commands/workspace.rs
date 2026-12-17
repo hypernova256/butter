@@ -116,7 +116,7 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
 }
 
 fn list(global: &ui::Global) -> Result<()> {
-    let repo = ui::open_repo(global)?;
+    let repo = ui::open_repo_to_read(global)?;
     let mut out = ui::stdout();
     for (name, entry) in &repo.view().workspaces {
         let marker = if name == repo.workspace_name() {
