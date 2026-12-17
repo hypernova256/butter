@@ -64,10 +64,15 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     // Don't hold the workspace while waiting for a touch.
     drop(repo);
 
-    eprintln!("{} the review of exactly these changes.", signer.prompt());
+    eprintln!(
+        "{} the review of exactly these changes: change {}, commit {}.",
+        signer.prompt(),
+        payload.change.to_letters(),
+        payload.commit.to_hex()
+    );
     let signature = signer.sign(
         NAMESPACE,
-        &[&payload.change.to_letters()],
+        &[&payload.change.to_letters(), &payload.commit.to_hex()],
         payload.encode().as_bytes(),
     )?;
 

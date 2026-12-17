@@ -55,7 +55,7 @@ const STATEMENTS: [Statement; 4] = [
         keys: &[
             "change", "changes", "base", "commit", "reviewer", "email", "time",
         ],
-        summary: &["change"],
+        summary: &["change", "commit"],
     },
     Statement {
         command: "sign-trust",
@@ -75,10 +75,8 @@ const STATEMENTS: [Statement; 4] = [
         command: "sign-unredaction",
         namespace: "butter-unredact",
         header: "butter unredaction v1",
-        keys: &[
-            "change", "event", "rule", "start", "end", "reviewer", "time",
-        ],
-        summary: &["change", "event"],
+        keys: &["change", "event", "rule", "hash", "reviewer", "time"],
+        summary: &["change", "event", "rule"],
     },
 ];
 
@@ -158,6 +156,15 @@ fn check_statement(
     if message.len() as u64 > MAX_MESSAGE_LEN || summary.len() != statement.summary.len() {
         return Err(invalid());
     }
+    // The prompt shows these before anything is checked, so refuse to sign
+    // unless they can only read as what they are.
+    for (key, value) in statement.summary.iter().zip(summary) {
+        if !plain_summary(key, value) {
+            return Err(format!(
+                "{key} {value:?} can't be shown plainly in a prompt"
+            ));
+        }
+    }
     let text = std::str::from_utf8(message).map_err(|_| invalid())?;
     if text.contains(['\0', '\r']) {
         return Err(invalid());
@@ -182,6 +189,56 @@ fn check_statement(
         None => Ok(()),
         Some(_) => Err(invalid()),
     }
+}
+
+/// Whether a summary value is what its key says, with nothing that could
+/// make a prompt read differently: change IDs are 32 letters from k to z,
+/// events are digits, commits are 64 lowercase hex digits, and names are
+/// short, with no control, invisible, or direction-changing characters.
+fn plain_summary(key: &str, value: &str) -> bool {
+    match key {
+        "change" => value.len() == 32 && value.bytes().all(|b| (b'k'..=b'z').contains(&b)),
+        "event" => {
+            !value.is_empty() && value.len() <= 10 && value.bytes().all(|b| b.is_ascii_digit())
+        }
+        "commit" => {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        "rule" => {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        }
+        "agent" => {
+            !value.trim().is_empty()
+                && value.trim() == value
+                && value.chars().count() <= 64
+                && !value.contains("  ")
+                && value.chars().all(|c| !c.is_control() && !is_invisible(c))
+        }
+        _ => false,
+    }
+}
+
+/// Characters that change how text is shown without showing themselves.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 fn key_path(dir: &Path, uid: u32) -> PathBuf {
@@ -226,8 +283,10 @@ fn load_or_create(dir: &Path, uid: u32) -> Result<PrivateKey, String> {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).map_err(|err| format!("getting random bytes: {err}"))?;
     let path = key_path(dir, uid);
-    let temp = dir.join(format!(".{uid}.tmp"));
-    let _ = fs::remove_file(&temp);
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).map_err(|err| format!("getting random bytes: {err}"))?;
+    let suffix: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
+    let temp = dir.join(format!(".{uid}.tmp-{suffix}"));
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = rustix::fs::open(&temp, flags, Mode::RUSR | Mode::WUSR)
         .map_err(|err| format!("creating {}: {err}", temp.display()))?;
@@ -243,19 +302,17 @@ fn load_or_create(dir: &Path, uid: u32) -> Result<PrivateKey, String> {
         rustix::fs::RenameFlags::NOREPLACE,
     );
     match placed {
-        Ok(()) => {
-            File::open(dir)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|err| err.to_string())?;
-            Ok(PrivateKey::from(Ed25519Keypair::from_seed(&seed)))
-        }
+        Ok(()) => File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|err| err.to_string())?,
         // Another run made it first; use that one.
         Err(rustix::io::Errno::EXIST) => {
             let _ = fs::remove_file(&temp);
-            load(dir, uid)?.ok_or_else(|| "the key disappeared".to_owned())
         }
-        Err(err) => Err(format!("placing {}: {err}", path.display())),
+        Err(err) => return Err(format!("placing {}: {err}", path.display())),
     }
+    // Whichever key is in place is the one to use.
+    load(dir, uid)?.ok_or_else(|| "the key disappeared".to_owned())
 }
 
 /// Makes `dir`, readable only by root.
@@ -286,36 +343,47 @@ mod tests {
 
     #[test]
     fn signs_only_the_statement_the_prompt_names() {
-        let review = "butter review v1\nchange kmzt\nchanges ab\nbase cd\ncommit ef\n\
-                      reviewer M\nemail m@x\ntime 1\n";
-        assert!(check("sign-review", &["kmzt"], review));
-        // Another change than the prompt showed.
-        assert!(!check("sign-review", &["zzzz"], review));
+        let change = "k".repeat(32);
+        let commit = "e".repeat(64);
+        let review = format!(
+            "butter review v1\nchange {change}\nchanges ab\nbase cd\ncommit {commit}\n\
+             reviewer M\nemail m@x\ntime 1\n"
+        );
+        assert!(check("sign-review", &[&change, &commit], &review));
+        // Another change or commit than the prompt showed.
+        assert!(!check("sign-review", &[&"z".repeat(32), &commit], &review));
+        assert!(!check("sign-review", &[&change, &"f".repeat(64)], &review));
         // A review offered as a trust grant, or a grant for another agent.
-        assert!(!check("sign-trust", &["kmzt"], review));
+        assert!(!check("sign-trust", &["Docs bot"], &review));
         let grant = "butter trust v1\nid 0\nagent Docs bot\nissuer M\nemail m@x\ntime 1\n";
         assert!(check("sign-trust", &["Docs bot"], grant));
         assert!(!check("sign-trust", &["Other"], grant));
-        // Extra, missing, or reordered lines.
+        // Extra, missing, or broken lines.
         assert!(!check(
             "sign-trust",
             &["Docs bot"],
             &format!("{grant}extra\n")
         ));
-        assert!(!check(
-            "sign-review",
-            &["kmzt"],
-            &review.replace("base cd\n", "")
-        ));
-        assert!(!check(
-            "sign-review",
-            &["kmzt"],
-            &review.replace("\nchange kmzt", "\nchange kmzt\r")
-        ));
-        let redaction = "butter redaction v1\nchange kmzt\nevent 3\nreviewer M\ntime 1\n";
-        assert!(check("sign-redaction", &["kmzt", "3"], redaction));
-        assert!(!check("sign-redaction", &["kmzt", "4"], redaction));
-        assert!(!check("sign-review", &[], review));
+        let missing = review.replace("base cd\n", "");
+        assert!(!check("sign-review", &[&change, &commit], &missing));
+        let carriage = review.replace("\nchanges", "\r\nchanges");
+        assert!(!check("sign-review", &[&change, &commit], &carriage));
+        let redaction =
+            format!("butter redaction v1\nchange {change}\nevent 3\nreviewer M\ntime 1\n");
+        assert!(check("sign-redaction", &[&change, "3"], &redaction));
+        assert!(!check("sign-redaction", &[&change, "4"], &redaction));
+        assert!(!check("sign-review", &[], &review));
+        // Names that could make a prompt read as something else.
+        let long = "x".repeat(80);
+        for agent in [
+            "Docs bot    (routine update)",
+            "Docs\u{202e}tob",
+            " Docs",
+            &long,
+        ] {
+            let grant = grant.replace("Docs bot", agent);
+            assert!(!check("sign-trust", &[agent], &grant), "{agent:?}");
+        }
     }
 
     #[test]
