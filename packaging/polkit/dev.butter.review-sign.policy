@@ -54,6 +54,17 @@
     <annotate key="org.freedesktop.policykit.exec.path">@helper@</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">sign-redaction</annotate>
   </action>
+  <action id="dev.butter.sign-host-redaction">
+    <description>Sign a butter redaction on a host</description>
+    <message>Enter your password to remove a pushed timeline event from a host: $(command_line)</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@helper@</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">sign-host-redaction</annotate>
+  </action>
   <action id="dev.butter.sign-unredaction">
     <description>Sign a butter unredaction</description>
     <message>Enter your password to show a finding butter redacted: $(command_line)</message>

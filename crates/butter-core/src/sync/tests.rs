@@ -717,3 +717,147 @@ fn a_failed_fetch_keeps_nothing_it_staged() {
     repo.store().flush().unwrap();
     assert!(!repo.store().contains(&main));
 }
+
+/// A timeline response with segments of (id, user, events).
+fn segments_response(segments: &[(&str, &str, Vec<butter_store::Event>)]) -> Vec<u8> {
+    let mut w = butter_store::encoding::Writer::default();
+    w.varint(segments.len() as u64);
+    for (id, user, events) in segments {
+        w.str(id);
+        w.str(user);
+        w.i64(0);
+        w.varint(events.len() as u64);
+        for event in events {
+            w.bytes(&event.encode());
+        }
+    }
+    w.into_bytes()
+}
+
+fn prompt_at(repo: &Repo, millis: i64, text: &str) -> butter_store::Event {
+    let mut event = timeline::event(
+        repo.scanner(),
+        timeline::person(repo),
+        EventKind::Prompt {
+            text: text.to_owned(),
+        },
+    );
+    event.time.millis = millis;
+    event
+}
+
+#[test]
+fn locating_an_event_on_the_host_counts_look_alikes_in_order() {
+    use super::client::Segment;
+    use super::redact::locate;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::init(dir.path(), None).unwrap();
+    // Two prompts in the same millisecond, then a third.
+    let local = vec![
+        prompt_at(&repo, 1, "first"),
+        prompt_at(&repo, 1, "second"),
+        prompt_at(&repo, 2, "third"),
+    ];
+    let host_copy = |text: &str, millis| prompt_at(&repo, millis, &format!("[host] {text}"));
+    let segments = vec![
+        Segment {
+            id: "other".to_owned(),
+            user: "essam".to_owned(),
+            events: vec![host_copy("first", 1)],
+        },
+        Segment {
+            id: "s1".to_owned(),
+            user: "mohammad".to_owned(),
+            events: vec![host_copy("first", 1)],
+        },
+        Segment {
+            id: "s2".to_owned(),
+            user: "mohammad".to_owned(),
+            events: vec![host_copy("second", 1), host_copy("third", 2)],
+        },
+    ];
+    assert_eq!(
+        locate(&local, 0, &segments, "mohammad").unwrap(),
+        ("s1".to_owned(), 0)
+    );
+    assert_eq!(
+        locate(&local, 1, &segments, "mohammad").unwrap(),
+        ("s2".to_owned(), 0)
+    );
+    assert_eq!(
+        locate(&local, 2, &segments, "mohammad").unwrap(),
+        ("s2".to_owned(), 1)
+    );
+    assert!(locate(&local, 2, &segments, "essam").is_err());
+    assert!(locate(&local, 5, &segments, "mohammad").is_err());
+}
+
+#[test]
+fn redacting_on_the_host_sends_a_statement_for_exactly_that_event() {
+    use super::redact;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, main) = repo_with_main(dir.path(), "README", "hello");
+    let change = repo.read_commit(&main).unwrap().change_id;
+    timeline::record(&repo, &change, &[prompt_at(&repo, 5, "a private address")]).unwrap();
+    let local = timeline::events(&repo, &change).unwrap();
+    let index = local.len() - 1;
+
+    let script = Script::default().raw(
+        200,
+        "application/x-butter-timeline",
+        segments_response(&[("seg-1", "mohammad", local.clone())]),
+        false,
+    );
+    let client = signed_in(&script, "mohammad");
+    let statement = redact::plan(&repo, &client, &change, index).unwrap();
+    assert_eq!(
+        (statement.segment.as_str(), statement.event),
+        ("seg-1", index as u64)
+    );
+    let text = statement.encode();
+    let expected = format!(
+        "butter host redaction v1\nhost https://toasty.sh\nrepository /essam/project\n\
+         change {}\nsegment seg-1\nevent {index}\nreviewer ",
+        change.to_letters()
+    );
+    assert!(text.starts_with(&expected), "{text}");
+
+    script
+        .answers
+        .borrow_mut()
+        .push_back((200, "application/json", b"{}".to_vec(), false));
+    redact::send(&client, &statement, "SIGNATURE").unwrap();
+    let requests = script.requests.borrow();
+    let last = requests.last().unwrap();
+    assert_eq!(
+        last.url,
+        format!(
+            "https://toasty.sh/essam/project/butter/v1/timelines/{}/redact",
+            change.to_letters()
+        )
+    );
+    let body: Value = serde_json::from_slice(&last.body).unwrap();
+    assert_eq!(
+        body,
+        json!({"segment": "seg-1", "event": index, "statement": text, "signature": "SIGNATURE"})
+    );
+}
+
+#[test]
+fn a_segment_id_that_could_inject_a_line_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, main) = repo_with_main(dir.path(), "README", "hello");
+    let change = repo.read_commit(&main).unwrap().change_id;
+    let local = timeline::events(&repo, &change).unwrap();
+    let script = Script::default().raw(
+        200,
+        "application/x-butter-timeline",
+        segments_response(&[("s1\nevent 0", "mohammad", local)]),
+        false,
+    );
+    let client = signed_in(&script, "mohammad");
+    let err = super::redact::plan(&repo, &client, &change, 0).unwrap_err();
+    assert!(err.to_string().contains("malformed timeline"), "{err}");
+}

@@ -15,6 +15,7 @@ use serde_json::json;
 
 use super::client::Client;
 use super::fetch::remote_bookmarks;
+use super::redact::{event_key, is_mark};
 use crate::error::{Error, Result, io_error};
 use crate::repo::Repo;
 use crate::{redaction, review, timeline};
@@ -234,29 +235,14 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
 /// more text, which still matches. Redactions and unredactions are left
 /// out, since some stay local.
 fn host_has_all(local: &[Event], on_host: &[Event]) -> bool {
-    let key = |event: &Event| {
-        let edit = match event.kind {
-            EventKind::Edit { before, after } => Some((before, after)),
-            _ => None,
-        };
-        (
-            event.time,
-            event.actor.clone(),
-            std::mem::discriminant(&event.kind),
-            edit,
-        )
-    };
-    let is_mark = |event: &&Event| {
-        matches!(
-            event.kind,
-            EventKind::Redaction { .. } | EventKind::Unredaction { .. }
-        )
-    };
-    let mut host = on_host.iter().filter(|event| !is_mark(event)).map(key);
+    let mut host = on_host
+        .iter()
+        .filter(|event| !is_mark(event))
+        .map(event_key);
     local
         .iter()
         .filter(|event| !is_mark(event))
-        .map(key)
+        .map(event_key)
         .all(|wanted| host.any(|found| found == wanted))
 }
 

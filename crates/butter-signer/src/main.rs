@@ -9,10 +9,11 @@
 //! Usage, as root through pkexec:
 //!
 //! - `public-key` prints the caller's public key, making the key if needed.
-//! - `sign-review <change>`, `sign-trust <agent>`,
-//!   `sign-redaction <change> <event>`, and
-//!   `sign-unredaction <change> <event>` sign the statement on standard
-//!   input.
+//! - `sign-review <change> <commit>`, `sign-trust <agent>`,
+//!   `sign-redaction <change> <event>`,
+//!   `sign-host-redaction <change> <segment> <event>`, and
+//!   `sign-unredaction <change> <event> <rule>` sign the statement on
+//!   standard input.
 //!
 //! Each kind of statement has its own polkit action, and the arguments name
 //! what's signed, so the password prompt shows them and the statement must
@@ -47,7 +48,7 @@ struct Statement {
     summary: &'static [&'static str],
 }
 
-const STATEMENTS: [Statement; 4] = [
+const STATEMENTS: [Statement; 5] = [
     Statement {
         command: "sign-review",
         namespace: "butter-review",
@@ -70,6 +71,21 @@ const STATEMENTS: [Statement; 4] = [
         header: "butter redaction v1",
         keys: &["change", "event", "reviewer", "time"],
         summary: &["change", "event"],
+    },
+    Statement {
+        command: "sign-host-redaction",
+        namespace: "butter-redact",
+        header: "butter host redaction v1",
+        keys: &[
+            "host",
+            "repository",
+            "change",
+            "segment",
+            "event",
+            "reviewer",
+            "time",
+        ],
+        summary: &["change", "segment", "event"],
     },
     Statement {
         command: "sign-unredaction",
@@ -200,6 +216,13 @@ fn plain_summary(key: &str, value: &str) -> bool {
         "change" => value.len() == 32 && value.bytes().all(|b| (b'k'..=b'z').contains(&b)),
         "event" => {
             !value.is_empty() && value.len() <= 10 && value.bytes().all(|b| b.is_ascii_digit())
+        }
+        "segment" => {
+            !value.is_empty()
+                && value.len() <= 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         }
         "commit" => {
             value.len() == 64
@@ -373,6 +396,26 @@ mod tests {
         assert!(check("sign-redaction", &[&change, "3"], &redaction));
         assert!(!check("sign-redaction", &[&change, "4"], &redaction));
         assert!(!check("sign-review", &[], &review));
+        let host = format!(
+            "butter host redaction v1\nhost https://toasty.sh\nrepository /e/p\nchange {change}\n\
+             segment seg-1\nevent 3\nreviewer M\ntime 1\n"
+        );
+        assert!(check(
+            "sign-host-redaction",
+            &[&change, "seg-1", "3"],
+            &host
+        ));
+        assert!(!check(
+            "sign-host-redaction",
+            &[&change, "seg-2", "3"],
+            &host
+        ));
+        assert!(!check("sign-redaction", &[&change, "3"], &host));
+        assert!(!check(
+            "sign-host-redaction",
+            &[&change, "seg\n1", "3"],
+            &host
+        ));
         // Names that could make a prompt read as something else.
         let long = "x".repeat(80);
         for agent in [

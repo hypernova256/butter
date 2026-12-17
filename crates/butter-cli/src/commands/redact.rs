@@ -17,6 +17,11 @@ pub struct RedactArgs {
 
     /// The event's number.
     event: u64,
+
+    /// Remove it from this remote's copy instead, for an event already
+    /// pushed. Redact it here too, separately.
+    #[arg(long)]
+    remote: Option<String>,
 }
 
 /// Show a finding butter redacted, because it isn't a secret.
@@ -47,6 +52,9 @@ pub fn redact(global: &ui::Global, args: RedactArgs) -> Result<()> {
         .read_commit(&resolve(&repo, &args.revision)?)?
         .change_id;
     let signer = Signer::check(&repo)?;
+    if let Some(remote) = &args.remote {
+        return redact_on_host(&repo, &signer, remote, &change, args.event);
+    }
     let statement = redaction::redaction(&repo, &change, args.event)?;
     eprintln!("{} the removal of event #{}.", signer.prompt(), args.event);
     let signature = signer.sign(
@@ -66,6 +74,41 @@ pub fn redact(global: &ui::Global, args: RedactArgs) -> Result<()> {
             redacted.copies
         );
     }
+    Ok(())
+}
+
+/// Removes an event's text from a remote's copy of the timeline.
+fn redact_on_host(
+    repo: &butter_core::Repo,
+    signer: &Signer,
+    remote: &str,
+    change: &butter_store::ChangeId,
+    event: u64,
+) -> Result<()> {
+    use butter_core::sync::redact;
+
+    let https = crate::commands::sync::https_for(repo, remote)?;
+    let client = crate::commands::sync::connect(repo, remote, &https, true)?;
+    let index = usize::try_from(event)?;
+    let statement = redact::plan(repo, &client, change, index)?;
+    eprintln!(
+        "{} the removal of event #{event} from {} (segment {}, position {}).",
+        signer.prompt(),
+        ui::printable(&client.base.url),
+        statement.segment,
+        statement.event
+    );
+    let signature = signer.sign(
+        redact::NAMESPACE,
+        &[
+            &change.to_letters(),
+            &statement.segment,
+            &statement.event.to_string(),
+        ],
+        statement.encode().as_bytes(),
+    )?;
+    redact::send(&client, &statement, &signature)?;
+    println!("Removed event #{event} on {}", ui::printable(remote));
     Ok(())
 }
 

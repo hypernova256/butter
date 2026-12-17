@@ -272,16 +272,14 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    /// The events of `change`'s timeline the host has from the user we
-    /// signed in as, in order. Used to confirm the host keeps a timeline
-    /// before dropping the local copy.
-    pub fn timeline_events_from_me(
-        &self,
-        change: &butter_store::ChangeId,
-    ) -> Result<Vec<butter_store::Event>> {
-        let Some(me) = self.user.clone() else {
-            return Ok(Vec::new());
-        };
+    /// The user the host signed us in as, if signed in.
+    pub fn user(&self) -> Option<&str> {
+        self.user.as_deref()
+    }
+
+    /// The segments of `change`'s timeline on the host, in the order it
+    /// accepted them, or none if it has no timeline for the change.
+    pub fn timeline(&self, change: &butter_store::ChangeId) -> Result<Vec<Segment>> {
         let path = format!("/butter/v1/timelines/{}", change.to_letters());
         let response = match self.send("GET", &path, "", Body::Empty) {
             Ok(response) => response,
@@ -294,13 +292,50 @@ impl<'a> Client<'a> {
             ));
         }
         let bytes = read_limited(response.body, 256 << 20)?;
-        let segments = parse_timeline(&bytes)
-            .ok_or_else(|| Error::Sync("the host sent a malformed timeline".to_owned()))?;
-        Ok(segments
+        parse_timeline(&bytes)
+            .ok_or_else(|| Error::Sync("the host sent a malformed timeline".to_owned()))
+    }
+
+    /// The events of `change`'s timeline the host has from the user we
+    /// signed in as, in order. Used to confirm the host keeps a timeline
+    /// before dropping the local copy.
+    pub fn timeline_events_from_me(
+        &self,
+        change: &butter_store::ChangeId,
+    ) -> Result<Vec<butter_store::Event>> {
+        let Some(me) = self.user.clone() else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .timeline(change)?
             .into_iter()
-            .filter(|(user, _)| *user == me)
-            .flat_map(|(_, events)| events)
+            .filter(|segment| segment.user == me)
+            .flat_map(|segment| segment.events)
             .collect())
+    }
+
+    /// Asks the host to remove an event's text, with a reviewer's signed
+    /// statement, as made by [`super::redact::HostRedaction`].
+    pub fn redact(
+        &self,
+        change: &butter_store::ChangeId,
+        segment: &str,
+        event: u64,
+        statement: &str,
+        signature: &str,
+    ) -> Result<()> {
+        let path = format!("/butter/v1/timelines/{}/redact", change.to_letters());
+        let _: Value = self.json(
+            "POST",
+            &path,
+            Some(json!({
+                "segment": segment,
+                "event": event,
+                "statement": statement,
+                "signature": signature,
+            })),
+        )?;
+        Ok(())
     }
 
     /// Fetches a pack holding `wants`, for the caller to check and store.
@@ -360,14 +395,37 @@ impl<'a> Client<'a> {
     }
 }
 
-/// The segments of a timeline response, as (user, events), with every
-/// event checked to decode.
-fn parse_timeline(bytes: &[u8]) -> Option<Vec<(String, Vec<butter_store::Event>)>> {
+/// A segment of a change's timeline on a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    /// The host's name for it: 1 to 64 letters, digits, `-`, and `_`.
+    pub id: String,
+    /// Who uploaded it, as the host names them.
+    pub user: String,
+    pub events: Vec<butter_store::Event>,
+}
+
+/// Whether `id` is a segment ID as the protocol defines it. It goes into
+/// signed statements, so nothing else may get through.
+pub fn is_valid_segment_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The segments of a timeline response, with every event checked to decode
+/// and every segment ID checked.
+fn parse_timeline(bytes: &[u8]) -> Option<Vec<Segment>> {
     let mut reader = butter_store::encoding::Reader::new(bytes);
     let count = reader.varint().ok()?;
     let mut segments = Vec::new();
     for _ in 0..count.min(100_000) {
-        let _id = reader.str().ok()?;
+        let id = reader.str().ok()?.to_owned();
+        if !is_valid_segment_id(&id) {
+            return None;
+        }
         let user = reader.str().ok()?.to_owned();
         let _uploaded = reader.i64().ok()?;
         let count = reader.varint().ok()?;
@@ -380,7 +438,7 @@ fn parse_timeline(bytes: &[u8]) -> Option<Vec<(String, Vec<butter_store::Event>)
             }
             events.push(event);
         }
-        segments.push((user, events));
+        segments.push(Segment { id, user, events });
     }
     reader.finish().ok()?;
     Some(segments)

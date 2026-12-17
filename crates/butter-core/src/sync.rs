@@ -4,6 +4,7 @@ pub mod auth;
 pub mod client;
 pub mod fetch;
 pub mod push;
+pub mod redact;
 pub mod remote;
 pub mod transport;
 

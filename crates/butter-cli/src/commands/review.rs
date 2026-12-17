@@ -167,9 +167,11 @@ impl Signer {
                 sign(key_file, provider.as_deref(), namespace, message)
             }
             Signer::SystemPassword(system) => {
+                let host_redaction = message.starts_with(b"butter host redaction v1\n");
                 let command = match namespace {
                     "butter-review" => "sign-review",
                     "butter-trust" => "sign-trust",
+                    "butter-redact" if host_redaction => "sign-host-redaction",
                     "butter-redact" => "sign-redaction",
                     "butter-unredact" => "sign-unredaction",
                     other => bail!("the system signer doesn't sign {other:?} statements"),

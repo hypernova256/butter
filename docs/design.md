@@ -408,7 +408,9 @@ secret.
 Reviewers can redact anything else while reviewing: `butter redact <event>`
 deletes an event's text from the local timeline, and from damaged copies
 kept for recovery, and appends a signed redaction, so the timeline shows who
-removed something and when. A
+removed something and when. For an event already pushed, `butter redact
+--remote origin <event>` signs a host redaction naming where the event is
+on the host, and `butter push` says when one is needed. A
 redaction or unredaction whose signature doesn't check out is shown as such
 and ignored. Event numbers come from `butter timeline`.
 
@@ -602,9 +604,10 @@ descendants, which nothing depends on, since sync uses bookmarks.
   `[redacted]` event put at a redacted position shows as removed by that
   reviewer. Sync must decide whether positions match on the host or bind
   marks to something stable.
-- `butter push` doesn't yet use the host's redaction endpoint. Redacting
-  an event after it was pushed leaves the host's copy until it's redacted
-  there; `push` warns when that happens.
+- `butter redact --remote` finds a pushed event on the host by its time,
+  author, kind, and order among look-alikes. A host that reorders or drops
+  a user's events can make it point at another of that user's events,
+  which only removes more text.
 - A push larger than the host's `max_push_bytes` can't be split, and a
   push holds its whole pack in a temporary file.
 - A host that sends one byte just under every two minutes keeps a command,
@@ -641,9 +644,9 @@ descendants, which nothing depends on, since sync uses bookmarks.
    timelines, which waits for sync so the host keeps the copy.
 5. **Sync.** In progress. Done: the protocol spec and test vectors,
    bookmarks, `butter remote`, `fetch`, and `push`, SSH sign-in, and
-   dropping reviewed timelines once a host shows it has them. Left:
-   redacting on the host, splitting large pushes, and a first run against
-   the toasty.sh host. Converting to and from Git remains a separate tool.
+   dropping reviewed timelines once a host shows it has them, and
+   `butter redact --remote` for events already pushed. Left: splitting large
+   pushes, and a first run against the toasty.sh host. Converting to and from Git remains a separate tool.
 
 ## Open questions
 

@@ -154,23 +154,30 @@ pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
         );
     }
     for (change, event) in &pushed.redacted_after_upload {
+        let short = &change.to_letters()[..8];
         eprintln!(
-            "warning: event #{event} of change {} was redacted here after it was pushed; \
-             the host still has it until it's redacted there",
-            &change.to_letters()[..8]
+            "warning: event #{event} of change {short} was redacted here after it was pushed; \
+             the host still has it. Remove it there with \
+             `butter redact --remote {} -r {short} {event}`",
+            args.remote
         );
     }
     Ok(())
 }
 
 /// The HTTPS client for `remote`'s URL.
-fn https_for(repo: &Repo, remote: &str) -> Result<Https> {
+pub(crate) fn https_for(repo: &Repo, remote: &str) -> Result<Https> {
     let config = remote::get(repo, remote)?;
     Ok(Https::new(config.url.starts_with("http://")))
 }
 
 /// A client for `remote`, signed in if `sign_in` is set.
-fn connect<'a>(repo: &Repo, name: &str, https: &'a Https, sign_in: bool) -> Result<Client<'a>> {
+pub(crate) fn connect<'a>(
+    repo: &Repo,
+    name: &str,
+    https: &'a Https,
+    sign_in: bool,
+) -> Result<Client<'a>> {
     let config = remote::get(repo, name)?;
     let base = BaseUrl::parse(&config.url)?;
     let mut client = Client::new(https, base);
