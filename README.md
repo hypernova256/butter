@@ -52,6 +52,7 @@ Every command first records the files on disk in the working-copy commit,
 | `butter peek NAME [--diff]` | Show what another workspace is changing |
 | `butter agents [--json]` | Experimental: list every workspace's changed lines |
 | `butter shell init SHELL` | Print shell integration for bash, zsh, fish, or nu |
+| `butter verify` | Check that every object is intact and nothing is missing |
 
 `butter w` is short for `butter workspace`.
 

@@ -389,8 +389,8 @@ fixed before sync brings in other people's trees.
 - Snapshots read whole files into memory, several at a time. Large files
   should stream through hashing and compression instead.
 - The store skips writing an object whose file already exists, so a damaged
-  object is never repaired. Sync must verify objects before storing them, and
-  butter needs a command that verifies the whole store.
+  object is never repaired. `butter verify` finds damaged and missing
+  objects, but sync must also verify objects before storing them.
 - Snapshots compare size, modification time, and inode. They should also
   compare the change time, which a process can't set back.
 - Checkout doesn't sync new files to disk before saving its state, so after a

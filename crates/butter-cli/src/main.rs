@@ -30,6 +30,7 @@ enum Command {
     Shell(commands::shell::Args),
     Status(commands::status::Args),
     Undo(commands::undo::Args),
+    Verify(commands::verify::Args),
     #[command(alias = "w")]
     Workspace(commands::workspace::Args),
 }
@@ -49,6 +50,7 @@ fn main() -> ExitCode {
         Command::Shell(args) => commands::shell::run(args),
         Command::Status(args) => commands::status::run(&cli.global, args),
         Command::Undo(args) => commands::undo::run(&cli.global, args),
+        Command::Verify(args) => commands::verify::run(&cli.global, args),
         Command::Workspace(args) => commands::workspace::run(&cli.global, args),
     };
     match result {

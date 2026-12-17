@@ -10,4 +10,5 @@ pub mod redo;
 pub mod shell;
 pub mod status;
 pub mod undo;
+pub mod verify;
 pub mod workspace;

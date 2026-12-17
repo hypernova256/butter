@@ -61,3 +61,13 @@ fn repository_option_selects_another_directory() {
     );
     assert!(!repo.exists(".butter"));
 }
+
+#[test]
+fn verify_reports_an_intact_repository() {
+    let repo = TestRepo::new();
+    repo.write("file", "x");
+    repo.butter(&["new"]);
+    let output = repo.butter(&["verify"]);
+    assert!(output.starts_with("Checked "), "{output}");
+    assert!(output.ends_with("everything is intact.\n"), "{output}");
+}

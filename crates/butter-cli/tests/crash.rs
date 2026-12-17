@@ -45,6 +45,8 @@ fn killing_butter_never_damages_the_repository() {
     repo.butter(&["status"]);
     repo.butter(&["log"]);
     repo.butter(&["op", "log"]);
+    let verified = repo.butter(&["verify"]);
+    assert!(verified.ends_with("everything is intact.\n"), "{verified}");
     let summary = repo.butter(&["diff", "--summary"]);
     assert_eq!(summary.lines().count(), FILE_COUNT, "{summary}");
 
