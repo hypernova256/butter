@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::Write;
 
 use anyhow::Result;
 use butter_core::Repo;
@@ -35,7 +35,7 @@ pub fn run(args: Args) -> Result<()> {
     };
     let changes = diff_trees(repo.store(), &parent_tree, &commit.tree)?;
 
-    let mut out = io::stdout().lock();
+    let mut out = ui::stdout();
     for change in &changes {
         let path = String::from_utf8_lossy(&change.path);
         if args.summary {
@@ -44,6 +44,7 @@ pub fn run(args: Args) -> Result<()> {
             write_file_diff(&mut out, &repo, change, &path)?;
         }
     }
+    out.flush()?;
     Ok(())
 }
 

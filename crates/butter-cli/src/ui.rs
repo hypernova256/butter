@@ -10,6 +10,12 @@ use butter_store::{Commit, ObjectId};
 
 const SHORT_ID_LEN: usize = 8;
 
+/// Buffered standard output. Commands can print thousands of lines, and
+/// unbuffered output costs a system call per line.
+pub fn stdout() -> std::io::BufWriter<std::io::StdoutLock<'static>> {
+    std::io::BufWriter::new(std::io::stdout().lock())
+}
+
 /// Opens the repository containing the current directory and snapshots the
 /// working copy, so every command sees the latest files.
 pub fn open_repo() -> Result<Repo> {

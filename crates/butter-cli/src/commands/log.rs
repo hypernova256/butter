@@ -1,3 +1,5 @@
+use std::io::Write;
+
 use anyhow::Result;
 use butter_core::revision::visible_commits;
 use butter_store::ObjectId;
@@ -17,25 +19,28 @@ pub fn run(args: Args) -> Result<()> {
     let working_copy = repo.working_copy_commit_id()?;
     let commits = visible_commits(&repo)?;
     let limit = args.limit.unwrap_or(usize::MAX);
+    let mut out = ui::stdout();
 
     for (id, commit) in commits.iter().take(limit) {
         let marker = if *id == working_copy { '@' } else { '○' };
-        println!(
+        writeln!(
+            out,
             "{marker}  {} {} {} {}",
             ui::short_change_id(commit),
             ui::short_commit_id(id),
             ui::author(&commit.author),
             ui::format_time(&commit.committer.timestamp),
-        );
+        )?;
         let empty = if ui::is_empty(&repo, commit)? {
             "(empty) "
         } else {
             ""
         };
-        println!("│  {empty}{}", ui::title(commit));
+        writeln!(out, "│  {empty}{}", ui::title(commit))?;
     }
     if commits.len() < limit {
-        println!("◆  {}", ui::commit_line(&repo, &ObjectId::ROOT)?);
+        writeln!(out, "◆  {}", ui::commit_line(&repo, &ObjectId::ROOT)?)?;
     }
+    out.flush()?;
     Ok(())
 }

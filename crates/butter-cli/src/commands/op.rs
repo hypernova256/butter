@@ -1,3 +1,5 @@
+use std::io::Write;
+
 use anyhow::Result;
 use clap::Subcommand;
 
@@ -29,20 +31,23 @@ pub fn run(args: Args) -> Result<()> {
 fn log(limit: Option<usize>) -> Result<()> {
     let repo = ui::open_repo()?;
     let operations = butter_core::operation::log(&repo)?;
+    let mut out = ui::stdout();
     for (index, (id, operation)) in operations
         .iter()
         .take(limit.unwrap_or(usize::MAX))
         .enumerate()
     {
         let marker = if index == 0 { '@' } else { '○' };
-        println!(
+        writeln!(
+            out,
             "{marker}  {} {}@{} {}",
             ui::short_commit_id(id),
             operation.user,
             operation.host,
             ui::format_time(&operation.time),
-        );
-        println!("│  {}", operation.description);
+        )?;
+        writeln!(out, "│  {}", operation.description)?;
     }
+    out.flush()?;
     Ok(())
 }
