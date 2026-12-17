@@ -3,32 +3,14 @@ mod common;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use butter_core::repo::Repo;
 use butter_core::review::{self, test_support::SoftwareSecurityKey};
 use butter_core::revision::resolve;
 use common::TestRepo;
 
-/// Makes a software stand-in for a security key your review key.
-fn with_review_key(repo: &TestRepo) -> SoftwareSecurityKey {
-    let key = SoftwareSecurityKey::new(3);
-    let path = repo.home.join("id_ed25519_sk");
-    fs::write(
-        path.with_extension("pub"),
-        key.public_key().to_openssh().unwrap(),
-    )
-    .unwrap();
-    repo.add_global_config(&format!(
-        "[review]\nkey = {:?}\n[[review.reviewers]]\nname = \"Test User\"\nkey = {:?}\n",
-        path,
-        key.public_key().to_openssh().unwrap()
-    ));
-    key
-}
-
 /// Signs a review of `revision` the way `butter review` does, but with the
 /// software key instead of ssh-keygen.
 fn sign_review(repo: &TestRepo, key: &SoftwareSecurityKey, revision: &str) {
-    let core = Repo::open_for_reading(&repo.root, Some(&repo.global_config())).unwrap();
+    let core = repo.open();
     let id = resolve(&core, revision).unwrap();
     let payload = review::payload(&core, &id).unwrap();
     let signature = key.sign(payload.encode().as_bytes(), true);
@@ -62,7 +44,7 @@ fn review_needs_a_configured_security_key() {
 #[test]
 fn review_rejects_whatever_ssh_keygen_returns_unless_it_verifies() {
     let repo = TestRepo::new();
-    with_review_key(&repo);
+    repo.add_review_key();
     repo.write("a", "one");
 
     // A stand-in ssh-keygen that records how it was called.
@@ -107,7 +89,7 @@ fn review_rejects_whatever_ssh_keygen_returns_unless_it_verifies() {
 #[test]
 fn log_shows_who_reviewed_until_the_change_is_edited() {
     let repo = TestRepo::new();
-    let key = with_review_key(&repo);
+    let key = repo.add_review_key();
     repo.write("a", "one");
     repo.butter(&["status"]);
     sign_review(&repo, &key, "@");
@@ -124,7 +106,7 @@ fn log_shows_who_reviewed_until_the_change_is_edited() {
 #[test]
 fn reviews_count_only_from_trusted_reviewers() {
     let repo = TestRepo::new();
-    let key = with_review_key(&repo);
+    let key = repo.add_review_key();
     repo.write("a", "one");
     repo.butter(&["status"]);
     sign_review(&repo, &key, "@");
@@ -143,7 +125,7 @@ fn reviews_count_only_from_trusted_reviewers() {
     assert!(reviewed_line(&repo).ends_with("(reviewed by Test User)"));
 
     // A review signed by a key that isn't trusted doesn't count.
-    let core = Repo::open_for_reading(&repo.root, Some(&repo.global_config())).unwrap();
+    let core = repo.open();
     let id = resolve(&core, "@").unwrap();
     let payload = review::payload(&core, &id).unwrap();
     let untrusted = SoftwareSecurityKey::new(4).sign(payload.encode().as_bytes(), true);

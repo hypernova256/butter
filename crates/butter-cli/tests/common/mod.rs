@@ -94,6 +94,57 @@ impl TestRepo {
         String::from_utf8(output.stderr).unwrap()
     }
 
+    /// Runs `butter hook <args>` with `payload` on standard input. Returns
+    /// whether it succeeded and its error output.
+    pub fn hook(&self, args: &[&str], payload: &str) -> (bool, String) {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut full_args = vec!["hook"];
+        full_args.extend_from_slice(args);
+        let mut child = self
+            .std_command(&full_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    /// Makes a software stand-in for a security key your review key, and
+    /// trusts it as "Test User".
+    pub fn add_review_key(&self) -> butter_core::review::test_support::SoftwareSecurityKey {
+        let key = butter_core::review::test_support::SoftwareSecurityKey::new(3);
+        let path = self.home.join("id_ed25519_sk");
+        fs::write(
+            path.with_extension("pub"),
+            key.public_key().to_openssh().unwrap(),
+        )
+        .unwrap();
+        self.add_global_config(&format!(
+            "[review]\nkey = {:?}\n[[review.reviewers]]\nname = \"Test User\"\nkey = {:?}\n",
+            path,
+            key.public_key().to_openssh().unwrap()
+        ));
+        key
+    }
+
+    /// The repository, opened in this process.
+    pub fn open(&self) -> butter_core::Repo {
+        butter_core::Repo::open_for_reading(&self.root, Some(&self.global_config())).unwrap()
+    }
+
     /// The global config file butter reads.
     pub fn global_config(&self) -> PathBuf {
         self.config_home.join("butter/butter.toml")

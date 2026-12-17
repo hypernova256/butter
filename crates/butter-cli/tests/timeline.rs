@@ -1,38 +1,10 @@
 mod common;
 
-use std::io::Write;
-use std::process::Stdio;
-
 use common::TestRepo;
 use serde_json::{Value, json};
 
-/// Runs `butter hook <args>` with `payload` on standard input, and returns
-/// its exit success and standard error.
-fn hook(repo: &TestRepo, args: &[&str], payload: &str) -> (bool, String) {
-    let mut full_args = vec!["hook"];
-    full_args.extend_from_slice(args);
-    let mut child = repo
-        .std_command(&full_args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
-}
-
 fn claude(repo: &TestRepo, payload: Value) {
-    let (ok, stderr) = hook(repo, &["claude-code"], &payload.to_string());
+    let (ok, stderr) = repo.hook(&["claude-code"], &payload.to_string());
     assert!(ok && stderr.is_empty(), "{stderr}");
 }
 
@@ -118,7 +90,7 @@ fn records_butter_events_from_plugins() {
     let cwd = path.trim_end();
 
     let send = |payload: Value| {
-        let (ok, stderr) = hook(&repo, &["event"], &payload.to_string());
+        let (ok, stderr) = repo.hook(&["event"], &payload.to_string());
         assert!(ok && stderr.is_empty(), "{stderr}");
     };
     send(
@@ -148,14 +120,14 @@ fn records_butter_events_from_plugins() {
 fn hooks_never_fail_the_agent() {
     let repo = TestRepo::empty();
     let outside = json!({"cwd": repo.root.to_str().unwrap(), "hook_event_name": "Stop"});
-    let (ok, stderr) = hook(&repo, &["claude-code"], &outside.to_string());
+    let (ok, stderr) = repo.hook(&["claude-code"], &outside.to_string());
     assert!(ok && stderr.is_empty(), "{stderr}");
 
     let repo = TestRepo::new();
-    let (ok, stderr) = hook(&repo, &["claude-code"], "not json");
+    let (ok, stderr) = repo.hook(&["claude-code"], "not json");
     assert!(ok);
     assert!(stderr.contains("isn't JSON"), "{stderr}");
-    let (ok, stderr) = hook(&repo, &["event"], &json!({"event": "dance"}).to_string());
+    let (ok, stderr) = repo.hook(&["event"], &json!({"event": "dance"}).to_string());
     assert!(ok);
     assert!(stderr.contains("unknown event"), "{stderr}");
 }
@@ -239,8 +211,7 @@ fn edit_tools_record_paths_but_never_file_contents() {
         }),
     );
     let patch = "*** Begin Patch\n*** Add File: new.rs\n+API_KEY=xyz\n*** Update File: old.rs\n*** End Patch";
-    let (ok, stderr) = hook(
-        &repo,
+    let (ok, stderr) = repo.hook(
         &["codex"],
         &json!({
             "cwd": cwd, "hook_event_name": "PostToolUse", "tool_name": "apply_patch",
@@ -325,7 +296,7 @@ fn contents_are_stripped_from_tools_butter_doesnt_know() {
         "event": "tool", "tool": "apply_patch", "harness": "opencode", "cwd": cwd,
         "input": {"patchText": "*** Begin Patch\n*** Update File: b.rs\n+SECRET=4\n*** End Patch"}
     });
-    let (ok, stderr) = hook(&repo, &["event"], &send.to_string());
+    let (ok, stderr) = repo.hook(&["event"], &send.to_string());
     assert!(ok && stderr.is_empty(), "{stderr}");
 
     let tools = tool_events(&repo);

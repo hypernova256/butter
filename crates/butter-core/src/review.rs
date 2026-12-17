@@ -249,10 +249,10 @@ pub fn reviews(repo: &Repo, commit: &Commit) -> Result<Vec<Review>> {
     let mut found = Vec::new();
     for entry in entries.take(MAX_ATTESTATIONS) {
         let entry = entry.map_err(io_error(format!("reading {}", dir.display())))?;
-        let Some(file) = read_attestation(&entry.path()) else {
+        let Some(file) = read_signed_file(&entry.path()) else {
             continue;
         };
-        let Some((text, signature)) = split_attestation(&file) else {
+        let Some((text, signature)) = split_signed(&file) else {
             continue;
         };
         let Ok((payload, reviewer)) = verify(text, signature, &reviewers) else {
@@ -271,7 +271,7 @@ pub fn reviews(repo: &Repo, commit: &Commit) -> Result<Vec<Review>> {
 }
 
 /// Reads a regular file, never following a symlink or waiting on a pipe.
-fn read_attestation(path: &Path) -> Option<String> {
+pub(crate) fn read_signed_file(path: &Path) -> Option<String> {
     use rustix::fs::{Mode, OFlags};
     use std::io::Read;
 
@@ -287,10 +287,10 @@ fn read_attestation(path: &Path) -> Option<String> {
     Some(text)
 }
 
-/// Splits an attestation file into the payload and the armored signature.
-/// Payload lines all start with a field name, so none can be the
+/// Splits a signed file into the signed text and the armored signature.
+/// Signed lines all start with a field name, so none can be the
 /// signature's first line.
-fn split_attestation(file: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_signed(file: &str) -> Option<(&str, &str)> {
     let start = file.find(&format!("\n{SIGNATURE_START}"))? + 1;
     Some(file.split_at(start))
 }
@@ -298,47 +298,61 @@ fn split_attestation(file: &str) -> Option<(&str, &str)> {
 /// Checks that `signature` is a valid review signature over `text` by one of
 /// `reviewers`, made with a security key a person touched.
 pub fn verify(text: &str, signature: &str, reviewers: &[Reviewer]) -> Result<(Payload, Reviewer)> {
-    let invalid = |why: &str| Error::Review(format!("the review signature {why}"));
-    let payload = Payload::decode(text).ok_or_else(|| invalid("covers an unknown payload"))?;
-    let sig = SshSig::from_pem(signature.trim()).map_err(|_| invalid("isn't an SSH signature"))?;
-    if sig.namespace() != NAMESPACE {
-        return Err(invalid("isn't for butter reviews"));
+    let payload = Payload::decode(text)
+        .ok_or_else(|| Error::Review("the review covers an unknown payload".to_owned()))?;
+    let reviewer = verify_signature(NAMESPACE, text, signature, reviewers)
+        .map_err(|why| Error::Review(format!("the review signature {why}")))?;
+    Ok((payload, reviewer))
+}
+
+/// Checks that `signature` is a valid signature over `text` in `namespace`
+/// by one of `reviewers`, made with a security key a person touched. Returns
+/// the reviewer, or why it isn't valid.
+pub(crate) fn verify_signature(
+    namespace: &str,
+    text: &str,
+    signature: &str,
+    reviewers: &[Reviewer],
+) -> std::result::Result<Reviewer, &'static str> {
+    let sig = SshSig::from_pem(signature.trim()).map_err(|_| "isn't an SSH signature")?;
+    if sig.namespace() != namespace {
+        return Err("is for something else");
     }
     let reviewer = reviewers
         .iter()
         .find(|reviewer| reviewer.key.key_data() == sig.public_key())
-        .ok_or_else(|| invalid("was made with a key that isn't a trusted reviewer's"))?;
+        .ok_or("was made with a key that isn't a trusted reviewer's")?;
     let key = &reviewer.key;
     if !is_security_key(key) {
-        return Err(invalid("wasn't made with a security key"));
+        return Err("wasn't made with a security key");
     }
     // The flags byte's position depends on the signature matching the key.
     if sig.algorithm() != key.algorithm() {
-        return Err(invalid("doesn't match its key's type"));
+        return Err("doesn't match its key's type");
     }
     // Credentials for websites have other application strings, so a touch
-    // meant for a website can never sign a review.
+    // meant for a website can never sign for butter.
     let application = match key.key_data() {
         ssh_key::public::KeyData::SkEd25519(sk) => sk.application(),
         ssh_key::public::KeyData::SkEcdsaSha2NistP256(sk) => sk.application(),
         _ => "",
     };
     if !application.starts_with("ssh:") {
-        return Err(invalid("was made with a key that isn't for SSH"));
+        return Err("was made with a key that isn't for SSH");
     }
-    key.verify(NAMESPACE, text.as_bytes(), &sig)
-        .map_err(|_| invalid("doesn't match the review"))?;
+    key.verify(namespace, text.as_bytes(), &sig)
+        .map_err(|_| "doesn't match what it signs")?;
     // A security key signature ends with a flags byte and a 4-byte counter.
     let bytes = sig.signature_bytes();
     let flags = bytes
         .len()
         .checked_sub(5)
         .map(|at| bytes[at])
-        .ok_or_else(|| invalid("is too short"))?;
+        .ok_or("is too short")?;
     if flags & USER_PRESENT == 0 {
-        return Err(invalid("was made without touching the security key"));
+        return Err("was made without touching the security key");
     }
-    Ok((payload, reviewer.clone()))
+    Ok(reviewer.clone())
 }
 
 #[derive(Default, Deserialize)]
@@ -640,11 +654,14 @@ mod tests {
             "isn't a trusted reviewer's",
         );
         rejects(
-            &setup.key.sign_in("git", text.as_bytes(), true),
-            "isn't for butter reviews",
+            &setup.key.sign_in("butter-trust", text.as_bytes(), true),
+            "is for something else",
         );
         let other = text.clone() + "x";
-        rejects(&setup.key.sign(other.as_bytes(), true), "doesn't match");
+        rejects(
+            &setup.key.sign(other.as_bytes(), true),
+            "doesn't match what it signs",
+        );
         rejects("not a signature", "isn't an SSH signature");
         assert!(reviewed_by(&setup, &commit).is_empty());
     }
