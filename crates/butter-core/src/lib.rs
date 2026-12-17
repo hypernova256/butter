@@ -9,6 +9,7 @@ pub mod revision;
 pub mod rewrite;
 pub mod tree;
 pub mod working_copy;
+pub mod workspace;
 
 pub use error::{Error, Result};
 pub use repo::Repo;

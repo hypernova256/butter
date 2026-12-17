@@ -28,6 +28,15 @@ pub enum Error {
     WorkspaceChanged(String),
     #[error("commit is the working copy of workspace {0:?}; only that workspace can change it")]
     OtherWorkspace(String),
+    #[error(
+        "{0:?} isn't a valid workspace name; use up to 64 letters, digits, `.`, `_`, \
+         and `-`, not starting with `.` or `-`"
+    )]
+    InvalidWorkspaceName(String),
+    #[error("{0}")]
+    CantForget(String),
+    #[error("a workspace named {0:?} already exists")]
+    WorkspaceExists(String),
     #[error("there's no workspace named {0:?}")]
     UnknownWorkspace(String),
     #[error("the root commit can't be changed")]

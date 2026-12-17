@@ -106,6 +106,22 @@ pub fn update_files(repo: &Repo) -> Result<()> {
     finish_checkout(repo, &journal, Expect::Tracked)
 }
 
+/// Records a checkout that the next snapshot in the workspace will carry
+/// out.
+pub(crate) fn start_checkout(
+    workspace_dir: &std::path::Path,
+    from_tree: ObjectId,
+    to_tree: ObjectId,
+    commit_id: ObjectId,
+) -> Result<()> {
+    Journal {
+        from_tree,
+        to_tree,
+        commit_id,
+    }
+    .save(workspace_dir)
+}
+
 /// Checks out the journal's target tree, saves the new state, and removes
 /// the journal.
 fn finish_checkout(repo: &Repo, journal: &Journal, expect: Expect) -> Result<()> {

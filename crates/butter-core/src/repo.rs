@@ -54,6 +54,9 @@ pub struct Repo {
     repo_dir: PathBuf,
     store: Store,
     config: Config,
+    /// The global config file this repository was opened with, so other
+    /// workspaces open with the same settings.
+    global_config: Option<PathBuf>,
     op_id: ObjectId,
     operation: Operation,
     view: View,
@@ -166,11 +169,18 @@ impl Repo {
             repo_dir,
             store,
             config,
+            global_config: global_config.map(Path::to_owned),
             op_id,
             operation,
             view,
             _workspace_lock: lock,
         })
+    }
+
+    /// Opens another workspace of this repository, waiting for any command
+    /// using it to finish.
+    pub fn open_other(&self, root: &Path) -> Result<Repo> {
+        Repo::open(root, self.global_config.as_deref(), &mut || {})
     }
 
     /// The root of this workspace's files.
@@ -312,6 +322,37 @@ impl Repo {
         self.view = view;
         Ok(op_id)
     }
+}
+
+/// Creates the `.butter` directory of a new, non-default workspace at
+/// `root`, pointing at the shared repository directory.
+pub(crate) fn create_workspace_dir(
+    root: &Path,
+    repo_dir: &Path,
+    name: &str,
+    commit_id: ObjectId,
+    tree_id: ObjectId,
+) -> Result<()> {
+    let dir = root.join(REPO_DIR);
+    fs::create_dir(&dir).map_err(io_error(format!("creating {}", dir.display())))?;
+    let repo_dir = repo_dir
+        .to_str()
+        .ok_or_else(|| Error::Damaged(format!("{} isn't valid UTF-8", repo_dir.display())))?;
+    write_atomic(
+        &dir.join(REPO_POINTER_FILE),
+        format!("{repo_dir}\n").as_bytes(),
+    )
+    .map_err(io_error(format!("writing {}", dir.display())))?;
+    write_atomic(
+        &dir.join(WORKSPACE_NAME_FILE),
+        format!("{name}\n").as_bytes(),
+    )
+    .map_err(io_error(format!("writing {}", dir.display())))?;
+    // The directory starts out empty, with a pending checkout of the commit.
+    // Whichever command opens the workspace first finishes it, so the empty
+    // directory is never recorded as deleting every file.
+    crate::working_copy::State::new(commit_id, empty_tree_id()).save(&dir)?;
+    crate::working_copy::start_checkout(&dir, empty_tree_id(), tree_id, commit_id)
 }
 
 pub fn empty_tree_id() -> ObjectId {
@@ -541,6 +582,7 @@ mod tests {
             repo_dir: workspace_dir.clone(),
             store: Store::open(&workspace_dir.join("store")),
             config: Config::default(),
+            global_config: None,
             op_id: first.op_id,
             operation: first.operation.clone(),
             view: first.view.clone(),
