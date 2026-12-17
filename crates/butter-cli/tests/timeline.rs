@@ -367,3 +367,41 @@ fn large_tool_input_always_fits_as_valid_json() {
     );
     assert_eq!(timeline(&repo).len(), 2);
 }
+
+#[test]
+fn secrets_in_prompts_and_tool_input_are_shown_redacted() {
+    let repo = TestRepo::new();
+    let cwd = repo.root.to_str().unwrap();
+    let token = "ghp_8xZq2Lm4Rt7Vw1Ny5Kb9Pc3Hd6Fj0Sg2Ue4A";
+    claude(
+        &repo,
+        json!({"cwd": cwd, "hook_event_name": "UserPromptSubmit", "prompt": format!("use {token} please")}),
+    );
+    claude(
+        &repo,
+        json!({
+            "cwd": cwd, "hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "tool_input": {"command": format!("curl -H 'Authorization: token {token}' https://api.github.com")}
+        }),
+    );
+
+    let human = repo.butter(&["timeline"]);
+    assert!(!human.contains(token), "{human}");
+    assert!(
+        human.contains("use [auto-redacted: github-pat] please"),
+        "{human}"
+    );
+    let events = timeline(&repo);
+    let all = serde_json::to_string(&events).unwrap();
+    assert!(!all.contains(token), "{all}");
+    let prompt = events
+        .iter()
+        .find(|event| event["kind"] == "prompt")
+        .unwrap();
+    assert_eq!(prompt["redacted"], json!(["github-pat"]));
+    let tool = events.iter().find(|event| event["kind"] == "tool").unwrap();
+    assert!(
+        tool["input"].as_str().unwrap().contains("[auto-redacted: "),
+        "{tool}"
+    );
+}

@@ -29,7 +29,12 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     let repo = ui::open_repo(global)?;
     let id = resolve(&repo, &args.revision)?;
     let commit = repo.read_commit(&id)?;
-    let events = events(&repo, &commit.change_id)?;
+    // Secrets the scanner found are never shown; the originals stay in the
+    // local timeline.
+    let events: Vec<Event> = events(&repo, &commit.change_id)?
+        .iter()
+        .map(Event::redacted)
+        .collect();
     let mut out = ui::stdout();
 
     if args.json {
@@ -141,6 +146,9 @@ struct JsonEvent {
     input: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     files: Option<Vec<JsonFile>>,
+    /// The rules whose findings were redacted from the text.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    redacted: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -186,6 +194,11 @@ fn json_event(repo: &Repo, event: &Event) -> Result<JsonEvent> {
         tool: None,
         input: None,
         files: None,
+        redacted: event
+            .findings
+            .iter()
+            .map(|finding| finding.rule.clone())
+            .collect(),
     };
     match &event.kind {
         EventKind::Prompt { text } => (entry.kind, entry.text) = ("prompt", Some(text.clone())),

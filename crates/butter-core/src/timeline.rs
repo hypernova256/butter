@@ -17,8 +17,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use butter_scan::Scanner;
 use butter_store::durable::{random_name, sync_dir};
-use butter_store::{Actor, Agent, ChangeId, Event, EventKind};
+use butter_store::{Actor, Agent, ChangeId, Event, EventKind, Finding};
 
 use crate::error::{Result, io_error};
 use crate::repo::{Repo, now};
@@ -40,7 +41,14 @@ pub const MAX_TOOL_INPUT_LEN: usize = 16 * 1024;
 
 const TRUNCATED: &str = "… (truncated)";
 
+/// How far past a cut [`truncate`] looks for a secret crossing it.
+const SECRET_WINDOW: usize = 4096;
+
 /// Cuts `text` to at most `max` bytes, on a character boundary, and says so.
+///
+/// A cut never splits a secret: if one crosses the cut, the text is cut
+/// before it, so a secret is either kept whole, where the scanner finds and
+/// redacts it, or left out.
 pub fn truncate(mut text: String, max: usize) -> String {
     if text.len() <= max {
         return text;
@@ -49,12 +57,24 @@ pub fn truncate(mut text: String, max: usize) -> String {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
+    // Secrets are short, so scanning a little past the cut finds any that
+    // cross it.
+    let mut window = (end + SECRET_WINDOW).min(text.len());
+    while !text.is_char_boundary(window) {
+        window -= 1;
+    }
+    for finding in Scanner::default_rules().scan(&text[..window]) {
+        if finding.start < end && finding.end > end {
+            end = finding.start;
+        }
+    }
     text.truncate(end);
     text.push_str(TRUNCATED);
     text
 }
 
-/// An event happening now.
+/// An event happening now. Text is truncated to its limit and scanned for
+/// secrets.
 pub fn event(actor: Actor, kind: EventKind) -> Event {
     let kind = match kind {
         EventKind::Prompt { text } => EventKind::Prompt {
@@ -75,10 +95,23 @@ pub fn event(actor: Actor, kind: EventKind) -> Event {
         },
         other => other,
     };
+    let findings = kind
+        .text()
+        .map(|text| Scanner::default_rules().scan(text))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|finding| Finding {
+            rule: finding.rule,
+            // Text is at most 64 KiB, so offsets fit.
+            start: finding.start as u32,
+            end: finding.end as u32,
+        })
+        .collect();
     Event {
         time: now(),
         actor,
         kind,
+        findings,
     }
 }
 
@@ -288,6 +321,32 @@ pub fn contributors(events: &[Event]) -> Contributors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TOKEN: &str = "ghp_8xZq2Lm4Rt7Vw1Ny5Kb9Pc3Hd6Fj0Sg2Ue4A";
+
+    #[test]
+    fn events_record_the_secrets_in_their_text() {
+        let event = summary(&format!("use {TOKEN} for the API"));
+        assert_eq!(event.findings.len(), 1);
+        let finding = &event.findings[0];
+        assert_eq!(finding.rule, "github-pat");
+        let EventKind::Summary { text } = &event.kind else {
+            unreachable!()
+        };
+        assert_eq!(&text[finding.start as usize..finding.end as usize], TOKEN);
+        let EventKind::Summary { text } = event.redacted().kind else {
+            unreachable!()
+        };
+        assert_eq!(text, "use [auto-redacted: github-pat] for the API");
+    }
+
+    #[test]
+    fn truncating_never_splits_a_secret() {
+        let text = format!("{}{TOKEN} and more", "x ".repeat(40));
+        let cut = truncate(text, 100);
+        assert!(!cut.contains("ghp_"), "{cut}");
+        assert!(cut.ends_with(TRUNCATED), "{cut}");
+    }
 
     #[test]
     fn truncates_on_character_boundaries() {
