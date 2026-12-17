@@ -26,13 +26,32 @@ const SHARED_TABLES: [&str; 0] = [];
 
 /// Tables only the global config can set. Experimental features are opt-in
 /// per person, not per directory or project.
-const GLOBAL_TABLES: [&str; 1] = ["experimental"];
+/// Reviewers are global too: a review key listed in a repository could be
+/// one an agent made.
+const GLOBAL_TABLES: [&str; 2] = ["experimental", "review"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub user: UserConfig,
     pub experimental: ExperimentalConfig,
+    pub review: ReviewConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ReviewConfig {
+    /// Your security key, as a key file that `ssh-keygen -Y sign` can use.
+    pub key: Option<PathBuf>,
+    /// Other people whose reviews count.
+    pub reviewers: Vec<ReviewerConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReviewerConfig {
+    pub name: String,
+    /// The public key, in OpenSSH format.
+    pub key: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

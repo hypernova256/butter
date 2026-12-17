@@ -52,6 +52,8 @@ pub enum Error {
     WorkspaceDirMissing(String, PathBuf),
     #[error("there's no workspace named {0:?}")]
     UnknownWorkspace(String),
+    #[error("{0}")]
+    Review(String),
     #[error("the root commit can't be changed")]
     RootCommit,
     #[error("there is no earlier operation to undo in this workspace")]

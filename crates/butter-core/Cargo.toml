@@ -10,16 +10,23 @@ repository.workspace = true
 [dependencies]
 blake3.workspace = true
 butter-store.workspace = true
+ed25519-dalek = { workspace = true, optional = true }
 ignore.workspace = true
 jiff.workspace = true
 rayon.workspace = true
 rustix = { workspace = true, features = ["process"] }
 serde.workspace = true
 similar.workspace = true
+ssh-key.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 
+[features]
+# A software stand-in for a security key, for tests.
+test-support = ["dep:ed25519-dalek"]
+
 [dev-dependencies]
+ed25519-dalek.workspace = true
 tempfile.workspace = true
 
 [lints]

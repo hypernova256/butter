@@ -5,6 +5,7 @@ pub mod diff;
 pub mod error;
 pub mod operation;
 pub mod repo;
+pub mod review;
 pub mod revision;
 pub mod rewrite;
 pub mod timeline;
