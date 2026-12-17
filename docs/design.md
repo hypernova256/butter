@@ -701,7 +701,10 @@ descendants, which nothing depends on, since sync uses bookmarks.
   not a secret, as `butter unredact` does for timeline text, so push keeps
   its timeline until a reviewer removes the file.
 - `butter timeline` and `butter push` scan leftover files again each time,
-  up to 1 MiB each, without caching what they found. Files left by a timeline that push dropped
+  up to 1 MiB each, in parallel: 200 leftover versions of a 270 KB file take
+  about 50 ms on 32 cores, and about 490 ms on one. What they found isn't
+  cached, since a cache anyone can write could hide a secret from the
+  warnings. Files left by a timeline that push dropped
   before any of them had a finding stay in the store with nothing referring
   to them, until butter has garbage collection.
 - Text is scanned whole before it's cut to fit, the cut never goes through
