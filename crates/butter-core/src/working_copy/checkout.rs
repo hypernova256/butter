@@ -17,6 +17,7 @@ use std::path::Path;
 use butter_store::durable::random_name;
 use butter_store::object::{ObjectKind, names_match};
 use butter_store::{EntryKind, ObjectId, Store};
+use rayon::prelude::*;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 
@@ -117,34 +118,44 @@ pub(crate) fn checkout(
         }
     }
 
-    for change in &changes {
-        let Some(entry) = change.after else {
-            continue;
-        };
-        let (parent, name) = split_parent(&change.path);
-        let dir = open_dir(&root_dir, parent, true)?.expect("open_dir creates directories");
-        let contents = store.read_blob(&entry.id)?;
-        let tmp_name = random_name();
-        write_tmp(&tmp_dir, &tmp_name, entry.kind, &contents)
-            .map_err(|err| checkout_error(&change.path, "write", err))?;
-        if let Err(err) = rustix::fs::renameat(&tmp_dir, &tmp_name, &dir, OsStr::from_bytes(name)) {
-            let _ = rustix::fs::unlinkat(&tmp_dir, &tmp_name, AtFlags::empty());
-            return Err(checkout_error(&change.path, "replace", err));
-        }
-        let stat = rustix::fs::statat(&dir, OsStr::from_bytes(name), AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|err| checkout_error(&change.path, "read", err))?;
-        files.insert(
-            change.path.clone(),
-            FileState {
-                kind: entry.kind,
-                size: size(&stat),
-                mtime_ns: mtime_ns(&stat),
-                inode: inode(&stat),
-                id: entry.id,
-            },
-        );
-    }
+    // Each file is written independently, so write them in parallel.
+    let written: Vec<(Vec<u8>, FileState)> = changes
+        .par_iter()
+        .filter_map(|change| change.after.map(|entry| (change, entry)))
+        .map(|(change, entry)| write_file(store, &root_dir, &tmp_dir, &change.path, entry))
+        .collect::<Result<_>>()?;
+    files.extend(written);
     Ok(files)
+}
+
+/// Writes one file into place and returns its new state.
+fn write_file(
+    store: &Store,
+    root_dir: &OwnedFd,
+    tmp_dir: &OwnedFd,
+    path: &[u8],
+    entry: FileEntry,
+) -> Result<(Vec<u8>, FileState)> {
+    let (parent, name) = split_parent(path);
+    let dir = open_dir(root_dir, parent, true)?.expect("open_dir creates directories");
+    let contents = store.read_blob(&entry.id)?;
+    let tmp_name = random_name();
+    write_tmp(tmp_dir, &tmp_name, entry.kind, &contents)
+        .map_err(|err| checkout_error(path, "write", err))?;
+    if let Err(err) = rustix::fs::renameat(tmp_dir, &tmp_name, &dir, OsStr::from_bytes(name)) {
+        let _ = rustix::fs::unlinkat(tmp_dir, &tmp_name, AtFlags::empty());
+        return Err(checkout_error(path, "replace", err));
+    }
+    let stat = rustix::fs::statat(&dir, OsStr::from_bytes(name), AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|err| checkout_error(path, "read", err))?;
+    let state = FileState {
+        kind: entry.kind,
+        size: size(&stat),
+        mtime_ns: mtime_ns(&stat),
+        inode: inode(&stat),
+        id: entry.id,
+    };
+    Ok((path.to_vec(), state))
 }
 
 /// Checks everything that could make the checkout fail or lose data, before
