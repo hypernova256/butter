@@ -44,6 +44,10 @@ pub enum Error {
     CantForget(String),
     #[error("a workspace named {0:?} already exists")]
     WorkspaceExists(String),
+    #[error("{1} is in the way of workspace {0:?}; move or delete it, then try again")]
+    WorkspaceDirInTheWay(String, PathBuf),
+    #[error("workspace {0:?}'s directory {1} is missing; run `butter workspace forget {0}`")]
+    WorkspaceDirMissing(String, PathBuf),
     #[error("there's no workspace named {0:?}")]
     UnknownWorkspace(String),
     #[error("the root commit can't be changed")]

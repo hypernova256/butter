@@ -172,6 +172,12 @@ impl Repo {
     fn open_at(root: &Path, global_config: Option<&Path>, lock: Lock<'_>) -> Result<Option<Repo>> {
         let root = root.to_owned();
         let workspace_dir = root.join(REPO_DIR);
+        let own_dir = fs::canonicalize(&root).map(|root| root.join(REPO_DIR));
+        let real = is_real_dir(&workspace_dir)
+            && matches!((own_dir, fs::canonicalize(&workspace_dir)), (Ok(a), Ok(b)) if a == b);
+        if !real {
+            return Err(Error::NotThisWorkspace(root));
+        }
         let (repo_dir, workspace) = match read_trimmed(&workspace_dir.join(REPO_POINTER_FILE))? {
             None => (workspace_dir.clone(), DEFAULT_WORKSPACE.to_owned()),
             Some(repo_dir) => {
@@ -264,12 +270,17 @@ impl Repo {
             .workspaces
             .get(name)
             .ok_or_else(|| Error::UnknownWorkspace(name.to_owned()))?;
-        Ok(workspace_root(&self.repo_dir, workspace))
+        let root = workspace_root(&self.repo_dir, workspace);
+        // Without its pointer file, the directory would open as a default
+        // workspace, or not at all.
+        if name != DEFAULT_WORKSPACE && !root.join(REPO_DIR).join(REPO_POINTER_FILE).is_file() {
+            return Err(Error::WorkspaceDirMissing(name.to_owned(), root));
+        }
+        Ok(root)
     }
 
     fn check_same_repo(&self, other: &Repo, name: &str) -> Result<()> {
-        let same = other.workspace == name
-            && fs::canonicalize(&other.repo_dir).ok() == fs::canonicalize(&self.repo_dir).ok();
+        let same = other.workspace == name && same_dir(&other.repo_dir, &self.repo_dir);
         if same {
             Ok(())
         } else {
@@ -511,13 +522,29 @@ fn find_root(start: &Path) -> Result<PathBuf> {
         .ancestors()
         .find(|dir| {
             let dot_butter = dir.join(REPO_DIR);
-            dot_butter.is_dir()
+            is_real_dir(&dot_butter)
                 && [OP_HEAD_FILE, REPO_POINTER_FILE, "store"]
                     .iter()
                     .any(|marker| dot_butter.join(marker).exists())
         })
         .map(Path::to_owned)
         .ok_or_else(|| Error::NotARepository(start.to_owned()))
+}
+
+/// Whether `path` is a directory and not a symlink to one. A symlinked
+/// `.butter` could make one repository's metadata appear inside another
+/// directory.
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Whether two paths name the same existing directory. Paths that can't be
+/// resolved never match.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Checks that the view lists `root` as the workspace named `name`.
@@ -527,7 +554,7 @@ fn check_workspace_identity(view: &View, name: &str, root: &Path, repo_dir: &Pat
         .get(name)
         .map(|workspace| workspace_root(repo_dir, workspace));
     let matches = match listed {
-        Some(listed) => fs::canonicalize(&listed).ok() == fs::canonicalize(root).ok(),
+        Some(listed) => same_dir(&listed, root),
         None => false,
     };
     if matches {
@@ -539,7 +566,7 @@ fn check_workspace_identity(view: &View, name: &str, root: &Path, repo_dir: &Pat
 
 /// Opens and locks `path`, creating it if needed. Calls `on_wait` if
 /// another process holds the lock, then waits for it.
-fn lock_file(path: &Path, on_wait: &mut dyn FnMut()) -> Result<File> {
+pub(crate) fn lock_file(path: &Path, on_wait: &mut dyn FnMut()) -> Result<File> {
     if let Some(dir) = path.parent() {
         match fs::create_dir(dir) {
             Ok(()) => {}
