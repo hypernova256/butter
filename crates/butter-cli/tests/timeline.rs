@@ -300,3 +300,70 @@ fn a_timeline_failure_never_fails_the_command() {
     // The snapshot was recorded even though its timeline entry wasn't.
     assert_eq!(repo.butter(&["diff", "--summary"]), "A file\n");
 }
+
+#[test]
+fn contents_are_stripped_from_tools_butter_doesnt_know() {
+    let repo = TestRepo::new();
+    let cwd = repo.root.to_str().unwrap();
+    for (tool, input) in [
+        ("write_file", json!({"path": "a", "content": "SECRET=1"})),
+        (
+            "str_replace_based_edit_tool",
+            json!({"path": "a", "old_str": "x", "new_str": "SECRET=2"}),
+        ),
+        (
+            "Update",
+            json!({"file_path": "a", "new_string": "SECRET=3"}),
+        ),
+    ] {
+        claude(
+            &repo,
+            json!({"cwd": cwd, "hook_event_name": "PostToolUse", "tool_name": tool, "tool_input": input}),
+        );
+    }
+    let send = json!({
+        "event": "tool", "tool": "apply_patch", "harness": "opencode", "cwd": cwd,
+        "input": {"patchText": "*** Begin Patch\n*** Update File: b.rs\n+SECRET=4\n*** End Patch"}
+    });
+    let (ok, stderr) = hook(&repo, &["event"], &send.to_string());
+    assert!(ok && stderr.is_empty(), "{stderr}");
+
+    let tools = tool_events(&repo);
+    let all = serde_json::to_string(&tools).unwrap();
+    assert!(!all.contains("SECRET"), "{all}");
+    let patch: Value = serde_json::from_str(tools[3]["input"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        patch["files"],
+        json!([{"action": "update", "path": "b.rs"}])
+    );
+}
+
+#[test]
+fn large_tool_input_always_fits_as_valid_json() {
+    let repo = TestRepo::new();
+    let todos: Vec<Value> = (0..20)
+        .map(|index| json!({"content": format!("{index}"), "activeForm": "y".repeat(1500)}))
+        .collect();
+    claude(
+        &repo,
+        json!({
+            "cwd": repo.root.to_str().unwrap(), "hook_event_name": "PostToolUse",
+            "tool_name": "TodoWrite", "tool_input": {"todos": todos},
+            "session_id": "s".repeat(2_000_000)
+        }),
+    );
+    let tools = tool_events(&repo);
+    assert_eq!(tools.len(), 1, "the event was recorded");
+    let input = tools[0]["input"].as_str().unwrap();
+    assert!(input.len() <= 16 * 1024, "{}", input.len());
+    let parsed: Value = serde_json::from_str(input).unwrap();
+    assert!(parsed["todos"].is_array());
+    assert!(tools[0]["actor"]["session"].as_str().unwrap().len() <= 256);
+
+    // A later event still records, so the journal wasn't damaged.
+    claude(
+        &repo,
+        json!({"cwd": repo.root.to_str().unwrap(), "hook_event_name": "Stop", "last_assistant_message": "ok"}),
+    );
+    assert_eq!(timeline(&repo).len(), 2);
+}

@@ -51,6 +51,34 @@ const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The most kept from any one string in a tool's input.
 const MAX_INPUT_STRING_LEN: usize = 2048;
 
+/// The most hook input read. Harnesses send far less; this only stops a
+/// runaway payload from exhausting memory.
+const MAX_HOOK_INPUT_LEN: u64 = 64 << 20;
+
+/// The most kept from an agent's name, model, harness, or session ID.
+const MAX_AGENT_FIELD_LEN: usize = 256;
+
+/// Keys whose values hold file contents or patches in some tool's input.
+/// They're stripped from every tool, so a tool butter doesn't know by name
+/// still can't record what it writes.
+const CONTENT_KEYS: [&str; 15] = [
+    "content",
+    "file_text",
+    "new_string",
+    "old_string",
+    "newString",
+    "oldString",
+    "newText",
+    "oldText",
+    "new_str",
+    "old_str",
+    "insert_text",
+    "new_source",
+    "patchText",
+    "patch",
+    "diff",
+];
+
 /// The fields of the hook JSON that butter reads. Claude Code and Codex send
 /// the same names; butter's own events use `event`, `text`, `tool`, `input`,
 /// `harness`, `agent`, and `session`. Everything else, notably
@@ -101,7 +129,8 @@ enum Format {
 }
 
 fn record(global: &ui::Global, format: Format) -> Result<()> {
-    let input: Input = serde_json::from_reader(std::io::BufReader::new(std::io::stdin()))
+    let stdin = std::io::Read::take(std::io::stdin(), MAX_HOOK_INPUT_LEN);
+    let input: Input = serde_json::from_reader(std::io::BufReader::new(stdin))
         .context("the hook's input isn't JSON")?;
 
     let dir = match &input.cwd {
@@ -133,9 +162,10 @@ fn record(global: &ui::Global, format: Format) -> Result<()> {
 ///
 /// Edit tools carry the text they write, which can include secrets and, for
 /// ignored files such as `.env`, contents butter otherwise never records. For
-/// them only the paths and the size of everything else are kept. Every other
-/// string is cut to [`MAX_INPUT_STRING_LEN`], so the result is always valid
-/// JSON.
+/// tools known to edit files, only the paths and the size of everything else
+/// are kept, and for every tool, values under keys that hold contents are
+/// replaced with their size. The result always fits the timeline's limit for
+/// tool input and is always valid JSON.
 fn tool_input(tool: &str, input: Option<Value>) -> String {
     let Some(mut input) = input else {
         return String::new();
@@ -148,9 +178,64 @@ fn tool_input(tool: &str, input: Option<Value>) -> String {
         "write" | "edit" | "multiedit" | "notebookedit" | "str_replace_editor"
     ) {
         strip_contents(&mut input);
+    } else {
+        strip_content_keys(&mut input);
     }
-    cut_strings(&mut input);
-    input.to_string()
+    fit(input)
+}
+
+/// Shrinks `input` until its JSON fits the timeline's limit for tool input:
+/// first by cutting strings shorter, then by dropping trailing array items.
+fn fit(mut input: Value) -> String {
+    let limit = butter_core::timeline::MAX_TOOL_INPUT_LEN;
+    for max_string in [MAX_INPUT_STRING_LEN, 512, 128, 32] {
+        cut_strings(&mut input, max_string);
+        let text = input.to_string();
+        if text.len() <= limit {
+            return text;
+        }
+    }
+    for max_items in [64, 16, 4, 1, 0] {
+        cut_arrays(&mut input, max_items);
+        let text = input.to_string();
+        if text.len() <= limit {
+            return text;
+        }
+    }
+    serde_json::json!({"truncated": true}).to_string()
+}
+
+/// Replaces values under [`CONTENT_KEYS`] with their size, at any depth.
+fn strip_content_keys(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                if CONTENT_KEYS.contains(&key.as_str()) {
+                    *value = Value::String(format!("<{} bytes>", value.to_string().len()));
+                } else {
+                    strip_content_keys(value);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_content_keys),
+        _ => {}
+    }
+}
+
+/// Drops array items past `max`, noting how many were dropped.
+fn cut_arrays(value: &mut Value, max: usize) {
+    match value {
+        Value::Array(items) => {
+            if items.len() > max {
+                let dropped = items.len() - max;
+                items.truncate(max);
+                items.push(Value::String(format!("<{dropped} more>")));
+            }
+            items.iter_mut().for_each(|item| cut_arrays(item, max));
+        }
+        Value::Object(map) => map.values_mut().for_each(|item| cut_arrays(item, max)),
+        _ => {}
+    }
 }
 
 /// Keys whose values are file paths rather than contents.
@@ -187,6 +272,7 @@ fn patch_paths(input: &Value) -> Value {
         Value::String(text) => text.as_str(),
         _ => input
             .get("command")
+            .or_else(|| input.get("patchText"))
             .or_else(|| input.get("patch"))
             .or_else(|| input.get("input"))
             .and_then(Value::as_str)
@@ -208,14 +294,14 @@ fn patch_paths(input: &Value) -> Value {
     serde_json::json!({"files": files, "patch": format!("<{} bytes>", patch.len())})
 }
 
-/// Cuts every string in `value` to [`MAX_INPUT_STRING_LEN`].
-fn cut_strings(value: &mut Value) {
+/// Cuts every string in `value` to `max` bytes.
+fn cut_strings(value: &mut Value, max: usize) {
     match value {
         Value::String(text) => {
-            *text = butter_core::timeline::truncate(std::mem::take(text), MAX_INPUT_STRING_LEN);
+            *text = butter_core::timeline::truncate(std::mem::take(text), max);
         }
-        Value::Array(items) => items.iter_mut().for_each(cut_strings),
-        Value::Object(map) => map.values_mut().for_each(cut_strings),
+        Value::Array(items) => items.iter_mut().for_each(|item| cut_strings(item, max)),
+        Value::Object(map) => map.values_mut().for_each(|item| cut_strings(item, max)),
         _ => {}
     }
 }
@@ -229,11 +315,14 @@ fn agent(repo: &Repo, harness: &str, name: String, model: String, session: Strin
         .get(repo.workspace_name())
         .and_then(|workspace| workspace.agent.clone())
         .unwrap_or_default();
-    let pick = |given: String, known: String| if given.is_empty() { known } else { given };
+    let pick = |given: String, known: String| {
+        let value = if given.is_empty() { known } else { given };
+        butter_core::timeline::truncate(value, MAX_AGENT_FIELD_LEN)
+    };
     Actor::Agent(Agent {
         name: pick(name, known.name),
         model: pick(model, known.model),
-        harness: harness.to_owned(),
+        harness: butter_core::timeline::truncate(harness.to_owned(), MAX_AGENT_FIELD_LEN),
         session: pick(session, known.session),
     })
 }
