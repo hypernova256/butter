@@ -10,9 +10,9 @@
 //! question is in the answer.
 //!
 //! The watcher talks over a Unix socket in the workspace's private
-//! `.butter/watch` directory, so only its owner can reach it. A workspace
-//! too deep for a socket path uses a private directory in the user's
-//! runtime directory instead.
+//! `.butter/watch-1` directory, so only its owner can reach it. A workspace
+//! too deep for a socket path reaches it through `/proc/self/fd` on Linux,
+//! or else through a private directory in the user's runtime directory.
 
 mod client;
 mod protocol;
@@ -27,8 +27,11 @@ pub use server::{Options, serve};
 use crate::repo::Repo;
 use crate::working_copy::{Recording, snapshot_with};
 
-/// The watcher's directory inside a workspace's `.butter` directory.
-const WATCH_DIR: &str = "watch";
+/// The watcher's directory inside a workspace's `.butter` directory. Its
+/// number changes whenever the protocol or the socket's place does, so a
+/// watcher left running by an older butter, which holds the old
+/// directory's lock, never keeps a new one from starting.
+const WATCH_DIR: &str = "watch-1";
 
 /// The longest socket path every platform accepts.
 const MAX_SOCKET_PATH: usize = 100;

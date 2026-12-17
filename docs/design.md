@@ -153,7 +153,8 @@ that could would also stop edits being recorded. Without a watcher, or when
 it fails, snapshots scan everything as before.
 
 Commands reach the watcher over a Unix socket in the workspace's private
-`.butter/watch` directory, through `/proc/self/fd` on Linux when the path is
+`.butter/watch-1` directory, numbered so a watcher left by an older butter
+doesn't block a newer one, through `/proc/self/fd` on Linux when the path is
 too long for a socket. On macOS such a workspace uses a private `butter`
 directory in `$TMPDIR`. A watcher that doesn't answer within a second isn't
 asked again for a minute, and a watcher that starts clears that. It watches changes, not reads, never follows
