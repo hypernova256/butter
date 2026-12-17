@@ -18,7 +18,7 @@ impl DecodeError {
 }
 
 #[derive(Default)]
-pub(crate) struct Writer {
+pub struct Writer {
     buf: Vec<u8>,
 }
 
@@ -39,6 +39,10 @@ impl Writer {
         self.buf.extend_from_slice(&value.to_be_bytes());
     }
 
+    pub fn u64(&mut self, value: u64) {
+        self.buf.extend_from_slice(&value.to_be_bytes());
+    }
+
     pub fn varint(&mut self, mut value: u64) {
         loop {
             let low = (value & 0x7f) as u8;
@@ -51,12 +55,12 @@ impl Writer {
         }
     }
 
-    pub fn len(&mut self, len: usize) {
+    pub fn length(&mut self, len: usize) {
         self.varint(len as u64);
     }
 
     pub fn bytes(&mut self, bytes: &[u8]) {
-        self.len(bytes.len());
+        self.length(bytes.len());
         self.buf.extend_from_slice(bytes);
     }
 
@@ -73,7 +77,7 @@ impl Writer {
     }
 }
 
-pub(crate) struct Reader<'a> {
+pub struct Reader<'a> {
     data: &'a [u8],
 }
 
@@ -107,6 +111,10 @@ impl<'a> Reader<'a> {
         Ok(i64::from_be_bytes(self.array()?))
     }
 
+    pub fn u64(&mut self) -> Result<u64, DecodeError> {
+        Ok(u64::from_be_bytes(self.array()?))
+    }
+
     pub fn varint(&mut self) -> Result<u64, DecodeError> {
         let mut value: u64 = 0;
         for index in 0..10 {
@@ -128,7 +136,7 @@ impl<'a> Reader<'a> {
 
     /// Reads a length or count. A length can never exceed the bytes left, so
     /// a corrupt length can't make the caller allocate a huge buffer.
-    pub fn len(&mut self) -> Result<usize, DecodeError> {
+    pub fn length(&mut self) -> Result<usize, DecodeError> {
         let len = self.varint()?;
         match usize::try_from(len) {
             Ok(len) if len <= self.data.len() => Ok(len),
@@ -137,7 +145,7 @@ impl<'a> Reader<'a> {
     }
 
     pub fn bytes(&mut self) -> Result<&'a [u8], DecodeError> {
-        let len = self.len()?;
+        let len = self.length()?;
         self.take(len)
     }
 

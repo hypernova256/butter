@@ -1,7 +1,7 @@
 //! Content-addressed object storage for butter.
 
 pub mod durable;
-mod encoding;
+pub mod encoding;
 pub mod id;
 pub mod object;
 pub mod store;

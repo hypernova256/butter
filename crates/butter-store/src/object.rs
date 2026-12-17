@@ -68,7 +68,7 @@ pub enum EntryKind {
 }
 
 impl EntryKind {
-    fn tag(self) -> u8 {
+    pub fn tag(self) -> u8 {
         match self {
             Self::File => 1,
             Self::Executable => 2,
@@ -77,7 +77,7 @@ impl EntryKind {
         }
     }
 
-    fn from_tag(tag: u8) -> Option<Self> {
+    pub fn from_tag(tag: u8) -> Option<Self> {
         Some(match tag {
             1 => Self::File,
             2 => Self::Executable,
@@ -185,7 +185,7 @@ impl StoredObject for Tree {
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u8(FORMAT_VERSION);
-        w.len(self.entries.len());
+        w.length(self.entries.len());
         for entry in &self.entries {
             w.u8(entry.kind.tag());
             w.bytes(&entry.name);
@@ -197,7 +197,7 @@ impl StoredObject for Tree {
     fn decode(body: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(body);
         r.version(FORMAT_VERSION)?;
-        let count = r.len()?;
+        let count = r.length()?;
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let kind = EntryKind::from_tag(r.u8()?)
@@ -264,14 +264,14 @@ fn read_signature(r: &mut Reader) -> Result<Signature, DecodeError> {
 }
 
 fn write_ids(w: &mut Writer, ids: &[ObjectId]) {
-    w.len(ids.len());
+    w.length(ids.len());
     for id in ids {
         w.object_id(id);
     }
 }
 
 fn read_ids(r: &mut Reader) -> Result<Vec<ObjectId>, DecodeError> {
-    let count = r.len()?;
+    let count = r.length()?;
     (0..count).map(|_| r.object_id()).collect()
 }
 
@@ -325,11 +325,11 @@ impl StoredObject for View {
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u8(FORMAT_VERSION);
-        w.len(self.heads.len());
+        w.length(self.heads.len());
         for head in &self.heads {
             w.object_id(head);
         }
-        w.len(self.working_copies.len());
+        w.length(self.working_copies.len());
         for (name, commit) in &self.working_copies {
             w.str(name);
             w.object_id(commit);
@@ -341,7 +341,7 @@ impl StoredObject for View {
         let mut r = Reader::new(body);
         r.version(FORMAT_VERSION)?;
         let heads = read_ids(&mut r)?;
-        let workspace_count = r.len()?;
+        let workspace_count = r.length()?;
         let mut working_copies = BTreeMap::new();
         let mut previous_name: Option<&str> = None;
         for _ in 0..workspace_count {
@@ -531,7 +531,7 @@ mod tests {
 
         let mut w = Writer::default();
         w.u8(FORMAT_VERSION);
-        w.len(2);
+        w.length(2);
         for name in [b"b", b"a"] {
             w.u8(1);
             w.bytes(name);
