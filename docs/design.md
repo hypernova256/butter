@@ -160,6 +160,19 @@ directory in `$TMPDIR`. A watcher that doesn't answer within a second isn't
 asked again for a minute, and a watcher that starts clears that. It watches changes, not reads, never follows
 symlinks, and never writes its files through a symlink.
 
+On Linux each directory gets its own inotify watch, and only directories a
+scan would walk are watched, so ignored ones such as `target` and
+`node_modules` take none and a build in them doesn't wake the watcher. On a
+project with 25,000 ignored directories that's about 1,000 watches instead
+of 26,000. The directories leading to tracked files that an ignore rule now
+covers are watched too. A directory that appears is watched once the
+ignore rules allow it, and reported as changed again once it is, so what
+was created in it before its watch existed is scanned. The whole set is
+worked out again when an ignore file changes, a watched directory is
+renamed, or a checkout writes a new working-copy state, and the watcher
+answers only once that's done. On macOS, FSEvents watches the whole
+workspace at once, which is cheap there.
+
 ### Provenance
 
 `butter timeline` lists everyone who contributed to a change, derived from
@@ -695,9 +708,8 @@ descendants, which nothing depends on, since sync uses bookmarks.
   for files on the Windows side, the operating system may not report
   changes, so turn it off there. Past the inotify watch limit it can't
   start, and commands scan everything for an hour before trying again.
-- The watcher watches ignored directories too, such as `target` and
-  `node_modules`, which count against the inotify watch limit, and a build
-  in them keeps it awake.
+- On macOS the watcher sees events in ignored directories too, so a build
+  in `target` keeps it awake, though the events cost no watches there.
 - Edits through a hard link to a file outside the workspace, and writes
   through a memory map, wait for the first snapshot five minutes after the
   last full scan.

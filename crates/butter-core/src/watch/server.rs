@@ -1,13 +1,14 @@
 //! The watcher process: records which paths change, and answers commands
 //! asking what changed since their last snapshot.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +18,7 @@ use notify::event::EventKindMask;
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use super::protocol::{self, Request, Response};
+use super::watches::{self, Rewatch};
 use super::{SocketPath, Token, WATCH_DIR, is_private_dir, socket_path, watch_dir, write_private};
 use crate::error::{Error, Result, io_error};
 use crate::repo::{REPO_DIR, create_private_dir_all, make_private, try_lock_file};
@@ -46,6 +48,9 @@ const ROUND_TRIP_TIMEOUT: Duration = Duration::from_millis(300);
 /// so commands shouldn't start another for a while.
 const STARTUP: Duration = Duration::from_secs(60);
 
+/// How long an answer waits for directories that appeared to be watched.
+const REWATCH_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// The failure marker's text when the system's watch limit was reached.
 pub(super) const WATCH_LIMIT: &str = "the system's limit on watched directories was reached";
 
@@ -66,19 +71,19 @@ pub struct Options {
 }
 
 /// What changed, as a stream of numbered changes.
-struct Log {
+pub(super) struct Log {
     /// How many changes the watcher has recorded.
-    seq: u64,
+    pub(super) seq: u64,
     /// The oldest token the log can answer for. Older ones get a rescan.
     valid_from: u64,
     /// Each changed path, relative to the root, and the number of its
     /// latest change.
-    changed: HashMap<Vec<u8>, u64>,
+    pub(super) changed: HashMap<Vec<u8>, u64>,
     /// Cookies whose events arrived.
     cookies: HashSet<u64>,
     /// Paths the watcher can't watch, such as unreadable directories. Every
     /// answer lists them, so a scan always looks at them.
-    unwatchable: HashSet<Vec<u8>>,
+    pub(super) unwatchable: HashSet<Vec<u8>>,
     started: Instant,
     last_activity: Instant,
     last_change: Instant,
@@ -93,7 +98,7 @@ struct Log {
 }
 
 impl Log {
-    fn mark_changed(&mut self) {
+    pub(super) fn mark_changed(&mut self) {
         let now = Instant::now();
         self.last_activity = now;
         self.last_change = now;
@@ -102,7 +107,7 @@ impl Log {
 
     /// Gives up after lost events or a failure: some directories may have
     /// no watch now, so only a new watcher can vouch for changes again.
-    fn give_up(&mut self, lasting_failure: Option<String>) {
+    pub(super) fn give_up(&mut self, lasting_failure: Option<String>) {
         self.broken = true;
         // Failing right away will fail again, so say why and wait before
         // the next try.
@@ -115,20 +120,73 @@ impl Log {
     }
 }
 
-struct Shared {
+pub(super) struct Shared {
     id: String,
-    root: PathBuf,
+    pub(super) root: PathBuf,
     watch_dir: PathBuf,
     log: Mutex<Log>,
-    wake: Condvar,
+    pub(super) wake: Condvar,
     next_cookie: AtomicU64,
     /// The watcher, once made, for a round trip through its event loop.
-    watcher: OnceLock<Arc<Mutex<RecommendedWatcher>>>,
+    pub(super) watcher: OnceLock<Arc<Mutex<RecommendedWatcher>>>,
+    /// Whether each directory has its own watch, as on Linux, rather than
+    /// one watch covering the whole workspace.
+    per_directory: bool,
+    /// The directories watched, when each has its own watch.
+    watched: Mutex<HashSet<PathBuf>>,
+    /// Where to ask for changes to what's watched.
+    rewatch: Mutex<Option<Sender<Rewatch>>>,
+    /// Rewatches asked for and not yet carried out.
+    pub(super) pending: AtomicUsize,
 }
 
 impl Shared {
-    fn log(&self) -> MutexGuard<'_, Log> {
+    pub(super) fn log(&self) -> MutexGuard<'_, Log> {
         self.log.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn watched(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
+        self.watched.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub(super) fn is_watched(&self, path: &Path) -> bool {
+        self.watched().contains(path)
+    }
+
+    pub(super) fn watched_paths(&self) -> BTreeSet<PathBuf> {
+        self.watched().iter().cloned().collect()
+    }
+
+    pub(super) fn note_watched(
+        &self,
+        added: impl IntoIterator<Item = PathBuf>,
+        removed: impl IntoIterator<Item = PathBuf>,
+    ) {
+        let mut watched = self.watched();
+        watched.extend(added);
+        for path in removed {
+            watched.remove(&path);
+        }
+    }
+
+    /// Asks for what's watched to change, as `event` calls for.
+    fn ask_rewatches(&self, event: &notify::Event) {
+        if !self.per_directory {
+            return;
+        }
+        let rewatches = watches::rewatches(self, event);
+        if rewatches.is_empty() {
+            return;
+        }
+        let sender = self.rewatch.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(sender) = sender.as_ref() {
+            for rewatch in rewatches {
+                self.pending.fetch_add(1, Ordering::SeqCst);
+                if sender.send(rewatch).is_err() {
+                    self.pending.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
     }
 
     fn token(&self, log: &Log) -> Token {
@@ -140,6 +198,11 @@ impl Shared {
 
     /// Records a filesystem event.
     fn record(&self, event: notify::Result<notify::Event>) {
+        // Counted as pending before the event is recorded, so a question
+        // whose cookie comes after it waits for the rewatch.
+        if let Ok(event) = &event {
+            self.ask_rewatches(event);
+        }
         let mut log = self.log();
         match event {
             Err(err) => {
@@ -243,7 +306,26 @@ impl Shared {
         // Earlier cookies are done with, including ones that came too late.
         log.cookies.retain(|seen| *seen > cookie);
         drop(log);
-        arrived && self.round_trip()
+        arrived && self.round_trip() && self.rewatched()
+    }
+
+    /// Waits, briefly, for directories that appeared before now to be
+    /// watched, and reported as changed once they are.
+    fn rewatched(&self) -> bool {
+        let deadline = Instant::now() + REWATCH_TIMEOUT;
+        let mut log = self.log();
+        while self.pending.load(Ordering::SeqCst) > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || log.broken {
+                return false;
+            }
+            log = self
+                .wake
+                .wait_timeout(log, left)
+                .unwrap_or_else(|err| err.into_inner())
+                .0;
+        }
+        !log.broken
     }
 
     /// Waits, briefly, for the watcher's event loop to get through what it
@@ -367,6 +449,13 @@ pub fn serve(options: Options) -> Result<()> {
         wake: Condvar::new(),
         next_cookie: AtomicU64::new(0),
         watcher: OnceLock::new(),
+        // FSEvents watches a whole tree cheaply, and limits how many trees;
+        // inotify spends a watch on every directory, so ignored ones get
+        // none.
+        per_directory: cfg!(target_os = "linux"),
+        watched: Mutex::new(HashSet::new()),
+        rewatch: Mutex::new(None),
+        pending: AtomicUsize::new(0),
     });
 
     // Changes, but not reads: a scan opens every directory, and counting
@@ -379,18 +468,47 @@ pub fn serve(options: Options) -> Result<()> {
     let recording = Arc::clone(&shared);
     let mut watcher = RecommendedWatcher::new(move |event| recording.record(event), config)
         .map_err(|err| Error::Watch(format!("can't watch files: {err}")))?;
-    let watched = watcher.watch(&root, RecursiveMode::Recursive);
-    if let Err(err) = watched {
-        let limit = matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
-            || matches!(&err.kind, notify::ErrorKind::Io(io) if io.raw_os_error() == Some(28));
-        let reason = if limit {
-            WATCH_LIMIT.to_owned()
-        } else {
-            format!("can't watch {}: {err}", root.display())
+    let mut rewatcher = None;
+    if shared.per_directory {
+        let _ = shared.watcher.set(Arc::new(Mutex::new(watcher)));
+        let (sender, requests) = mpsc::channel();
+        *shared.rewatch.lock().unwrap_or_else(|err| err.into_inner()) = Some(sender);
+        let rewatching = Arc::clone(&shared);
+        rewatcher = Some(thread::spawn(move || watches::run(&rewatching, &requests)));
+        watches::watch(&shared, watches::wanted(&root).into_iter().collect());
+        let failure = {
+            let log = shared.log();
+            log.broken.then(|| {
+                log.lasting_failure
+                    .clone()
+                    .unwrap_or_else(|| format!("can't watch {}", root.display()))
+            })
         };
-        return Err(Error::Watch(reason));
+        if let Some(reason) = failure {
+            shared
+                .rewatch
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take();
+            if let Some(rewatcher) = rewatcher {
+                let _ = rewatcher.join();
+            }
+            return Err(Error::Watch(reason));
+        }
+    } else {
+        let watched = watcher.watch(&root, RecursiveMode::Recursive);
+        if let Err(err) = watched {
+            let limit = matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
+                || matches!(&err.kind, notify::ErrorKind::Io(io) if io.raw_os_error() == Some(28));
+            let reason = if limit {
+                WATCH_LIMIT.to_owned()
+            } else {
+                format!("can't watch {}: {err}", root.display())
+            };
+            return Err(Error::Watch(reason));
+        }
+        let _ = shared.watcher.set(Arc::new(Mutex::new(watcher)));
     }
-    let _ = shared.watcher.set(Arc::new(Mutex::new(watcher)));
 
     // Listening only once everything is watched, so no command waits on a
     // watcher still setting up.
@@ -416,6 +534,15 @@ pub fn serve(options: Options) -> Result<()> {
     let result = run(&shared, &root, &socket, socket_inode, options);
     shared.log().stop = true;
     let _ = accepter.join();
+    // Closing the channel ends the rewatching thread.
+    shared
+        .rewatch
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take();
+    if let Some(rewatcher) = rewatcher {
+        let _ = rewatcher.join();
+    }
     // Only its own socket: one in its place belongs to a newer watcher.
     if socket_inode.is_some() && socket_identity(&socket.path) == socket_inode {
         let _ = fs::remove_file(&socket.path);

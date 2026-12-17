@@ -17,6 +17,7 @@
 mod client;
 mod protocol;
 mod server;
+mod watches;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

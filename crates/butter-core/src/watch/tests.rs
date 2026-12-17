@@ -460,3 +460,141 @@ fn a_watcher_that_starts_clears_earlier_failures() {
     assert!(stop(&workspace_dir));
     watcher.join().unwrap().unwrap();
 }
+
+/// A watched workspace with `files` written before the watcher starts.
+fn watched_with(files: &[(&str, &str)]) -> Watched {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::create_dir(root.join(REPO_DIR)).unwrap();
+    for (path, contents) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    let watcher = spawn(&root, None);
+    let watched = Watched {
+        _dir: dir,
+        root,
+        watcher: Some(watcher),
+    };
+    wait_for_watcher(&watched.root);
+    watched
+}
+
+impl Watched {
+    /// Every change so far, and the token after them.
+    fn settle(&self, token: &Token) -> Token {
+        self.changes(token).1
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ignored_directories_report_nothing_even_ones_made_later() {
+    let watched = watched_with(&[(".gitignore", "target*/\n"), ("target/deep/old", "x")]);
+    let token = watched.settle(&watched.query(None).token().clone());
+    watched.write("target/deep/new", "x");
+    watched.write("target/y", "y");
+    let (paths, token) = watched.changes(&token);
+    assert!(paths.is_empty(), "{paths:?}");
+
+    fs::create_dir_all(watched.root.join("target2/sub")).unwrap();
+    let token = watched.settle(&token);
+    watched.write("target2/sub/z", "z");
+    let (paths, _) = watched.changes(&token);
+    assert!(paths.is_empty(), "{paths:?}");
+    watched.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn new_directories_are_watched_all_the_way_down() {
+    let watched = watched_with(&[("src/main.rs", "fn main() {}")]);
+    let token = watched.settle(&watched.query(None).token().clone());
+    fs::create_dir_all(watched.root.join("src/new/deep")).unwrap();
+    let (paths, token) = watched.changes(&token);
+    assert!(paths.contains(&"src/new".to_owned()), "{paths:?}");
+    watched.write("src/new/deep/f", "f");
+    let (paths, _) = watched.changes(&token);
+    assert_eq!(paths, ["src/new/deep/f"]);
+    watched.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn changing_an_ignore_rule_changes_what_is_watched() {
+    let watched = watched_with(&[(".gitignore", "logs/\n"), ("logs/a", "a"), ("src/b", "b")]);
+    let token = watched.settle(&watched.query(None).token().clone());
+    watched.write("logs/a", "a2");
+    let (paths, token) = watched.changes(&token);
+    assert!(paths.is_empty(), "{paths:?}");
+
+    // No longer ignored: watched now.
+    watched.write(".gitignore", "src/\n");
+    let token = watched.settle(&token);
+    watched.write("logs/c", "c");
+    watched.write("src/b", "b2");
+    let (paths, _) = watched.changes(&token);
+    assert_eq!(paths, ["logs/c"]);
+    watched.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_renamed_directory_reports_changes_under_its_new_name() {
+    let watched = watched_with(&[("a/b/file", "x")]);
+    let token = watched.settle(&watched.query(None).token().clone());
+    fs::rename(watched.root.join("a"), watched.root.join("c")).unwrap();
+    let token = watched.settle(&token);
+    watched.write("c/b/file", "y");
+    let (paths, _) = watched.changes(&token);
+    assert_eq!(paths, ["c/b/file"]);
+    watched.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tracked_file_an_ignore_rule_covers_is_still_watched() {
+    use crate::working_copy::snapshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = Repo::init(dir.path(), None).unwrap();
+    let root = repo.root().to_owned();
+    fs::create_dir_all(root.join("vendor/lib")).unwrap();
+    fs::write(root.join("vendor/lib/keep.txt"), "tracked").unwrap();
+    snapshot(&mut repo).unwrap();
+    fs::write(root.join(".gitignore"), "vendor/\n").unwrap();
+    snapshot(&mut repo).unwrap();
+    drop(repo);
+
+    let watcher = spawn(&root, None);
+    wait_for_watcher(&root);
+    let workspace_dir = root.join(REPO_DIR);
+    let token = query(&workspace_dir, None).unwrap().token().clone();
+    fs::write(root.join("vendor/lib/keep.txt"), "tracked, edited").unwrap();
+    fs::write(root.join("vendor/lib/untracked.txt"), "ignored").unwrap();
+    let Some(Answer::Changes { mut paths, .. }) = query(&workspace_dir, Some(&token)) else {
+        panic!("the watcher answered with changes");
+    };
+    paths.sort();
+    // The directory is watched for the tracked file; the untracked one is
+    // listed too, and a scan leaves it out as ignored.
+    assert!(
+        paths.contains(&b"vendor/lib/keep.txt".to_vec()),
+        "{paths:?}"
+    );
+    assert!(stop(&workspace_dir));
+    watcher.join().unwrap().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn butters_own_files_changing_doesnt_count() {
+    let watched = watched_with(&[("a.txt", "a")]);
+    let token = watched.settle(&watched.query(None).token().clone());
+    watched.write(".butter/working_copy/state", "x");
+    watched.write(".butter/store/object", "x");
+    let (paths, _) = watched.changes(&token);
+    assert!(paths.is_empty(), "{paths:?}");
+    watched.stop();
+}
