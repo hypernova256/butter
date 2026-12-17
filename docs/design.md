@@ -340,6 +340,16 @@ Draft budgets, on a warm cache:
 | Record an edit event | Any | 1 ms |
 | Scan a timeline for secrets | 1 MB of events | 5 ms |
 
+Without a filesystem watcher, a snapshot has to `lstat` every file. In
+milestone 1, `butter status` with no changes takes about 50 ms on 100,000
+files (ext4, NVMe, 32 cores): about 25 ms to walk the files and 15 ms to load
+the working-copy state. Meeting the 10 ms budget needs the filesystem watcher
+from milestone 3, so a snapshot only looks at files the watcher saw change.
+
+Every command holds one repository lock for its whole run. That's simple and
+safe for one person, but many agents in separate workspaces will need finer
+locking in milestone 2.
+
 ## Implementation
 
 - Rust, split into a Cargo workspace of several crates to keep incremental
