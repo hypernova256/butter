@@ -474,6 +474,20 @@ on the host, and `butter push` says when one is needed. A
 redaction or unredaction whose signature doesn't check out is shown as such
 and ignored. Event numbers come from `butter timeline`.
 
+Edit events refer to whole trees, so a file an agent made and deleted, or
+changed again, before anything was committed stays in the object store.
+Those files are never pushed, and nobody reviews them with the commit.
+`butter timeline` scans the files a change's edits added or changed that
+its commit doesn't have, and warns about any with what may be a secret, and
+`butter push` does the same for the events it uploads. Push keeps a
+reviewed timeline it would otherwise drop while such a file is left, since
+only the timeline can name it. `butter remove-file <event> <path>` deletes
+the file's contents, as a reviewer, and keeps a signed record of who did,
+so the timeline shows `[removed by <reviewer>]` and `butter verify` knows
+the gap is meant. Contents a visible commit holds can't be removed. Undo and
+redo refuse to go back to files whose contents are gone. Removal is local
+only: hosts never receive these files, so they have nothing to remove.
+
 #### Scanner
 
 Butter has its own scanner, written in Rust, and loads rules in the gitleaks
@@ -663,9 +677,14 @@ descendants, which nothing depends on, since sync uses bookmarks.
   `butter hook`, and an edit an agent makes through a shell command between
   hooks can be credited to the person. Review must never treat a person in a
   timeline as proof that the person acted.
-- Edit events refer to trees, so a secret file an agent created and deleted
-  mid-turn stays in the object store, reachable through the timeline. Secret
-  scanning must cover those trees, and butter needs a way to remove objects.
+- `butter remove-file` deletes a file's contents but not its name, which
+  stays in the timeline's trees. Contents a pushed or otherwise visible
+  commit holds can't be removed, here or on a host; that needs rewriting
+  history. Checking takes a walk of every visible commit's files.
+- `butter timeline` scans leftover files again each time, up to 1 MiB each,
+  without caching what it found. Files left by a timeline that push dropped
+  before any of them had a finding stay in the store with nothing referring
+  to them, until butter has garbage collection.
 - Text is scanned whole before it's cut to fit, the cut never goes through
   a secret, and each secret found is recorded wherever it's left in the
   stored text, even when the cut took what identified it, such as its key

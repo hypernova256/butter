@@ -240,6 +240,24 @@ the finding matched in the event's text as stored: for a tool call, the raw
 bytes of its JSON input, escapes included; the finding is shown again only where its rule matches
 text with that hash. Both count only if signed by a trusted reviewer.
 
+## Removals
+
+A reviewer can delete a file's contents, a blob, that only timeline edit
+events refer to. Each removal is a file in `.butter/removed/<blob ID>`, the
+ID in lowercase hex, holding a statement and an SSH signature in the
+namespace `butter-remove`, joined as for reviews below:
+
+```text
+butter removal v1
+object <blob ID, 64 lowercase hex digits>
+reviewer <name>
+time <milliseconds since the Unix epoch>
+```
+
+A removal only explains why a blob is missing: a blob that's present is
+always used. It counts only if signed by a trusted reviewer, and a blob
+missing without one is damage. Removals are local and never pushed.
+
 ## Review attestations
 
 Each review is a file in `.butter/reviews/<changes>/<hash>`, where `<changes>`
