@@ -77,7 +77,11 @@ pub fn verify(repo: &Repo) -> Result<Report> {
         for entry in tree.entries() {
             if entry.kind == EntryKind::Tree {
                 pending_trees.push(entry.id);
-            } else if seen.insert(entry.id) && !store.contains(&entry.id) {
+            } else if seen.insert(entry.id)
+                && !store.contains(&entry.id)
+                // Contents a reviewer removed are meant to be gone.
+                && crate::removal::removed(repo, &entry.id)?.is_none()
+            {
                 problems.push(format!(
                     "file {} in tree {tree_id}: object {} is missing",
                     String::from_utf8_lossy(&entry.name),

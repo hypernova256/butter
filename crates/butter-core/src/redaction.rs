@@ -131,7 +131,7 @@ fn fields<'a>(text: &'a str, header: &str, keys: &[&str]) -> Option<Vec<&'a str>
     lines.next().is_none().then_some(values)
 }
 
-fn reviewer_name(repo: &Repo) -> Result<String> {
+pub(crate) fn reviewer_name(repo: &Repo) -> Result<String> {
     let name = repo.signature().name;
     if name.contains(['\n', '\r']) {
         return Err(Error::Review(

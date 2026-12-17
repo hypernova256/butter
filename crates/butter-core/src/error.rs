@@ -1,7 +1,7 @@
 use std::io;
 use std::path::PathBuf;
 
-use butter_store::StoreError;
+use butter_store::{ObjectId, StoreError};
 
 use crate::config::ConfigError;
 
@@ -87,6 +87,10 @@ pub enum Error {
     CantRevert(String),
     #[error("{0}")]
     Checkout(String),
+    #[error("file contents {object} were removed by {reviewer}, a reviewer")]
+    Removed { object: ObjectId, reviewer: String },
+    #[error("a reviewer removed file contents this command stored while it ran; run it again")]
+    RemovedWhileRunning,
     #[error(
         "the path {0} is too long or too deeply nested; butter tracks paths of up to \
          1,000 bytes and 128 levels"

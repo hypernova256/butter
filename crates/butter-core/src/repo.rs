@@ -443,6 +443,13 @@ impl Repo {
         signature(&self.config, now())
     }
 
+    /// Reads a file's contents, saying who removed them if a reviewer did.
+    pub fn read_blob(&self, id: &ObjectId) -> Result<Vec<u8>> {
+        self.store
+            .read_blob(id)
+            .map_err(|err| crate::removal::explain(self, err.into()))
+    }
+
     pub fn read_commit(&self, id: &ObjectId) -> Result<Commit> {
         if *id == ObjectId::ROOT {
             return Ok(self.root_commit());
@@ -483,6 +490,11 @@ impl Repo {
         Ok(())
     }
 
+    /// Takes the repository-wide lock held while an operation is recorded.
+    pub(crate) fn lock_operations(&self) -> Result<File> {
+        lock_file(&self.repo_dir.join(OP_LOCK_FILE), &mut || {})
+    }
+
     /// Records an operation. `edit` changes the latest view, which may be
     /// newer than the one this command started with, so it must describe the
     /// change rather than replace the view wholesale.
@@ -496,8 +508,9 @@ impl Repo {
         // Make the commits, trees, and files this operation refers to durable
         // before taking the lock, so other workspaces don't wait on it.
         self.store.flush()?;
-        let _lock = lock_file(&self.repo_dir.join(OP_LOCK_FILE), &mut || {})?;
+        let _lock = self.lock_operations()?;
         self.reload()?;
+        crate::removal::check_reused(self, &self.store.take_reused_blobs())?;
         let mut view = self.view.clone();
         edit(&mut view)?;
 

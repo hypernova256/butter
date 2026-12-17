@@ -65,6 +65,7 @@ pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
 
     let before: View = repo.store().read(&parent.view)?;
     let after: View = repo.store().read(&target.view)?;
+    check_restorable(repo, &before, &after)?;
     let short_id = short(&target_id);
     let repo_dir = repo.repo_dir().to_owned();
     repo.transact(
@@ -86,6 +87,7 @@ pub fn redo(repo: &mut Repo) -> Result<ObjectId> {
 
     let before: View = repo.store().read(&parent.view)?;
     let after: View = repo.store().read(&undo.view)?;
+    check_restorable(repo, &before, &after)?;
     let short_id = short(&undo_id);
     let repo_dir = repo.repo_dir().to_owned();
     repo.transact(
@@ -164,6 +166,18 @@ fn is_revertible(operation: &Operation, workspace: &str) -> bool {
     operation.workspace == workspace
         && !operation.parents.is_empty()
         && operation.description != working_copy::KEEP_EDITS_OPERATION
+}
+
+/// Fails if going back from `after` to `before` would check out files whose
+/// contents a reviewer removed, before anything is recorded.
+fn check_restorable(repo: &Repo, before: &View, after: &View) -> Result<()> {
+    for (name, workspace) in &before.workspaces {
+        if after.workspaces.get(name) != Some(workspace) {
+            let tree = repo.read_commit(&workspace.commit)?.tree;
+            crate::removal::check_tree(repo, &tree)?;
+        }
+    }
+    Ok(())
 }
 
 fn short(id: &ObjectId) -> String {

@@ -32,6 +32,25 @@ pub struct FileEntry {
     pub id: ObjectId,
 }
 
+/// The file at `path` in a tree, with `/` between components, if there is
+/// one.
+pub fn lookup(store: &Store, tree_id: &ObjectId, path: &[u8]) -> Result<Option<FileEntry>> {
+    let mut tree_id = *tree_id;
+    let mut parts = path.split(|&byte| byte == b'/').peekable();
+    while let Some(name) = parts.next() {
+        let tree: Tree = store.read(&tree_id)?;
+        let Some(entry) = tree.get(name) else {
+            return Ok(None);
+        };
+        match (entry.kind, parts.peek()) {
+            (EntryKind::Tree, Some(_)) => tree_id = entry.id,
+            (EntryKind::Tree, None) | (_, Some(_)) => return Ok(None),
+            (kind, None) => return Ok(Some(FileEntry { kind, id: entry.id })),
+        }
+    }
+    Ok(None)
+}
+
 /// Lists every file in a tree by its path, with `/` between components.
 pub fn flatten(store: &Store, tree_id: &ObjectId) -> Result<BTreeMap<Vec<u8>, FileEntry>> {
     let mut files = BTreeMap::new();

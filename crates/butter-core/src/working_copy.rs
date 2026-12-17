@@ -505,7 +505,8 @@ fn finish_checkout(repo: &Repo, journal: &Journal, expect: Expect) -> Result<()>
         &journal.to_tree,
         &state.files,
         expect,
-    )?;
+    )
+    .map_err(|err| crate::removal::explain(repo, err))?;
     State {
         commit_id: journal.commit_id,
         tree_id: journal.to_tree,

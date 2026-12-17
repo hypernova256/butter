@@ -6,6 +6,7 @@ pub mod diff;
 pub mod error;
 pub mod operation;
 pub mod redaction;
+pub mod removal;
 pub mod repo;
 pub mod review;
 pub mod revision;
