@@ -14,7 +14,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use butter_store::durable::random_name;
+use butter_store::durable::{random_name, sync_filesystem};
 use butter_store::object::{ObjectKind, names_match};
 use butter_store::{EntryKind, ObjectId, Store};
 use rayon::prelude::*;
@@ -125,7 +125,21 @@ pub(crate) fn checkout(
         .map(|(change, entry)| write_file(store, &root_dir, &tmp_dir, &change.path, entry))
         .collect::<Result<_>>()?;
     files.extend(written);
+
+    // Make the new files durable before the caller records them as checked
+    // out, so a power loss can't leave an empty file recorded as an edit.
+    // Where one call can't cover the filesystem, each file was synced as it
+    // was written.
+    if !written_files_synced() {
+        sync_filesystem(root).map_err(|err| checkout_error(b".", "sync", err))?;
+    }
     Ok(files)
+}
+
+/// Whether `write_tmp` syncs each file itself, because the platform has no
+/// cheaper way to sync them all.
+fn written_files_synced() -> bool {
+    !cfg!(target_os = "linux")
 }
 
 /// Writes one file into place and returns its new state.
@@ -438,5 +452,9 @@ fn write_tmp(dir: &impl AsFd, name: &str, kind: EntryKind, contents: &[u8]) -> i
         Mode::from_raw_mode(mode),
     )?;
     let mut file = File::from(fd);
-    file.write_all(contents)
+    file.write_all(contents)?;
+    if written_files_synced() {
+        file.sync_all()?;
+    }
+    Ok(())
 }

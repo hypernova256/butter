@@ -57,6 +57,22 @@ pub(crate) fn sync_files<'a>(
     }
 }
 
+/// Makes everything written to the filesystem holding `dir` durable, where
+/// the platform can do that in one call. Returns `false` where it can't, and
+/// callers must sync each file themselves.
+pub fn sync_filesystem(dir: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::syncfs(File::open(dir)?)?;
+        Ok(true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        Ok(false)
+    }
+}
+
 /// Deletes everything inside `dir`, which may not exist. Symlinks are
 /// removed, never followed.
 pub fn empty_dir(dir: &Path) -> io::Result<()> {
