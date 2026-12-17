@@ -390,5 +390,80 @@ fn add_reclaims_a_directory_left_by_a_killed_add() {
     repo.butter(&["workspace", "forget", "agent1"]);
     fs::write(path.join("notes.txt"), "keep me").unwrap();
     let error = repo.butter_fails(&["workspace", "add", "agent1"]);
-    assert!(error.contains("already exists"), "{error}");
+    assert!(error.contains("is in the way"), "{error}");
+    assert_eq!(
+        fs::read_to_string(path.join("notes.txt")).unwrap(),
+        "keep me"
+    );
+}
+
+#[test]
+fn adding_the_same_name_at_once_leaves_one_complete_workspace() {
+    let repo = TestRepo::new();
+    for index in 0..100 {
+        repo.write(&format!("f{index}"), "x");
+    }
+    repo.butter(&["new"]);
+    for _ in 0..5 {
+        let children: Vec<_> = (0..3)
+            .map(|_| {
+                repo.std_command(&["workspace", "add", "race"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let added = children
+            .into_iter()
+            .filter_map(|mut child| child.wait().unwrap().success().then_some(()))
+            .count();
+        assert_eq!(added, 1);
+        let path = PathBuf::from(repo.butter(&["w", "path", "race"]).trim_end());
+        let status = repo.butter_in(&path, &["status"]);
+        assert!(
+            status.contains("The working copy has no changes."),
+            "{status}"
+        );
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 101);
+        repo.butter(&["workspace", "forget", "race", "--delete"]);
+    }
+}
+
+#[test]
+fn a_symlinked_butter_directory_is_refused() {
+    let repo = TestRepo::new();
+    repo.write("keep.txt", "mine");
+    repo.butter(&["new"]);
+    let before = repo.butter(&["op", "log"]);
+    let vendor = repo.root.join("vendor/pkg");
+    fs::create_dir_all(&vendor).unwrap();
+    std::os::unix::fs::symlink("../../.butter", vendor.join(".butter")).unwrap();
+    fs::write(vendor.join("planted.txt"), "x").unwrap();
+
+    let output = repo
+        .std_command(&["status"])
+        .current_dir(&vendor)
+        .output()
+        .unwrap();
+    // The planted .butter isn't a repository, so butter finds the real one
+    // above it and records vendor/pkg as ordinary files.
+    assert!(output.status.success());
+    let log = repo.butter(&["op", "log"]);
+    assert_ne!(log, before);
+    let diff = repo.butter(&["diff", "--summary"]);
+    assert!(diff.contains("vendor/pkg/planted.txt"), "{diff}");
+    assert!(!diff.contains("keep.txt"), "{diff}");
+}
+
+#[test]
+fn a_missing_workspace_directory_says_so() {
+    let repo = TestRepo::new();
+    let path = add_agent_workspace(&repo);
+    fs::remove_dir_all(&path).unwrap();
+    let error = repo.butter_fails(&["peek", "agent1"]);
+    assert!(
+        error.contains("is missing; run `butter workspace forget agent1`"),
+        "{error}"
+    );
 }

@@ -10,13 +10,17 @@ use butter_store::{Agent, ChangeId, Commit, ObjectId, Workspace};
 
 use crate::error::{Error, Result, io_error};
 use crate::repo::{
-    DEFAULT_WORKSPACE, Repo, create_workspace_dir, directory_claims_workspace, workspace_root,
+    DEFAULT_WORKSPACE, Repo, create_workspace_dir, directory_claims_workspace, lock_file,
+    workspace_root,
 };
 use crate::working_copy;
 
 /// The name prefix of a workspace directory being deleted. Workspace names
 /// can't start with `.`, so it never matches a workspace.
 const TRASH_PREFIX: &str = ".trash-";
+
+/// Held in the shared `.butter` while adding a workspace.
+const ADD_LOCK_FILE: &str = "add_lock";
 
 /// Checks that `name` can name a workspace and its directory. Names are
 /// limited to letters, digits, `.`, `_`, and `-`, and can't start with `.` or
@@ -82,7 +86,17 @@ pub fn add(repo: &mut Repo, name: &str, base: ObjectId, agent: Option<Agent>) ->
     if repo.view().workspaces.contains_key(name) {
         return Err(Error::WorkspaceExists(name.to_owned()));
     }
-    let dir = workspaces_dir(repo)?.join(name);
+    let workspaces = workspaces_dir(repo)?;
+    let dir = workspaces.join(name);
+    fs::create_dir_all(&workspaces)
+        .map_err(io_error(format!("creating {}", workspaces.display())))?;
+    // One add at a time, so two adds of the same name can't each decide the
+    // other's new directory is a leftover.
+    let _adding = lock_file(&repo.repo_dir().join(ADD_LOCK_FILE), &mut || {})?;
+    repo.reload()?;
+    if repo.view().workspaces.contains_key(name) {
+        return Err(Error::WorkspaceExists(name.to_owned()));
+    }
     empty_trash(repo)?;
     reclaim_leftover(repo, name, &dir)?;
 
@@ -116,7 +130,7 @@ pub fn add(repo: &mut Repo, name: &str, base: ObjectId, agent: Option<Agent>) ->
         None
     };
 
-    fs::create_dir_all(&dir).map_err(io_error(format!("creating {}", dir.display())))?;
+    fs::create_dir(&dir).map_err(io_error(format!("creating {}", dir.display())))?;
     let workspace = Workspace {
         commit: commit_id,
         path: dir.as_os_str().as_bytes().to_vec(),
@@ -171,7 +185,7 @@ fn reclaim_leftover(repo: &Repo, name: &str, dir: &Path) -> Result<()> {
     if !dir.exists() {
         return Ok(());
     }
-    let in_the_way = || Error::WorkspaceExists(name.to_owned());
+    let in_the_way = || Error::WorkspaceDirInTheWay(name.to_owned(), dir.to_owned());
     let entries: Vec<_> = fs::read_dir(dir)
         .map_err(io_error(format!("reading {}", dir.display())))?
         .collect::<std::io::Result<_>>()
