@@ -1,22 +1,25 @@
 //! The on-disk object store.
 //!
 //! Each object is a zstd-compressed file at `objects/<first 2 hex digits>/<rest>`.
-//! New objects are first written to `tmp/` and only move to `objects/` in
-//! [`Store::flush`], after their contents are durable. A file in `objects/` is
-//! therefore always complete, even after a crash, and a crash before the flush
-//! leaves only stray files in `tmp/`, which [`Store::remove_stray_files`]
-//! deletes.
+//! New objects are first written to a staging directory in `tmp/` and only
+//! move to `objects/` in [`Store::flush`], after their contents are durable. A
+//! file in `objects/` is therefore always complete, even after a crash.
+//!
+//! Several processes can write at once, so each one stages into its own
+//! directory and holds a lock on the `lock` file inside it while it runs. A
+//! staging directory whose lock is free belongs to a process that stopped,
+//! and [`Store::remove_stray_files`] deletes it.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 #[cfg(not(target_os = "linux"))]
 use crate::durable::sync_dir;
-use crate::durable::{empty_dir, random_suffix, sync_files};
+use crate::durable::{random_suffix, sync_files};
 use crate::encoding::DecodeError;
 use crate::id::ObjectId;
 use crate::object::{ObjectKind, StoredObject};
@@ -81,9 +84,22 @@ fn compress(kind: ObjectKind, body: &[u8]) -> io::Result<Vec<u8>> {
     Ok(compressed)
 }
 
+/// How old a staging directory without a lock file must be before cleanup
+/// deletes it. A new directory briefly has no lock file while its process
+/// creates one.
+const UNLOCKED_STAGING_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// This process's staging directory, and the open, locked file that marks
+/// it as in use.
+struct Staging {
+    dir: PathBuf,
+    _lock: fs::File,
+}
+
 pub struct Store {
     objects_dir: PathBuf,
     tmp_dir: PathBuf,
+    staging: Mutex<Option<Staging>>,
     /// Objects written since the last flush, and where they wait in `tmp/`.
     staged: Mutex<HashMap<ObjectId, PathBuf>>,
 }
@@ -103,6 +119,7 @@ impl Store {
         Self {
             objects_dir: path.join("objects"),
             tmp_dir: path.join("tmp"),
+            staging: Mutex::new(None),
             staged: Mutex::new(HashMap::new()),
         }
     }
@@ -116,6 +133,29 @@ impl Store {
         // A panic while holding the lock can't leave the map half-updated, so
         // a poisoned lock is still safe to use.
         self.staged.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// This process's staging directory, created on first use.
+    fn staging_dir(&self) -> Result<PathBuf> {
+        let mut staging = self.staging.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(staging) = staging.as_ref() {
+            return Ok(staging.dir.clone());
+        }
+        let dir = self.tmp_dir.join(random_suffix());
+        fs::create_dir(&dir).map_err(io_error(format!("creating {}", dir.display())))?;
+        let lock_path = dir.join("lock");
+        let lock = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(io_error(format!("creating {}", lock_path.display())))?;
+        lock.lock()
+            .map_err(io_error(format!("locking {}", lock_path.display())))?;
+        *staging = Some(Staging {
+            dir: dir.clone(),
+            _lock: lock,
+        });
+        Ok(dir)
     }
 
     pub fn contains(&self, id: &ObjectId) -> bool {
@@ -147,7 +187,9 @@ impl Store {
         let compressed =
             compress(kind, body).map_err(io_error(format!("compressing object {id}")))?;
 
-        let tmp = self.tmp_dir.join(format!("{id}-{}", random_suffix()));
+        let tmp = self
+            .staging_dir()?
+            .join(format!("{id}-{}", random_suffix()));
         let write = || -> io::Result<()> {
             let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             file.write_all(&compressed)
@@ -245,8 +287,11 @@ impl Store {
     }
 
     fn move_into_place(&self, staged: &[(ObjectId, PathBuf)]) -> Result<()> {
-        sync_files(&self.tmp_dir, staged.iter().map(|(_, tmp)| tmp.as_path()))
-            .map_err(io_error("syncing new objects"))?;
+        sync_files(
+            &self.objects_dir,
+            staged.iter().map(|(_, tmp)| tmp.as_path()),
+        )
+        .map_err(io_error("syncing new objects"))?;
 
         let mut touched_dirs = Vec::new();
         for (id, tmp) in staged {
@@ -276,12 +321,60 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes objects left in `tmp/` by a process that crashed before
-    /// flushing. Only call this while holding the repository lock, so no
-    /// other process is writing.
+    /// Deletes staging directories left by processes that stopped before
+    /// flushing. Directories of running processes are left alone.
     pub fn remove_stray_files(&self) -> Result<()> {
-        empty_dir(&self.tmp_dir)
-            .map_err(io_error(format!("cleaning up {}", self.tmp_dir.display())))
+        let context = || format!("cleaning up {}", self.tmp_dir.display());
+        let entries = fs::read_dir(&self.tmp_dir).map_err(io_error(context()))?;
+        for entry in entries {
+            let entry = entry.map_err(io_error(context()))?;
+            let path = entry.path();
+            let own = self
+                .staging
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .as_ref()
+                .is_some_and(|staging| staging.dir == path);
+            if own || !is_abandoned(&path).map_err(io_error(context()))? {
+                continue;
+            }
+            let removed = if entry.file_type().map_err(io_error(context()))?.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            match removed {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(io_error(context())(err)),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a staging directory, or a stray file, in `tmp/` belongs to no
+/// running process.
+fn is_abandoned(path: &Path) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if !metadata.is_dir() {
+        return Ok(true);
+    }
+    match fs::File::open(path.join("lock")) {
+        Ok(lock) => match lock.try_lock() {
+            Ok(()) => Ok(true),
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(err)) => Err(err),
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let age = metadata.modified()?.elapsed().unwrap_or_default();
+            Ok(age > UNLOCKED_STAGING_GRACE)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -319,12 +412,27 @@ mod tests {
             reopened.read_blob(&blob),
             Err(StoreError::NotFound(_))
         ));
-        fs::create_dir(dir.path().join("store/tmp/leftover-dir")).unwrap();
         reopened.remove_stray_files().unwrap();
         assert_eq!(
             fs::read_dir(dir.path().join("store/tmp")).unwrap().count(),
             0
         );
+    }
+
+    #[test]
+    fn cleanup_leaves_other_running_processes_alone() {
+        let (dir, store) = store();
+        let blob = store.write_blob(b"in progress").unwrap();
+
+        let other = Store::open(&dir.path().join("store"));
+        other.remove_stray_files().unwrap();
+        // A brand-new directory that has no lock file yet is also kept.
+        fs::create_dir(dir.path().join("store/tmp/starting")).unwrap();
+        other.remove_stray_files().unwrap();
+
+        assert!(dir.path().join("store/tmp/starting").exists());
+        store.flush().unwrap();
+        assert_eq!(other.read_blob(&blob).unwrap(), b"in progress");
     }
 
     #[test]
