@@ -538,16 +538,17 @@ fn open_regular_file(path: &Path) -> io::Result<Option<fs::File>> {
     Ok(file.metadata()?.is_file().then_some(file))
 }
 
-/// Walks the working copy, or only the parts of it `scope` reaches.
-fn walk(root: &Path, scope: Option<Arc<Scope>>) -> Result<(Vec<Found>, Vec<Skipped>)> {
-    let found = Mutex::new(Vec::new());
-    // The entry filter must be 'static, so it shares this through an Arc.
-    let skipped = Arc::new(Mutex::new(Vec::new()));
-    let first_error = Mutex::new(None);
-
-    let skipped_by_filter = Arc::clone(&skipped);
+/// A walker over the working copy at `root`, or only the parts of it
+/// `scope` reaches, with the ignore rules and name checks every scan uses.
+/// Paths it leaves out for their names go in `skipped`.
+fn walker(
+    root: &Path,
+    scope: Option<Arc<Scope>>,
+    skipped: Arc<Mutex<Vec<Skipped>>>,
+) -> WalkBuilder {
+    let skipped_by_filter = skipped;
     let root_len = root.as_os_str().len();
-    let filter_scope = scope.clone();
+    let filter_scope = scope;
     let filter_root = root.to_owned();
     let mut builder = WalkBuilder::new(root);
     builder
@@ -597,6 +598,45 @@ fn walk(root: &Path, scope: Option<Arc<Scope>>) -> Result<(Vec<Found>, Vec<Skipp
                 });
             false
         });
+    builder
+}
+
+/// The directories a scan would walk: every one not ignored, leaving out
+/// butter's, Git's, and jj's own, or only those at and under `under`.
+/// Paths are relative to `root`. A directory that can't be read is listed,
+/// but not what's in it.
+pub fn directories(root: &Path, under: Option<&[u8]>) -> Vec<Vec<u8>> {
+    let scope = match under {
+        Some(path) => match Scope::new([path.to_vec()]) {
+            Some(scope) => Some(Arc::new(scope)),
+            None => return Vec::new(),
+        },
+        None => None,
+    };
+    let builder = walker(root, scope.clone(), Arc::new(Mutex::new(Vec::new())));
+    let mut found = Vec::new();
+    for entry in builder.build().flatten() {
+        if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(relative) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let relative = relative.as_os_str().as_bytes();
+        if scope.as_ref().is_none_or(|scope| scope.covers(relative)) {
+            found.push(relative.to_vec());
+        }
+    }
+    found
+}
+
+/// Walks the working copy, or only the parts of it `scope` reaches.
+fn walk(root: &Path, scope: Option<Arc<Scope>>) -> Result<(Vec<Found>, Vec<Skipped>)> {
+    let found = Mutex::new(Vec::new());
+    // The entry filter must be 'static, so it shares this through an Arc.
+    let skipped = Arc::new(Mutex::new(Vec::new()));
+    let first_error = Mutex::new(None);
+    let builder = walker(root, scope.clone(), Arc::clone(&skipped));
 
     // A few changed files are walked on this thread: starting the parallel
     // walker's threads costs more than the walk. A changed directory, such
