@@ -42,7 +42,42 @@ Every command first records the files on disk in the working-copy commit,
 | `butter new [-m MESSAGE]` | Start a new commit on top of `@` |
 | `butter log [-n N]` | Show the commit history |
 | `butter op log [-n N]` | Show the operation log |
-| `butter undo` | Undo the latest operation; repeat to go further back |
+| `butter undo` | Undo the latest operation in this workspace; repeat to go further back |
+| `butter redo` | Redo the latest undo in this workspace |
+| `butter workspace add NAME [-r REV]` | Add a workspace for an agent or a task |
+| `butter workspace list` | List workspaces |
+| `butter workspace path [NAME]` | Print a workspace's directory |
+| `butter workspace cd NAME` | Change to a workspace's directory (needs shell integration) |
+| `butter workspace forget NAME [--delete]` | Remove a workspace, optionally deleting its directory |
+| `butter peek NAME [--diff]` | Show what another workspace is changing |
+| `butter agents [--json]` | Experimental: list every workspace's changed lines |
+| `butter shell init SHELL` | Print shell integration for bash, zsh, fish, or nu |
+
+`butter w` is short for `butter workspace`.
+
+### Workspaces
+
+Each workspace is a separate directory with its own working-copy commit, so
+several agents and people can work at once without disturbing each other.
+`butter workspace add NAME` creates one in
+`~/.butter/workspaces/<repository>-<id>/NAME`, starting from a new commit on
+top of your current one. Give it `--agent`, `--model`, `--harness`, and
+`--session` to record which agent works there.
+
+No command changes another workspace's working copy. If you rewrite a commit
+another workspace builds on, that workspace stays on the old version until it
+moves itself. Undo and redo only affect the workspace you run them in.
+
+To make `butter w cd NAME` work, add the shell integration to your shell's
+config:
+
+```sh
+eval "$(butter shell init zsh)"     # zsh; use bash for bash
+butter shell init fish | source     # fish
+```
+
+For nushell, save `butter shell init nu` to a file and `source` it from your
+config.
 
 Every command takes `-R PATH` to work on the repository containing `PATH`
 instead of the current directory.
