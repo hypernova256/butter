@@ -64,6 +64,9 @@ pub fn scan(
         .keys()
         .filter(|path| !seen.contains(path.as_slice()))
     {
+        if !parents_are_directories(root, path)? {
+            continue;
+        }
         let full_path = root.join(std::ffi::OsStr::from_bytes(path));
         match fs::symlink_metadata(&full_path) {
             Ok(metadata) => {
@@ -117,6 +120,23 @@ pub fn scan(
         time_ns,
         skipped,
     })
+}
+
+/// Whether every directory above `path` is a real directory rather than a
+/// symlink, so reading `path` can't reach outside the working copy.
+fn parents_are_directories(root: &Path, path: &[u8]) -> Result<bool> {
+    let mut dir = root.to_path_buf();
+    let components: Vec<&[u8]> = path.split(|&byte| byte == b'/').collect();
+    for component in &components[..components.len() - 1] {
+        dir.push(std::ffi::OsStr::from_bytes(component));
+        match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(err) if is_missing(&err) => return Ok(false),
+            Err(err) => return Err(io_error(format!("reading {}", dir.display()))(err)),
+        }
+    }
+    Ok(true)
 }
 
 fn now_ns() -> i64 {

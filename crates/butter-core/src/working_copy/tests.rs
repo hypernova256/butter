@@ -153,3 +153,24 @@ fn leaves_out_metadata_and_personal_config() {
         ]
     );
 }
+
+#[test]
+fn never_reads_tracked_files_through_a_symlinked_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    write(&outside, "secret", "outside the repository");
+    let mut repo = Repo::init(&root, None).unwrap();
+    write(&root, "d/secret", "tracked");
+    snapshot(&mut repo).unwrap();
+
+    // Replace the tracked directory with an ignored symlink to elsewhere.
+    fs::remove_dir_all(root.join("d")).unwrap();
+    symlink(&outside, root.join("d")).unwrap();
+    write(&root, ".gitignore", "/d\n");
+    snapshot(&mut repo).unwrap();
+
+    let paths: Vec<String> = files(&repo).into_keys().collect();
+    assert_eq!(paths, [".gitignore"]);
+}
