@@ -269,6 +269,30 @@ impl Store {
     }
 
     fn write_raw(&self, kind: ObjectKind, body: &[u8]) -> Result<ObjectId> {
+        let id = ObjectId::hash(kind, body);
+        if self.contains(&id) {
+            return Ok(id);
+        }
+        self.stage(id, kind, body)
+    }
+
+    /// Stores an object received from another machine. Unlike local
+    /// writes, an existing copy is checked, and replaced if it's damaged,
+    /// so a fetch repairs what `butter verify` would report.
+    pub fn write_received(&self, kind: ObjectKind, body: &[u8]) -> Result<ObjectId> {
+        let id = ObjectId::hash(kind, body);
+        if self.staged().contains_key(&id) {
+            return Ok(id);
+        }
+        if self.object_path(&id).exists() && self.check(&id).is_ok_and(|found| found == kind) {
+            return Ok(id);
+        }
+        self.stage(id, kind, body)
+    }
+
+    /// Writes an object to the staging directory, to move into place on the
+    /// next flush, replacing any copy already there.
+    fn stage(&self, id: ObjectId, kind: ObjectKind, body: &[u8]) -> Result<ObjectId> {
         let size = body.len() as u64;
         if size > max_size(kind) {
             return Err(StoreError::TooLarge {
@@ -277,11 +301,6 @@ impl Store {
                 max: max_size(kind),
             });
         }
-        let id = ObjectId::hash(kind, body);
-        if self.contains(&id) {
-            return Ok(id);
-        }
-
         let compressed =
             compress(kind, body).map_err(io_error(format!("compressing object {id}")))?;
 
@@ -575,6 +594,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::init(&dir.path().join("store")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn received_objects_repair_damaged_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::init(&dir.path().join("store")).unwrap();
+        let id = store.write_blob(b"precious").unwrap();
+        store.flush().unwrap();
+        let path = store.object_path(&id);
+        fs::write(&path, b"damaged").unwrap();
+        assert!(store.check(&id).is_err());
+
+        // A local write trusts the existing file; a received one doesn't.
+        store.write_blob(b"precious").unwrap();
+        store.flush().unwrap();
+        assert!(store.check(&id).is_err());
+        store.write_received(ObjectKind::Blob, b"precious").unwrap();
+        store.flush().unwrap();
+        assert_eq!(store.read_blob(&id).unwrap(), b"precious");
     }
 
     #[test]
