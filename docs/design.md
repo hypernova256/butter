@@ -627,7 +627,10 @@ the length of the log. `butter op log -n` reads only the operations it
 shows.
 
 Each command holds its own workspace's lock for its whole run, and a
-repository-wide lock only while it records an operation. An operation is
+repository-wide lock only while it records an operation. Commands that only
+read, such as `log`, `diff`, and `status`, let go of the workspace's lock
+once they've snapshotted it, so a `butter log` waiting on a pager doesn't
+make hooks wait and drop their events. An operation is
 applied as a change on top of the latest view, so commands in different
 workspaces run at the same time.
 
@@ -676,9 +679,6 @@ descendants, which nothing depends on, since sync uses bookmarks.
   it's recorded; an agent's name, model, and session aren't scanned.
 - Deleting a journal removes the file, but SSDs, copy-on-write filesystems,
   and backups can keep the old data. Butter can't promise secure erasure.
-- Read commands hold the workspace lock while printing, so `butter log`
-  piped to a pager makes hooks in that workspace wait, and drop their event
-  after 5 seconds.
 - Hook events follow the agent's current directory, so an agent that changes
   into another repository records its events there.
 - The OpenCode plugin and Pi extension follow those harnesses' documented
