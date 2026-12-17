@@ -15,6 +15,7 @@ pub mod timeline;
 pub mod tree;
 pub mod trust;
 pub mod verify;
+pub mod watch;
 pub mod working_copy;
 pub mod workspace;
 

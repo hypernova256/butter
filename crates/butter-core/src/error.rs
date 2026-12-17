@@ -56,6 +56,8 @@ pub enum Error {
     Review(String),
     #[error("{0}")]
     Sync(String),
+    #[error("{0}")]
+    Watch(String),
     #[error("{}", host_message(*.status, .code, .message))]
     Host {
         status: u16,

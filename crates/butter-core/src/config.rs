@@ -30,8 +30,9 @@ const SHARED_TABLES: [&str; 1] = ["secrets"];
 /// Tables only the global config can set. Experimental features are opt-in
 /// per person, not per directory or project.
 /// Reviewers are global too: a review key listed in a repository could be
-/// one an agent made.
-const GLOBAL_TABLES: [&str; 2] = ["experimental", "review"];
+/// one an agent made. So is the watcher, which records edits an agent makes
+/// without a hook.
+const GLOBAL_TABLES: [&str; 3] = ["experimental", "review", "watch"];
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -41,6 +42,27 @@ pub struct Config {
     pub review: ReviewConfig,
     pub secrets: SecretsConfig,
     pub sync: SyncConfig,
+    pub watch: WatchConfig,
+}
+
+/// The filesystem watcher, which makes snapshots faster and records edits
+/// made without a harness hook.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct WatchConfig {
+    /// Whether commands start a watcher for their workspace.
+    pub enabled: bool,
+    /// How long a watcher runs with no changes and no commands asking it.
+    pub idle_minutes: u64,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        WatchConfig {
+            enabled: true,
+            idle_minutes: 60,
+        }
+    }
 }
 
 /// Settings for syncing with hosts.
@@ -319,6 +341,19 @@ mod tests {
         );
         let config = load(&repo, None).unwrap();
         assert_eq!(config.user.name, None);
+    }
+
+    #[test]
+    fn only_the_global_config_turns_the_watcher_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("butter.toml");
+        let repo = dir.path().join("repo");
+        let off = "[watch]\nenabled = false";
+        write(&repo.join(PROJECT_CONFIG_FILE), off);
+        write(&repo.join(OVERRIDE_CONFIG_FILE), off);
+        assert!(load(&repo, Some(&global)).unwrap().watch.enabled);
+        write(&global, off);
+        assert!(!load(&repo, Some(&global)).unwrap().watch.enabled);
     }
 
     #[test]

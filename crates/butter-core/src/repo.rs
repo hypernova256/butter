@@ -171,6 +171,12 @@ impl Repo {
             .map(|repo| repo.expect("opening waits for the lock"))
     }
 
+    /// Opens the workspace whose root is exactly `root`, or returns `None`
+    /// if a command is using it.
+    pub fn try_open(root: &Path, global_config: Option<&Path>) -> Result<Option<Repo>> {
+        Self::open_at(root, global_config, Lock::Try)
+    }
+
     /// Opens the workspace containing `start` to read the view, without
     /// waiting for or blocking other commands. It must not record operations
     /// or touch the working copy.
@@ -335,7 +341,7 @@ impl Repo {
     }
 
     /// This workspace's `.butter` directory.
-    pub(crate) fn workspace_dir(&self) -> &Path {
+    pub fn workspace_dir(&self) -> &Path {
         &self.workspace_dir
     }
 
@@ -700,7 +706,7 @@ pub(crate) fn lock_file(path: &Path, on_wait: &mut dyn FnMut()) -> Result<File> 
 
 /// Opens and locks `path` like [`lock_file`], or returns `None` if another
 /// process holds the lock.
-fn try_lock_file(path: &Path) -> Result<Option<File>> {
+pub(crate) fn try_lock_file(path: &Path) -> Result<Option<File>> {
     let mut busy = false;
     let lock = File::options()
         .read(true)

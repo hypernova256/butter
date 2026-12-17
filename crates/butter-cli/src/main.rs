@@ -44,6 +44,7 @@ enum Command {
     Undo(commands::undo::Args),
     Unredact(commands::redact::UnredactArgs),
     Verify(commands::verify::Args),
+    Watch(commands::watch::Args),
     #[command(alias = "w")]
     Workspace(commands::workspace::Args),
 }
@@ -76,6 +77,7 @@ fn main() -> ExitCode {
         Command::Undo(args) => commands::undo::run(&cli.global, args),
         Command::Unredact(args) => commands::redact::unredact(&cli.global, args),
         Command::Verify(args) => commands::verify::run(&cli.global, args),
+        Command::Watch(args) => commands::watch::run(&cli.global, args),
         Command::Workspace(args) => commands::workspace::run(&cli.global, args),
     };
     match result {

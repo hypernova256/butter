@@ -48,6 +48,40 @@ fn state_path(repo_dir: &Path) -> PathBuf {
     repo_dir.join("working_copy").join("state")
 }
 
+fn watch_token_path(workspace_dir: &Path) -> PathBuf {
+    workspace_dir.join("working_copy").join("watch_token")
+}
+
+/// The watcher's token for when the files were last scanned, if there is
+/// one. Anything unreadable counts as none, which means a full scan.
+pub fn load_watch_token(workspace_dir: &Path) -> Option<crate::watch::Token> {
+    let text = fs::read_to_string(watch_token_path(workspace_dir)).ok()?;
+    let (watcher, seq) = text.trim_end().split_once(' ')?;
+    let plain = !watcher.is_empty()
+        && watcher.len() <= 64
+        && watcher.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    Some(crate::watch::Token {
+        watcher: plain.then(|| watcher.to_owned())?,
+        seq: seq.parse().ok()?,
+    })
+}
+
+/// Saves the watcher's token, or removes it. Not synced to disk: losing it
+/// only costs a full scan.
+pub fn save_watch_token(workspace_dir: &Path, token: Option<&crate::watch::Token>) {
+    let path = watch_token_path(workspace_dir);
+    let Some(token) = token else {
+        let _ = fs::remove_file(&path);
+        return;
+    };
+    let temporary = path.with_extension("tmp");
+    let written = fs::write(&temporary, format!("{} {}\n", token.watcher, token.seq))
+        .and_then(|()| fs::rename(&temporary, &path));
+    if written.is_err() {
+        let _ = fs::remove_file(&path);
+    }
+}
+
 impl State {
     pub fn new(commit_id: ObjectId, tree_id: ObjectId) -> Self {
         Self {

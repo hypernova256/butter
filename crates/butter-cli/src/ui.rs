@@ -60,6 +60,9 @@ pub fn open_repo(global: &Global) -> Result<Repo> {
         eprintln!("Waiting for another butter command to finish...");
     })?;
     let result = snapshot(&mut repo)?;
+    if !result.watched {
+        crate::commands::watch::start_if_wanted(&repo);
+    }
     if let Some(error) = result.timeline_error {
         eprintln!("warning: couldn't update the timeline: {error}");
     }

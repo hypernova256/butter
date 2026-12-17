@@ -28,7 +28,9 @@ impl TestRepo {
         fs::create_dir_all(config_home.join("butter")).unwrap();
         fs::write(
             config_home.join("butter/butter.toml"),
-            "[user]\nname = \"Test User\"\nemail = \"test@example.com\"\n",
+            // Tests that want a watcher start one themselves.
+            "[user]\nname = \"Test User\"\nemail = \"test@example.com\"\n\
+             [watch]\nenabled = false\n",
         )
         .unwrap();
         Self {

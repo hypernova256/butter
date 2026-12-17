@@ -2,7 +2,7 @@
 
 mod checkout;
 mod journal;
-mod scan;
+pub(crate) mod scan;
 mod state;
 
 use butter_store::{Actor, Commit, Event, ObjectId, View};
@@ -10,6 +10,7 @@ use butter_store::{Actor, Commit, Event, ObjectId, View};
 pub(crate) use checkout::CHECKOUT_TMP_DIR;
 pub use scan::{Skipped, write_tree};
 pub use state::{FileState, State};
+pub use state::{load_watch_token, save_watch_token};
 
 use self::checkout::Expect;
 use self::journal::Journal;
@@ -25,6 +26,9 @@ pub struct Snapshot {
     /// Why the timeline couldn't be updated, if it couldn't. The snapshot
     /// itself still succeeded.
     pub timeline_error: Option<String>,
+    /// Whether a filesystem watcher answered, so the snapshot could skip
+    /// what it said didn't change.
+    pub watched: bool,
 }
 
 /// Events to record in the working-copy change's timeline along with a
@@ -59,6 +63,34 @@ pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
 /// Like [`snapshot`], also recording `recording`'s events in the same
 /// operation.
 pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> {
+    // Asked first, before anything here looks at or writes files: whatever
+    // changes after this, including by a checkout below, is in the next
+    // answer.
+    let since = load_watch_token(repo.workspace_dir());
+    let answer = crate::watch::query(repo.workspace_dir(), since.as_ref());
+    let watched = answer.is_some();
+    let (token, changed) = match answer {
+        Some(crate::watch::Answer::Changes { token, paths }) => (Some(token), Some(paths)),
+        Some(crate::watch::Answer::Rescan { token }) => (Some(token), None),
+        None => (None, None),
+    };
+    let snapshot = snapshot_scanning(repo, recording, changed)?;
+    // Saved after the state, so a crash between leaves an older token,
+    // whose answer lists more than needed, never less.
+    save_watch_token(repo.workspace_dir(), token.as_ref());
+    Ok(Snapshot {
+        watched,
+        ..snapshot
+    })
+}
+
+/// Snapshots, scanning only `changed` and what's under them if a watcher
+/// listed what changed.
+fn snapshot_scanning(
+    repo: &mut Repo,
+    recording: Recording,
+    changed: Option<Vec<Vec<u8>>>,
+) -> Result<Snapshot> {
     if let Some(journal) = Journal::load(repo.workspace_dir())? {
         // The files are partway between two trees. Finish moving them, so
         // the half-updated files are never recorded as edits.
@@ -67,7 +99,11 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
     let state = State::load(repo.workspace_dir())?;
     let previous_commit = state.commit_id;
     let previous_tree = state.tree_id;
-    let scan = scan::scan(repo.store(), repo.root(), state)?;
+    let scope = changed.and_then(scan::Scope::new);
+    let scan = match scope {
+        Some(scope) => scan::scan_scope(repo.store(), repo.root(), state, scope)?,
+        None => scan::scan(repo.store(), repo.root(), state)?,
+    };
 
     let commit_id = repo.working_copy_commit_id()?;
     if previous_commit != commit_id && scan.tree_id == previous_tree {
@@ -90,6 +126,7 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
             operation: None,
             skipped: scan.skipped,
             timeline_error: record_events(repo, &events),
+            watched: false,
         });
     }
 
@@ -140,6 +177,7 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
         operation,
         skipped: scan.skipped,
         timeline_error: record_events(repo, &events),
+        watched: false,
     })
 }
 

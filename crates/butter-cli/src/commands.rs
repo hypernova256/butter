@@ -19,4 +19,5 @@ pub mod timeline;
 pub mod trust;
 pub mod undo;
 pub mod verify;
+pub mod watch;
 pub mod workspace;

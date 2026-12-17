@@ -1,0 +1,347 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::repo::REPO_DIR;
+
+/// A workspace root with its `.butter` directory, and a watcher on it.
+struct Watched {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    watcher: Option<JoinHandle<crate::Result<()>>>,
+}
+
+impl Watched {
+    fn start(settle: Option<(Duration, Arc<AtomicUsize>)>) -> Watched {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(root.join(REPO_DIR)).unwrap();
+        let watcher = spawn(&root, settle);
+        let watched = Watched {
+            _dir: dir,
+            root,
+            watcher: Some(watcher),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while status(&watched.workspace_dir()).is_none() {
+            assert!(Instant::now() < deadline, "the watcher started");
+            thread::sleep(Duration::from_millis(10));
+        }
+        watched
+    }
+
+    fn workspace_dir(&self) -> PathBuf {
+        self.root.join(REPO_DIR)
+    }
+
+    fn write(&self, path: &str, contents: &str) {
+        let path = self.root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn query(&self, since: Option<&Token>) -> Answer {
+        query(&self.workspace_dir(), since).expect("the watcher answers")
+    }
+
+    /// The paths that changed since `since`, sorted, and the next token.
+    fn changes(&self, since: &Token) -> (Vec<String>, Token) {
+        match self.query(Some(since)) {
+            Answer::Changes { token, paths } => {
+                let mut paths: Vec<String> = paths
+                    .into_iter()
+                    .map(|path| String::from_utf8(path).unwrap())
+                    .collect();
+                paths.sort();
+                (paths, token)
+            }
+            Answer::Rescan { .. } => panic!("the watcher asked for a rescan"),
+        }
+    }
+
+    fn stop(mut self) {
+        assert!(stop(&self.workspace_dir()));
+        self.watcher.take().unwrap().join().unwrap().unwrap();
+    }
+}
+
+fn spawn(
+    root: &Path,
+    settle: Option<(Duration, Arc<AtomicUsize>)>,
+) -> JoinHandle<crate::Result<()>> {
+    let root = root.to_owned();
+    thread::spawn(move || {
+        let (settle, on_settled) = match settle {
+            Some((settle, count)) => {
+                let on_settled: Box<dyn FnMut() -> bool> = Box::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    true
+                });
+                (settle, Some(on_settled))
+            }
+            None => (Duration::from_secs(3600), None),
+        };
+        serve(Options {
+            root,
+            idle: Duration::from_secs(600),
+            settle,
+            settle_at_most: settle * 20,
+            on_settled,
+        })
+    })
+}
+
+#[test]
+fn the_watcher_lists_what_changed_since_a_token() {
+    let watched = Watched::start(None);
+    let Answer::Rescan { token } = watched.query(None) else {
+        panic!("a question without a token gets a rescan");
+    };
+    // Asked right after writing: the cookie makes sure it's in the answer.
+    watched.write("a.txt", "a");
+    watched.write("dir/b.txt", "b");
+    // Files written into a new directory before the watcher watches it may
+    // not be listed, but the directory is, and a scan covers what's in it.
+    let (paths, token) = watched.changes(&token);
+    assert!(paths.contains(&"a.txt".to_owned()), "{paths:?}");
+    assert!(paths.contains(&"dir".to_owned()), "{paths:?}");
+
+    let (paths, token) = watched.changes(&token);
+    assert!(paths.is_empty(), "{paths:?}");
+    fs::remove_file(watched.root.join("a.txt")).unwrap();
+    let (paths, _) = watched.changes(&token);
+    assert_eq!(paths, ["a.txt"]);
+    watched.stop();
+}
+
+#[test]
+fn a_token_the_watcher_cant_answer_for_gets_a_rescan() {
+    let watched = Watched::start(None);
+    let Answer::Rescan { token } = watched.query(None) else {
+        panic!("a question without a token gets a rescan");
+    };
+    let other = Token {
+        watcher: "another".to_owned(),
+        seq: token.seq,
+    };
+    assert!(matches!(watched.query(Some(&other)), Answer::Rescan { .. }));
+    let ahead = Token {
+        seq: token.seq + 100,
+        ..token.clone()
+    };
+    assert!(matches!(watched.query(Some(&ahead)), Answer::Rescan { .. }));
+
+    // A token answered for still works until a newer one is used.
+    watched.write("a.txt", "a");
+    let (_, newer) = watched.changes(&token);
+    assert!(matches!(
+        watched.query(Some(&token)),
+        Answer::Changes { .. }
+    ));
+    watched.changes(&newer);
+    assert!(matches!(watched.query(Some(&token)), Answer::Rescan { .. }));
+    watched.stop();
+}
+
+#[test]
+fn changes_inside_butters_own_directory_arent_listed() {
+    let watched = Watched::start(None);
+    let token = watched.query(None).token().clone();
+    fs::create_dir_all(watched.root.join("sub/.butter")).unwrap();
+    let token = watched.changes(&token).1;
+    watched.write(".butter/store/object", "x");
+    watched.write("sub/.butter/file", "a nested one is listed");
+    let (paths, _) = watched.changes(&token);
+    assert_eq!(paths, ["sub/.butter/file"]);
+    watched.stop();
+}
+
+#[test]
+fn only_one_watcher_watches_a_workspace() {
+    let watched = Watched::start(None);
+    let second = spawn(&watched.root, None);
+    second.join().unwrap().unwrap();
+    assert!(status(&watched.workspace_dir()).is_some());
+    watched.stop();
+}
+
+#[test]
+fn the_watcher_runs_its_hook_once_changes_pause() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let watched = Watched::start(Some((Duration::from_millis(200), Arc::clone(&count))));
+    watched.write("a.txt", "a");
+    watched.write("b.txt", "b");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while count.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the hook ran");
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(count.load(Ordering::SeqCst), 1, "once for both writes");
+    watched.stop();
+}
+
+#[test]
+fn the_watcher_exits_when_its_workspace_is_removed() {
+    let mut watched = Watched::start(None);
+    fs::remove_dir_all(watched.workspace_dir()).unwrap();
+    watched.watcher.take().unwrap().join().unwrap().unwrap();
+}
+
+/// Waits until `root`'s watcher answers.
+fn wait_for_watcher(root: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while status(&root.join(REPO_DIR)).is_none() {
+        assert!(Instant::now() < deadline, "the watcher started");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The tree a full scan from nothing finds.
+fn fully_scanned(repo: &Repo) -> butter_store::ObjectId {
+    let empty =
+        crate::working_copy::State::new(butter_store::ObjectId::ROOT, butter_store::ObjectId::ROOT);
+    crate::working_copy::scan::scan(repo.store(), repo.root(), empty)
+        .unwrap()
+        .tree_id
+}
+
+#[test]
+fn snapshots_with_a_watcher_record_what_full_scans_would() {
+    use crate::working_copy::snapshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = Repo::init(dir.path(), None).unwrap();
+    let root = repo.root().to_owned();
+    let watcher = spawn(&root, None);
+    wait_for_watcher(&root);
+    let tree = |repo: &Repo| {
+        repo.read_commit(&repo.working_copy_commit_id().unwrap())
+            .unwrap()
+            .tree
+    };
+    let write = |path: &str, contents: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    };
+
+    write("keep.txt", "keep");
+    assert!(snapshot(&mut repo).unwrap().watched);
+    assert!(crate::working_copy::load_watch_token(repo.workspace_dir()).is_some());
+
+    write("a.txt", "a");
+    write("new/deep/b.txt", "b");
+    write("old/c.txt", "c");
+    assert!(snapshot(&mut repo).unwrap().watched);
+    assert_eq!(tree(&repo), fully_scanned(&repo));
+
+    write("a.txt", "a, edited");
+    fs::remove_file(root.join("keep.txt")).unwrap();
+    fs::rename(root.join("old"), root.join("renamed")).unwrap();
+    write("new/deep/d.txt", "d");
+    write(".gitignore", "*.log\n");
+    write("x.log", "ignored");
+    snapshot(&mut repo).unwrap();
+    assert_eq!(tree(&repo), fully_scanned(&repo));
+    let flat = crate::tree::flatten(repo.store(), &tree(&repo)).unwrap();
+    let paths: Vec<&[u8]> = flat.keys().map(Vec::as_slice).collect();
+    assert_eq!(
+        paths,
+        [
+            b".gitignore".as_slice(),
+            b"a.txt",
+            b"new/deep/b.txt",
+            b"new/deep/d.txt",
+            b"renamed/c.txt"
+        ]
+    );
+
+    assert!(stop(repo.workspace_dir()));
+    watcher.join().unwrap().unwrap();
+}
+
+#[test]
+fn edits_found_once_changes_pause_are_recorded_as_the_workspace_agents() {
+    use butter_store::{Actor, Agent, EventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = Repo::init(dir.path(), None).unwrap();
+    let agent = Agent {
+        name: "Docs bot".to_owned(),
+        model: "model".to_owned(),
+        harness: "harness".to_owned(),
+        session: "session".to_owned(),
+    };
+    let workspace = repo.workspace_name().to_owned();
+    repo.transact("give the workspace an agent", None, |view| {
+        view.workspaces.get_mut(&workspace).unwrap().agent = Some(agent.clone());
+        Ok(())
+    })
+    .unwrap();
+    let root = repo.root().to_owned();
+    let change = repo
+        .read_commit(&repo.working_copy_commit_id().unwrap())
+        .unwrap()
+        .change_id;
+    // The watcher snapshots only when no command is using the workspace.
+    drop(repo);
+
+    let settled_root = root.clone();
+    let watcher = thread::spawn(move || {
+        serve(Options {
+            root: settled_root.clone(),
+            idle: Duration::from_secs(600),
+            settle: Duration::from_millis(200),
+            settle_at_most: Duration::from_secs(5),
+            on_settled: Some(Box::new(move || snapshot_settled(&settled_root, None))),
+        })
+    });
+    wait_for_watcher(&root);
+    fs::write(root.join("notes.txt"), "written without a hook").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let edit = loop {
+        let repo = Repo::open_for_reading(&root, None).unwrap();
+        let events = crate::timeline::events(&repo, &change).unwrap();
+        if let Some(edit) = events
+            .into_iter()
+            .find(|event| matches!(event.kind, EventKind::Edit { .. }))
+        {
+            break edit;
+        }
+        assert!(Instant::now() < deadline, "the watcher recorded the edit");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(edit.actor, Actor::Agent(agent));
+
+    assert!(stop(&root.join(REPO_DIR)));
+    watcher.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_workspace_too_deep_for_a_socket_uses_the_runtime_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path())
+        .unwrap()
+        .join("a-directory-name-long-enough".repeat(4));
+    fs::create_dir_all(root.join(REPO_DIR)).unwrap();
+    assert!(
+        watch_dir(&root.join(REPO_DIR))
+            .join("sock")
+            .as_os_str()
+            .len()
+            > MAX_SOCKET_PATH
+    );
+    let watcher = spawn(&root, None);
+    wait_for_watcher(&root);
+    let socket = socket_path(&root.join(REPO_DIR), false).unwrap();
+    assert!(!socket.starts_with(&root));
+    assert!(stop(&root.join(REPO_DIR)));
+    watcher.join().unwrap().unwrap();
+    assert!(!socket.exists(), "the watcher removed its socket");
+}
