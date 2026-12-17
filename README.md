@@ -61,8 +61,9 @@ Every command first records the files on disk in the working-copy commit,
 Each workspace is a separate directory with its own working-copy commit, so
 several agents and people can work at once without disturbing each other.
 `butter workspace add NAME` creates one in
-`~/.butter/workspaces/<repository>-<id>/NAME`, starting from a new commit on
-top of your current one. Give it `--agent`, `--model`, `--harness`, and
+`~/.butter/workspaces/<repository>-<id>/NAME`. It starts from your current
+files: your current commit becomes a finished commit, and both you and the
+new workspace continue from new commits on top of it. Give it `--agent`, `--model`, `--harness`, and
 `--session` to record which agent works there.
 
 No command changes another workspace's working copy. If you rewrite a commit

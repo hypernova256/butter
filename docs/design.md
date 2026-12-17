@@ -172,8 +172,12 @@ by describing it, that workspace stays on the old version until it rebases
 itself. Until then, `butter log` can show both versions of the change. No
 command rewrites another workspace's working-copy commit.
 
-`butter workspace add NAME` starts the new workspace from a new commit on top
-of the current workspace's working-copy commit, `@`, by default.
+`butter workspace add NAME` starts the new workspace from the current
+workspace's files by default. To do that without one workspace building on
+the other's working copy, it finishes the current commit, `@`: the current
+workspace moves to a new empty commit on top of it, and the new workspace
+starts from a new commit on top of it too. If `@` has no changes, both build
+on its parent instead.
 
 Undo and redo work per workspace. `butter undo` reverses the latest operation
 made in the current workspace, applied on top of whatever other workspaces

@@ -65,50 +65,120 @@ pub fn path(repo: &Repo, name: &str) -> Result<PathBuf> {
 
 /// Adds a workspace whose working copy is a new commit on top of `base`, and
 /// checks out its files. Returns the workspace's directory.
+///
+/// When `base` is this workspace's own working-copy commit, that commit is
+/// finished first: this workspace moves to a new empty commit on top of it,
+/// and the new workspace builds on it too. Both start from exactly the same
+/// files, and neither workspace builds on the other's working copy.
 pub fn add(repo: &mut Repo, name: &str, base: ObjectId, agent: Option<Agent>) -> Result<PathBuf> {
     validate_name(name)?;
     if repo.view().workspaces.contains_key(name) {
         return Err(Error::WorkspaceExists(name.to_owned()));
     }
     let dir = workspaces_dir(repo)?.join(name);
-    if dir.exists() {
-        return Err(Error::WorkspaceExists(name.to_owned()));
+    reclaim_leftover(repo, name, &dir)?;
+
+    let own_commit_id = repo.working_copy_commit_id()?;
+    let mut base = base;
+    let mut finish_own = false;
+    if base == own_commit_id {
+        let own = repo.read_commit(&own_commit_id)?;
+        if is_unused(repo, &own)? {
+            // Nothing to finish; build on the same files from its parent.
+            base = own.parents[0];
+        } else {
+            finish_own = true;
+        }
     }
 
     let base_tree = repo.read_commit(&base)?.tree;
     let signature = repo.signature();
-    let commit = Commit {
+    let new_commit_on_base = || Commit {
         tree: base_tree,
         parents: vec![base],
         change_id: ChangeId::random(),
         author: signature.clone(),
-        committer: signature,
+        committer: signature.clone(),
         description: String::new(),
     };
-    let commit_id = repo.store().write(&commit)?;
+    let commit_id = repo.store().write(&new_commit_on_base())?;
+    let own_next = if finish_own {
+        Some(repo.store().write(&new_commit_on_base())?)
+    } else {
+        None
+    };
 
     fs::create_dir_all(&dir).map_err(io_error(format!("creating {}", dir.display())))?;
-    create_workspace_dir(&dir, repo.repo_dir(), name, commit_id, base_tree)?;
-
     let workspace = Workspace {
         commit: commit_id,
         path: dir.as_os_str().as_bytes().to_vec(),
         agent,
     };
-    repo.transact(format!("add workspace {name}"), None, |view| {
-        if view.workspaces.contains_key(name) {
-            return Err(Error::WorkspaceExists(name.to_owned()));
-        }
-        view.heads.remove(&base);
-        view.heads.insert(commit_id);
-        view.workspaces.insert(name.to_owned(), workspace);
-        Ok(())
-    })?;
+    let own_name = repo.workspace_name().to_owned();
+    let created =
+        create_workspace_dir(&dir, repo.repo_dir(), name, commit_id, base_tree).and_then(|()| {
+            repo.transact(format!("add workspace {name}"), None, |view| {
+                if view.workspaces.contains_key(name) {
+                    return Err(Error::WorkspaceExists(name.to_owned()));
+                }
+                if let Some(own_next) = own_next {
+                    working_copy::move_workspace(view, &own_name, own_commit_id, own_next)?;
+                    view.heads.remove(&own_next);
+                }
+                view.heads.remove(&base);
+                view.heads.insert(commit_id);
+                if let Some(own_next) = own_next {
+                    view.heads.insert(own_next);
+                }
+                view.workspaces.insert(name.to_owned(), workspace);
+                Ok(())
+            })
+        });
+    if let Err(err) = created {
+        // The workspace was never recorded, so its directory is just in the way.
+        let _ = fs::remove_dir_all(&dir);
+        return Err(err);
+    }
+    if own_next.is_some() {
+        working_copy::record_unchanged_tree(repo)?;
+    }
 
     // Opening the workspace and snapshotting it finishes the pending checkout.
     let mut new_workspace = repo.open_other(name)?;
     working_copy::snapshot(&mut new_workspace)?;
     Ok(dir)
+}
+
+/// Whether a commit has no description and no changes from its only parent.
+fn is_unused(repo: &Repo, commit: &Commit) -> Result<bool> {
+    Ok(commit.description.is_empty()
+        && commit.parents.len() == 1
+        && repo.read_commit(&commit.parents[0])?.tree == commit.tree)
+}
+
+/// Removes a directory that a killed `add` left behind: one the view doesn't
+/// list, holding only a `.butter` for this repository and workspace name.
+/// Anything else in the way is an error.
+fn reclaim_leftover(repo: &Repo, name: &str, dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let in_the_way = || Error::WorkspaceExists(name.to_owned());
+    let entries: Vec<_> = fs::read_dir(dir)
+        .map_err(io_error(format!("reading {}", dir.display())))?
+        .collect::<std::io::Result<_>>()
+        .map_err(io_error(format!("reading {}", dir.display())))?;
+    let only_butter = entries.len() == 1 && entries[0].file_name() == ".butter";
+    let points_here = || -> bool {
+        let read = |file: &str| fs::read_to_string(dir.join(".butter").join(file)).ok();
+        let repo_dir = repo.repo_dir().to_str().map(|path| format!("{path}\n"));
+        read("repo") == repo_dir && read("workspace") == Some(format!("{name}\n"))
+    };
+    if only_butter && points_here() {
+        fs::remove_dir_all(dir).map_err(io_error(format!("removing {}", dir.display())))
+    } else {
+        Err(in_the_way())
+    }
 }
 
 /// Removes a workspace from the repository. Its working-copy commit stays
@@ -137,9 +207,7 @@ pub fn forget(repo: &mut Repo, name: &str, delete: bool) -> Result<()> {
 
     let commit_id = repo.workspace_commit(name)?;
     let commit = repo.read_commit(&commit_id)?;
-    let unused = commit.description.is_empty()
-        && commit.parents.len() == 1
-        && repo.read_commit(&commit.parents[0])?.tree == commit.tree;
+    let unused = is_unused(repo, &commit)?;
     repo.transact(format!("forget workspace {name}"), None, |view| {
         let workspace = view
             .workspaces

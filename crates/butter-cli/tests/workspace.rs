@@ -82,10 +82,54 @@ fn workspaces_keep_their_changes_apart() {
     );
 
     repo.write("human.txt", "from the human");
+    // shared.txt is in the finished commit both workspaces build on.
     let human_diff = repo.butter(&["diff", "--summary"]);
-    assert_eq!(human_diff, "A human.txt\nA shared.txt\n");
+    assert_eq!(human_diff, "A human.txt\n");
     assert!(!repo.exists("agent.txt"));
     assert!(!path.join("human.txt").exists());
+}
+
+#[test]
+fn adding_a_workspace_finishes_the_current_commit() {
+    let repo = TestRepo::new();
+    repo.write("a.txt", "unfinished");
+    let path = add_agent_workspace(&repo);
+
+    // Both workspaces now sit on the same finished commit.
+    let human = repo.butter(&["status"]);
+    assert!(
+        human.contains("The working copy has no changes."),
+        "{human}"
+    );
+    let human_parent = human.lines().last().unwrap().to_owned();
+    let agent = repo.butter_in(&path, &["status"]);
+    assert_eq!(agent.lines().last().unwrap(), human_parent);
+
+    // Editing afterwards never shows a change twice.
+    repo.write("a.txt", "more work");
+    repo.butter(&["describe", "-m", "Human's next step"]);
+    let log = repo.butter(&["log"]);
+    let mut changes: Vec<String> = log
+        .lines()
+        .filter(|line| !line.starts_with('│'))
+        .map(change_id)
+        .collect();
+    let count = changes.len();
+    changes.sort();
+    changes.dedup();
+    assert_eq!(changes.len(), count, "{log}");
+}
+
+#[test]
+fn adding_from_an_unchanged_commit_starts_from_its_parent() {
+    let repo = TestRepo::new();
+    repo.write("a.txt", "a");
+    repo.butter(&["new"]);
+    let before = repo.butter(&["log"]);
+    add_agent_workspace(&repo);
+    let after = repo.butter(&["log"]);
+    // Only the agent's new commit was added; nothing was finished.
+    assert_eq!(after.lines().count(), before.lines().count() + 2, "{after}");
 }
 
 #[test]
@@ -94,12 +138,16 @@ fn rewrites_leave_other_workspaces_on_the_old_version() {
     repo.write("a.txt", "a");
     let path = add_agent_workspace(&repo);
 
-    repo.butter(&["describe", "-m", "Human's change"]);
-    let agent_log = repo.butter_in(&path, &["log"]);
-    // The agent's commit still sits on the old, undescribed version.
-    assert!(agent_log.contains("│  (no description)"), "{agent_log}");
-    assert!(agent_log.contains("│  Human's change"), "{agent_log}");
+    // Describing the shared commit moves this workspace onto the new version
+    // and leaves the agent on the old one.
+    repo.butter(&["describe", "@-", "-m", "Shared work"]);
+    let human = repo.butter(&["status"]);
+    assert!(human.contains("Shared work"), "{human}");
+    let agent = repo.butter_in(&path, &["status"]);
+    assert!(agent.contains("Parent commit (@-): "), "{agent}");
+    assert!(!agent.contains("Shared work"), "{agent}");
 
+    let agent_log = repo.butter_in(&path, &["log"]);
     let agent_change = change_id(
         agent_log
             .lines()
