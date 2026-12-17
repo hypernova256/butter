@@ -14,4 +14,4 @@ pub use object::{
     TreeEntry, View, Workspace,
 };
 pub use store::{Store, StoreError};
-pub use timeline::{Actor, Event, EventKind};
+pub use timeline::{Actor, Event, EventKind, Finding};

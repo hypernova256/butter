@@ -9,13 +9,28 @@ use crate::encoding::{DecodeError, Reader, Writer};
 use crate::id::ObjectId;
 use crate::object::{Agent, Timestamp, read_agent, read_timestamp, write_agent, write_timestamp};
 
-const FORMAT_VERSION: u8 = 1;
+/// Version 2 added findings; version 1 events decode without any.
+const FORMAT_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub time: Timestamp,
     pub actor: Actor,
     pub kind: EventKind,
+    /// Secrets found in the event's text, sorted by position. They stay in
+    /// the local timeline and are shown, and later pushed, redacted.
+    pub findings: Vec<Finding>,
+}
+
+/// A secret in an event's text: the text of a prompt, reply, or summary, a
+/// tool call's input, or a marker's label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// The ID of the scanner rule that matched.
+    pub rule: String,
+    /// The secret's byte range in the text.
+    pub start: u32,
+    pub end: u32,
 }
 
 /// Who caused an event.
@@ -43,6 +58,25 @@ pub enum EventKind {
 }
 
 impl EventKind {
+    /// The text findings refer to, if this kind has any.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Prompt { text } | Self::Reply { text } | Self::Summary { text } => Some(text),
+            Self::ToolCall { input, .. } => Some(input),
+            Self::Marker { label } => Some(label),
+            Self::Edit { .. } => None,
+        }
+    }
+
+    fn text_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::Prompt { text } | Self::Reply { text } | Self::Summary { text } => Some(text),
+            Self::ToolCall { input, .. } => Some(input),
+            Self::Marker { label } => Some(label),
+            Self::Edit { .. } => None,
+        }
+    }
+
     fn tag(&self) -> u8 {
         match self {
             Self::Prompt { .. } => 1,
@@ -83,9 +117,15 @@ fn write_event(w: &mut Writer, event: &Event) {
         }
         EventKind::Marker { label } => w.str(label),
     }
+    w.u64(event.findings.len() as u64);
+    for finding in &event.findings {
+        w.str(&finding.rule);
+        w.u64(finding.start.into());
+        w.u64(finding.end.into());
+    }
 }
 
-fn read_event(r: &mut Reader) -> Result<Event, DecodeError> {
+fn read_event(r: &mut Reader, version: u8) -> Result<Event, DecodeError> {
     let time = read_timestamp(r)?;
     let actor = match r.u8()? {
         1 => Actor::Person {
@@ -118,7 +158,30 @@ fn read_event(r: &mut Reader) -> Result<Event, DecodeError> {
         },
         _ => return Err(DecodeError::new("unknown event kind")),
     };
-    Ok(Event { time, actor, kind })
+    let mut findings = Vec::new();
+    if version >= 2 {
+        let text_len = kind.text().map_or(0, str::len);
+        let count = r.u64()?;
+        for _ in 0..count {
+            let rule = r.str()?.to_owned();
+            let start = r.u64()?;
+            let end = r.u64()?;
+            let in_text = start <= end && end <= text_len as u64;
+            let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end)) else {
+                return Err(DecodeError::new("finding out of range"));
+            };
+            if !in_text {
+                return Err(DecodeError::new("finding out of range"));
+            }
+            findings.push(Finding { rule, start, end });
+        }
+    }
+    Ok(Event {
+        time,
+        actor,
+        kind,
+        findings,
+    })
 }
 
 impl Event {
@@ -131,10 +194,47 @@ impl Event {
 
     pub fn decode(data: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(data);
-        r.version(FORMAT_VERSION)?;
-        let event = read_event(&mut r)?;
+        let version = r.u8()?;
+        if !(1..=FORMAT_VERSION).contains(&version) {
+            return Err(DecodeError::new(format!(
+                "unsupported format version {version}"
+            )));
+        }
+        let event = read_event(&mut r, version)?;
         r.finish()?;
         Ok(event)
+    }
+
+    /// The event with each finding replaced by `[auto-redacted: <rule>]`.
+    /// Overlapping findings are replaced together, naming the first rule.
+    pub fn redacted(&self) -> Event {
+        let mut event = self.clone();
+        let Some(text) = event.kind.text_mut() else {
+            return event;
+        };
+        let mut redacted = String::with_capacity(text.len());
+        let mut at = 0;
+        let mut findings = self.findings.iter().peekable();
+        while let Some(finding) = findings.next() {
+            let start = (finding.start as usize).max(at);
+            let mut end = finding.end as usize;
+            while let Some(next) = findings.next_if(|next| (next.start as usize) < end) {
+                end = end.max(next.end as usize);
+            }
+            let (Some(before), true) = (text.get(at..start), text.is_char_boundary(end)) else {
+                // Ranges that split a character can only come from damage;
+                // hide everything from there on rather than guess.
+                redacted.push_str("[auto-redacted]");
+                at = text.len();
+                break;
+            };
+            redacted.push_str(before);
+            redacted.push_str(&format!("[auto-redacted: {}]", finding.rule));
+            at = end.max(at);
+        }
+        redacted.push_str(&text[at..]);
+        *text = redacted;
+        event
     }
 }
 
@@ -150,6 +250,7 @@ mod tests {
             },
             actor,
             kind,
+            findings: Vec::new(),
         }
     }
 
@@ -193,7 +294,14 @@ mod tests {
             } else {
                 agent.clone()
             };
-            let event = event(kind, actor);
+            let mut event = event(kind, actor);
+            if let Some(len) = event.kind.text().map(str::len) {
+                event.findings.push(Finding {
+                    rule: "rule".to_owned(),
+                    start: 0,
+                    end: len.min(3) as u32,
+                });
+            }
             assert_eq!(Event::decode(&event.encode()).unwrap(), event);
         }
     }
