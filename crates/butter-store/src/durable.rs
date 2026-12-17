@@ -57,6 +57,11 @@ pub(crate) fn sync_files<'a>(
     }
 }
 
+/// A random file name for temporary files.
+pub fn random_name() -> String {
+    random_suffix()
+}
+
 pub(crate) fn random_suffix() -> String {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).expect("the operating system's random number generator failed");

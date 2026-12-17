@@ -1,5 +1,6 @@
 //! The files on disk, and moving changes between them and commits.
 
+mod checkout;
 mod scan;
 mod state;
 
@@ -7,6 +8,7 @@ use std::path::PathBuf;
 
 use butter_store::{Commit, ObjectId, View};
 
+pub(crate) use checkout::CHECKOUT_TMP_DIR;
 pub use scan::write_tree;
 pub use state::{FileState, State};
 
@@ -32,6 +34,22 @@ pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
     )?;
 
     let commit_id = repo.working_copy_commit_id()?;
+    if state.commit_id != commit_id && scan.tree_id == state.tree_id {
+        // An operation changed the working-copy commit, but butter stopped
+        // before updating the files. Finish updating them.
+        State {
+            files: scan.files,
+            snapshot_time_ns: scan.time_ns,
+            ..state
+        }
+        .save(repo.dir())?;
+        update_files(repo)?;
+        return Ok(Snapshot {
+            operation: None,
+            skipped: scan.skipped,
+        });
+    }
+
     let commit = repo.read_commit(&commit_id)?;
     let mut new_commit_id = commit_id;
     let mut operation = None;
@@ -59,6 +77,34 @@ pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
         operation,
         skipped: scan.skipped,
     })
+}
+
+/// Updates the files on disk to match the view's working-copy commit. Call
+/// this after an operation that moves the working copy to another tree, once
+/// the operation is recorded, so a crash can't lose track of the files.
+pub fn update_files(repo: &Repo) -> Result<()> {
+    let state = State::load(repo.dir())?;
+    let commit_id = repo.working_copy_commit_id()?;
+    let tree_id = repo.read_commit(&commit_id)?.tree;
+    let files = if state.tree_id == tree_id {
+        state.files
+    } else {
+        checkout::checkout(
+            repo.store(),
+            repo.root(),
+            repo.dir(),
+            &state.tree_id,
+            &tree_id,
+            &state.files,
+        )?
+    };
+    State {
+        commit_id,
+        tree_id,
+        snapshot_time_ns: state.snapshot_time_ns,
+        files,
+    }
+    .save(repo.dir())
 }
 
 /// Records that the working copy now belongs to the view's working-copy

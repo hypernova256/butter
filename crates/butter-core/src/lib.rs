@@ -3,6 +3,7 @@
 pub mod config;
 pub mod diff;
 pub mod error;
+pub mod operation;
 pub mod repo;
 pub mod revision;
 pub mod rewrite;

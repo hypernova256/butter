@@ -174,3 +174,97 @@ fn never_reads_tracked_files_through_a_symlinked_directory() {
     let paths: Vec<String> = files(&repo).into_keys().collect();
     assert_eq!(paths, [".gitignore"]);
 }
+
+#[test]
+fn checkout_refuses_to_write_through_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let repo = Repo::init(&root, None).unwrap();
+
+    let blob = repo.store().write_blob(b"payload").unwrap();
+    let file = FileState {
+        kind: EntryKind::File,
+        size: 0,
+        mtime_ns: 0,
+        inode: 0,
+        id: blob,
+    };
+    let tree = write_tree(repo.store(), &BTreeMap::from([(b"d/file".to_vec(), file)])).unwrap();
+    symlink(&outside, root.join("d")).unwrap();
+
+    let result = checkout::checkout(
+        repo.store(),
+        &root,
+        &root.join(".butter"),
+        &crate::repo::empty_tree_id(),
+        &tree,
+        &BTreeMap::new(),
+    );
+    assert!(
+        matches!(result, Err(crate::Error::Checkout(_))),
+        "{:?}",
+        result.err()
+    );
+    assert!(!outside.join("file").exists());
+}
+
+#[test]
+fn undo_restores_files_and_handles_file_directory_swaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, "x", "a file");
+    write(root, "keep/y", "y");
+    snapshot(&mut repo).unwrap();
+
+    fs::remove_file(root.join("x")).unwrap();
+    write(root, "x/inner", "now a directory");
+    fs::remove_dir_all(root.join("keep")).unwrap();
+    write(root, "new", "added");
+    snapshot(&mut repo).unwrap();
+
+    crate::operation::undo(&mut repo).unwrap();
+    assert_eq!(fs::read_to_string(root.join("x")).unwrap(), "a file");
+    assert_eq!(fs::read_to_string(root.join("keep/y")).unwrap(), "y");
+    assert!(!root.join("new").exists());
+    let again = super::snapshot(&mut repo).unwrap();
+    assert!(again.operation.is_none(), "files match the restored commit");
+
+    // Undoing again steps back to the empty repository.
+    crate::operation::undo(&mut repo).unwrap();
+    assert_eq!(
+        fs::read_dir(root).unwrap().count(),
+        1,
+        "only .butter is left"
+    );
+    assert!(matches!(
+        crate::operation::undo(&mut repo),
+        Err(crate::Error::NothingToUndo)
+    ));
+}
+
+#[test]
+fn finishes_an_interrupted_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, "file", "v1");
+    snapshot(&mut repo).unwrap();
+    let before = repo.view().clone();
+    write(root, "file", "v2 is longer");
+    snapshot(&mut repo).unwrap();
+
+    // Record the undo, but "crash" before updating the files.
+    repo.commit_operation(before, "undo", None).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("file")).unwrap(),
+        "v2 is longer"
+    );
+
+    let result = super::snapshot(&mut repo).unwrap();
+    assert!(result.operation.is_none());
+    assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "v1");
+}

@@ -131,6 +131,7 @@ impl Repo {
         let op_id = read_op_head(&dir, &root)?;
         let store = Store::open(&dir.join("store"));
         store.remove_stray_files()?;
+        remove_checkout_leftovers(&dir)?;
         let operation: Operation = store.read(&op_id)?;
         let view: View = store.read(&operation.view)?;
         let config = config::load(&root, global_config)?;
@@ -274,6 +275,23 @@ fn hostname() -> String {
         .nodename()
         .to_string_lossy()
         .into_owned()
+}
+
+/// Deletes files a crashed checkout left in its temporary directory.
+fn remove_checkout_leftovers(dir: &Path) -> Result<()> {
+    let tmp = dir.join(crate::working_copy::CHECKOUT_TMP_DIR);
+    let entries = match fs::read_dir(&tmp) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(io_error(format!("listing {}", tmp.display()))(err)),
+    };
+    for entry in entries {
+        let path = entry
+            .map_err(io_error(format!("listing {}", tmp.display())))?
+            .path();
+        fs::remove_file(&path).map_err(io_error(format!("removing {}", path.display())))?;
+    }
+    Ok(())
 }
 
 fn write_op_head(dir: &Path, op_id: &ObjectId) -> Result<()> {
