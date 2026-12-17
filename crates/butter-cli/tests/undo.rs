@@ -136,5 +136,8 @@ fn undoing_redos_keeps_the_history_straight() {
     repo.butter(&["redo"]);
     repo.butter(&["redo"]);
     let log = repo.butter(&["log"]);
-    assert!(log.contains("(empty) one") && log.contains("(empty) two"), "{log}");
+    assert!(
+        log.contains("(empty) one") && log.contains("(empty) two"),
+        "{log}"
+    );
 }

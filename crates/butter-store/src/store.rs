@@ -141,21 +141,46 @@ impl Store {
         if let Some(staging) = staging.as_ref() {
             return Ok(staging.dir.clone());
         }
+        // Another process's cleanup can delete a new directory in the moment
+        // before its lock is taken. If that happens, start over.
+        for _ in 0..10 {
+            if let Some(created) = self.create_staging_dir()? {
+                let dir = created.dir.clone();
+                *staging = Some(created);
+                return Ok(dir);
+            }
+        }
+        Err(io_error("creating a staging directory")(io::Error::other(
+            "other processes kept deleting it",
+        )))
+    }
+
+    /// Creates and locks a staging directory, or returns `None` if another
+    /// process's cleanup deleted it before the lock was taken.
+    fn create_staging_dir(&self) -> Result<Option<Staging>> {
+        use std::os::unix::fs::MetadataExt;
+
         let dir = self.tmp_dir.join(random_suffix());
         fs::create_dir(&dir).map_err(io_error(format!("creating {}", dir.display())))?;
         let lock_path = dir.join("lock");
-        let lock = OpenOptions::new()
+        let lock = match OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&lock_path)
-            .map_err(io_error(format!("creating {}", lock_path.display())))?;
+        {
+            Ok(lock) => lock,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(io_error(format!("creating {}", lock_path.display()))(err)),
+        };
         lock.lock()
             .map_err(io_error(format!("locking {}", lock_path.display())))?;
-        *staging = Some(Staging {
-            dir: dir.clone(),
-            _lock: lock,
-        });
-        Ok(dir)
+        let still_there = lock
+            .metadata()
+            .map_err(io_error(format!("reading {}", lock_path.display())))?
+            .nlink()
+            > 0;
+        Ok(still_there.then_some(Staging { dir, _lock: lock }))
     }
 
     pub fn contains(&self, id: &ObjectId) -> bool {
@@ -457,9 +482,14 @@ impl Store {
                 .unwrap_or_else(|err| err.into_inner())
                 .as_ref()
                 .is_some_and(|staging| staging.dir == path);
-            if own || !is_abandoned(&path).map_err(io_error(context()))? {
+            if own {
                 continue;
             }
+            // Holding the lock while deleting keeps the owner, if it's just
+            // starting, from using the directory meanwhile.
+            let Some(_lock) = claim_abandoned(&path).map_err(io_error(context()))? else {
+                continue;
+            };
             let removed = if entry.file_type().map_err(io_error(context()))?.is_dir() {
                 fs::remove_dir_all(&path)
             } else {
@@ -475,26 +505,50 @@ impl Store {
     }
 }
 
-/// Whether a staging directory, or a stray file, in `tmp/` belongs to no
-/// running process.
-fn is_abandoned(path: &Path) -> io::Result<bool> {
+impl Drop for Store {
+    fn drop(&mut self) {
+        // Anything still staged was never flushed and won't be needed.
+        let staging = self
+            .staging
+            .get_mut()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(staging) = staging.take() {
+            let _ = fs::remove_dir_all(&staging.dir);
+        }
+    }
+}
+
+/// What lets cleanup delete an entry in `tmp/`: the held lock of an
+/// abandoned staging directory, or nothing to hold for a stray file.
+enum Claim {
+    Locked { _lock: fs::File },
+    Unlocked,
+}
+
+/// Claims a staging directory, or a stray file, in `tmp/` that belongs to
+/// no running process. Returns `None` if a process is using it.
+fn claim_abandoned(path: &Path) -> io::Result<Option<Claim>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
     if !metadata.is_dir() {
-        return Ok(true);
+        return Ok(Some(Claim::Unlocked));
     }
-    match fs::File::open(path.join("lock")) {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.join("lock"))
+    {
         Ok(lock) => match lock.try_lock() {
-            Ok(()) => Ok(true),
-            Err(TryLockError::WouldBlock) => Ok(false),
+            Ok(()) => Ok(Some(Claim::Locked { _lock: lock })),
+            Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(err)) => Err(err),
         },
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let age = metadata.modified()?.elapsed().unwrap_or_default();
-            Ok(age > UNLOCKED_STAGING_GRACE)
+            Ok((age > UNLOCKED_STAGING_GRACE).then_some(Claim::Unlocked))
         }
         Err(err) => Err(err),
     }
