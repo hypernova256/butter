@@ -15,7 +15,6 @@ pub enum ObjectKind {
     Commit,
     View,
     Operation,
-    Timeline,
 }
 
 impl ObjectKind {
@@ -26,7 +25,6 @@ impl ObjectKind {
             Self::Commit => "commit",
             Self::View => "view",
             Self::Operation => "operation",
-            Self::Timeline => "timeline",
         }
     }
 
@@ -37,7 +35,6 @@ impl ObjectKind {
             Self::Commit => 3,
             Self::View => 4,
             Self::Operation => 5,
-            Self::Timeline => 6,
         }
     }
 
@@ -48,7 +45,6 @@ impl ObjectKind {
             3 => Self::Commit,
             4 => Self::View,
             5 => Self::Operation,
-            6 => Self::Timeline,
             _ => return None,
         })
     }
@@ -378,8 +374,6 @@ fn validate_parents(parents: &[ObjectId]) -> Result<(), DecodeError> {
 pub struct View {
     pub heads: BTreeSet<ObjectId>,
     pub workspaces: BTreeMap<String, Workspace>,
-    /// The newest timeline segment of each change that has one.
-    pub timelines: BTreeMap<ChangeId, ObjectId>,
 }
 
 /// Whether `name` can name a workspace: letters, digits, `.`, `_`, and `-`,
@@ -418,9 +412,11 @@ pub struct Agent {
     pub session: String,
 }
 
-/// Version 1 views had no timelines.
-const VIEW_VERSION_WITHOUT_TIMELINES: u8 = 1;
-const VIEW_VERSION: u8 = 2;
+const VIEW_VERSION: u8 = 1;
+
+/// Development builds wrote version 2 views, which also listed timeline
+/// segments. Timelines now live outside views, so those entries are skipped.
+const VIEW_VERSION_WITH_TIMELINES: u8 = 2;
 
 pub(crate) fn write_agent(w: &mut Writer, agent: &Agent) {
     w.str(&agent.name);
@@ -458,19 +454,14 @@ impl StoredObject for View {
                 }
             }
         }
-        w.length(self.timelines.len());
-        for (change, timeline) in &self.timelines {
-            w.change_id(change);
-            w.object_id(timeline);
-        }
         w.into_bytes()
     }
 
     fn decode(body: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(body);
         let has_timelines = match r.u8()? {
-            VIEW_VERSION => true,
-            VIEW_VERSION_WITHOUT_TIMELINES => false,
+            VIEW_VERSION => false,
+            VIEW_VERSION_WITH_TIMELINES => true,
             version => {
                 return Err(DecodeError::new(format!(
                     "unsupported format version {version}"
@@ -508,17 +499,11 @@ impl StoredObject for View {
                 },
             );
         }
-        let mut timelines = BTreeMap::new();
         if has_timelines {
             let count = r.count(ChangeId::LEN + ObjectId::LEN)?;
-            let mut previous: Option<ChangeId> = None;
             for _ in 0..count {
-                let change = r.change_id()?;
-                if previous.is_some_and(|previous| previous >= change) {
-                    return Err(DecodeError::new("timeline changes are not sorted"));
-                }
-                previous = Some(change);
-                timelines.insert(change, r.object_id()?);
+                r.change_id()?;
+                r.object_id()?;
             }
         }
         r.finish()?;
@@ -528,7 +513,6 @@ impl StoredObject for View {
         Ok(Self {
             heads: heads.into_iter().collect(),
             workspaces,
-            timelines,
         })
     }
 }
@@ -684,7 +668,6 @@ mod tests {
             let _ = Commit::decode(&bytes);
             let _ = View::decode(&bytes);
             let _ = Operation::decode(&bytes);
-            let _ = crate::Timeline::decode(&bytes);
         }
     }
 
@@ -805,17 +788,17 @@ mod tests {
                 ),
             ]
             .into(),
-            timelines: [(ChangeId::from_bytes([3; 16]), id(9))].into(),
         };
         assert_eq!(View::decode(&view.encode()).unwrap(), view);
 
-        // A version 1 view, which had no timelines, still decodes.
-        let mut old = view.encode();
-        old[0] = VIEW_VERSION_WITHOUT_TIMELINES;
-        old.truncate(old.len() - 1 - ChangeId::LEN - ObjectId::LEN);
-        let decoded = View::decode(&old).unwrap();
-        assert_eq!(decoded.workspaces, view.workspaces);
-        assert!(decoded.timelines.is_empty());
+        // A development build's version 2 view, with a timeline entry,
+        // decodes without it.
+        let mut newer = view.encode();
+        newer[0] = VIEW_VERSION_WITH_TIMELINES;
+        newer.push(1);
+        newer.extend_from_slice(&[3; 16]);
+        newer.extend_from_slice(id(9).as_bytes());
+        assert_eq!(View::decode(&newer).unwrap(), view);
 
         let operation = Operation {
             parents: vec![id(3)],

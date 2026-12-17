@@ -1,27 +1,15 @@
-//! Timelines: the events that produced a change, such as prompts, replies,
-//! tool calls, and edits.
+//! Timeline events: what produced a change, such as prompts, replies, tool
+//! calls, and edits, and their encoding.
 //!
-//! A timeline is a chain of segments. Each segment holds the events recorded
-//! together and points to the segment before it, so recording an event writes
-//! only the new events.
+//! Events aren't content-addressed objects. Each is encoded on its own, so
+//! timelines can be stored in files that can be rewritten to redact an event
+//! or deleted outright.
 
 use crate::encoding::{DecodeError, Reader, Writer};
 use crate::id::ObjectId;
-use crate::object::{
-    Agent, ObjectKind, StoredObject, Timestamp, read_agent, read_timestamp, write_agent,
-    write_timestamp,
-};
+use crate::object::{Agent, Timestamp, read_agent, read_timestamp, write_agent, write_timestamp};
 
 const FORMAT_VERSION: u8 = 1;
-
-/// One segment of a timeline.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Timeline {
-    /// The segment recorded before this one, if any.
-    pub previous: Option<ObjectId>,
-    /// Events in the order they happened.
-    pub events: Vec<Event>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
@@ -133,41 +121,20 @@ fn read_event(r: &mut Reader) -> Result<Event, DecodeError> {
     Ok(Event { time, actor, kind })
 }
 
-impl StoredObject for Timeline {
-    const KIND: ObjectKind = ObjectKind::Timeline;
-
-    fn encode(&self) -> Vec<u8> {
+impl Event {
+    pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u8(FORMAT_VERSION);
-        match &self.previous {
-            None => w.u8(0),
-            Some(previous) => {
-                w.u8(1);
-                w.object_id(previous);
-            }
-        }
-        w.length(self.events.len());
-        for event in &self.events {
-            write_event(&mut w, event);
-        }
+        write_event(&mut w, self);
         w.into_bytes()
     }
 
-    fn decode(body: &[u8]) -> Result<Self, DecodeError> {
-        let mut r = Reader::new(body);
+    pub fn decode(data: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(data);
         r.version(FORMAT_VERSION)?;
-        let previous = match r.u8()? {
-            0 => None,
-            1 => Some(r.object_id()?),
-            _ => return Err(DecodeError::new("invalid previous-segment marker")),
-        };
-        // A timestamp, actor and event tags, and at least two empty strings.
-        let count = r.count(8 + 2 + 2 + 2)?;
-        let events = (0..count)
-            .map(|_| read_event(&mut r))
-            .collect::<Result<_, _>>()?;
+        let event = read_event(&mut r)?;
         r.finish()?;
-        Ok(Self { previous, events })
+        Ok(event)
     }
 }
 
@@ -175,18 +142,25 @@ impl StoredObject for Timeline {
 mod tests {
     use super::*;
 
+    fn event(kind: EventKind, actor: Actor) -> Event {
+        Event {
+            time: Timestamp {
+                millis: 1_800_000_000_000,
+                tz_offset_minutes: -300,
+            },
+            actor,
+            kind,
+        }
+    }
+
     #[test]
-    fn timeline_round_trips() {
-        let time = Timestamp {
-            millis: 1_800_000_000_000,
-            tz_offset_minutes: -300,
-        };
-        let agent = Agent {
+    fn events_round_trip() {
+        let agent = Actor::Agent(Agent {
             name: "Builder".to_owned(),
             model: "claude-opus-5-5".to_owned(),
             harness: "claude-code".to_owned(),
             session: "ses_1".to_owned(),
-        };
+        });
         let person = Actor::Person {
             name: "Mohammad".to_owned(),
             email: "m@example.com".to_owned(),
@@ -213,53 +187,38 @@ mod tests {
                 text: "Parser handles empty input".to_owned(),
             },
         ];
-        let events = kinds
-            .into_iter()
-            .enumerate()
-            .map(|(index, kind)| Event {
-                time,
-                actor: if index == 1 {
-                    person.clone()
-                } else {
-                    Actor::Agent(agent.clone())
-                },
-                kind,
-            })
-            .collect();
-        let timeline = Timeline {
-            previous: Some(ObjectId::from_bytes([7; 32])),
-            events,
-        };
-        assert_eq!(Timeline::decode(&timeline.encode()).unwrap(), timeline);
-
-        let first = Timeline::default();
-        assert_eq!(Timeline::decode(&first.encode()).unwrap(), first);
+        for (index, kind) in kinds.into_iter().enumerate() {
+            let actor = if index == 1 {
+                person.clone()
+            } else {
+                agent.clone()
+            };
+            let event = event(kind, actor);
+            assert_eq!(Event::decode(&event.encode()).unwrap(), event);
+        }
     }
 
     #[test]
-    fn rejects_unknown_event_kinds() {
-        let mut body = Timeline {
-            previous: None,
-            events: vec![Event {
-                time: Timestamp {
-                    millis: 0,
-                    tz_offset_minutes: 0,
-                },
-                actor: Actor::Person {
-                    name: String::new(),
-                    email: String::new(),
-                },
-                kind: EventKind::Marker {
-                    label: String::new(),
-                },
-            }],
-        }
-        .encode();
-        // The event kind tag sits after the version, the previous marker, the
-        // count, the timestamp, the actor tag, and two empty strings.
-        let tag = 1 + 1 + 1 + 10 + 1 + 2;
+    fn rejects_unknown_event_kinds_and_trailing_bytes() {
+        let marker = event(
+            EventKind::Marker {
+                label: String::new(),
+            },
+            Actor::Person {
+                name: String::new(),
+                email: String::new(),
+            },
+        );
+        let mut body = marker.encode();
+        // The kind tag follows the version, the timestamp, the actor tag, and
+        // two empty strings.
+        let tag = 1 + 10 + 1 + 2;
         assert_eq!(body[tag], 5);
         body[tag] = 99;
-        assert!(Timeline::decode(&body).is_err());
+        assert!(Event::decode(&body).is_err());
+
+        let mut longer = marker.encode();
+        longer.push(0);
+        assert!(Event::decode(&longer).is_err());
     }
 }

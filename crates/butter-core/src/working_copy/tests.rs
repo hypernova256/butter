@@ -260,7 +260,7 @@ fn finishes_an_interrupted_undo() {
     snapshot(&mut repo).unwrap();
 
     // Record the undo, but "crash" before updating the files.
-    repo.transact("undo", None, |view, _| {
+    repo.transact("undo", None, |view| {
         *view = before;
         Ok(())
     })
@@ -441,7 +441,7 @@ fn the_next_command_finishes_an_interrupted_checkout() {
         ..repo.read_commit(&commit_id).unwrap()
     };
     let new_commit = repo.store().write(&commit).unwrap();
-    repo.transact("move", None, |view, _| {
+    repo.transact("move", None, |view| {
         move_workspace(view, "default", commit_id, new_commit)
     })
     .unwrap();
@@ -576,7 +576,8 @@ fn snapshots_record_edits_and_events_in_the_timeline() {
     };
     assert_eq!(second_before, after);
 
-    // Undoing the agent's snapshot removes its events too.
+    // The timeline records what happened, so undoing the agent's snapshot
+    // restores the files but leaves its events in place.
     crate::operation::undo(&mut repo).unwrap();
-    assert_eq!(crate::timeline::events(&repo, &change).unwrap().len(), 1);
+    assert_eq!(crate::timeline::events(&repo, &change).unwrap().len(), 3);
 }

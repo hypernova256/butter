@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+blake3.workspace = true
 butter-store.workspace = true
 ignore.workspace = true
 jiff.workspace = true

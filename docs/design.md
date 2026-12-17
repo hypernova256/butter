@@ -84,13 +84,16 @@ person or agent behind it:
 - Markers that group events. Harness hooks add a "turn" marker at each
   prompt, and `butter mark` adds others.
 
-Timelines belong to changes, not commits. The view maps each change ID to
-its timeline, so rewording or snapshotting a commit keeps its timeline and
-recording an event never rewrites a commit. A timeline is a chain of
-segments: each records the events from one operation and points to the
-segment before it, so recording writes only the new events. Undo and redo
-reverse timeline entries like the rest of the view. Each event's text is
-capped at 64 KiB, and a tool's input at 16 KiB.
+Timelines belong to changes, not commits, so rewording or snapshotting a
+commit keeps its timeline. Locally, each change's timeline is an append-only
+journal file outside the object store and the operation log. Prompts and tool
+input can hold secrets, so redacting an event must be able to rewrite the
+file and dropping a reviewed timeline must be able to delete it, which
+content-addressed objects referenced from old operations wouldn't allow. The
+form that sync pushes is built from the redacted journal. Recording an event
+isn't an operation, so undo and redo never touch timelines: a timeline is a
+record of what happened, including edits that were later undone. Each
+event's text is capped at 64 KiB, and a tool's input at 16 KiB.
 
 Markers are optional. The review UI groups events by marker when there are
 any and shows a flat timeline when there are none. When an agent squashes or

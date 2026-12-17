@@ -1,11 +1,34 @@
 //! Recording and reading the timeline of events behind each change.
+//!
+//! Each change's timeline is a journal file, `.butter/timelines/<change ID>`,
+//! in the repository's shared directory. A record is the event's length as a
+//! 4-byte big-endian number, the first 16 bytes of the BLAKE3 hash of the
+//! event, and the encoded event.
+//!
+//! Journals live outside the object store and the operation log on purpose.
+//! Timelines hold prompts and tool input, which can contain secrets, so it
+//! must be possible to rewrite a journal to redact an event, or delete it,
+//! and have the text really leave the repository. Recording an event also
+//! isn't an operation, so it never lands on the undo stack.
 
 use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::PathBuf;
 
-use butter_store::{Actor, Agent, ChangeId, Event, EventKind, Store, Timeline, View};
+use butter_store::{Actor, Agent, ChangeId, Event, EventKind};
 
-use crate::error::Result;
+use crate::error::{Result, io_error};
 use crate::repo::{Repo, now};
+
+const JOURNAL_DIR: &str = "timelines";
+const CHECKSUM_LEN: usize = 16;
+const HEADER_LEN: usize = 4 + CHECKSUM_LEN;
+
+/// The largest event a journal record can hold. Text is truncated well
+/// below this, so anything larger is damage.
+const MAX_RECORD_LEN: usize = 1 << 20;
 
 /// The most text kept from one prompt, reply, or summary. Longer text is
 /// cut, so one huge paste can't bloat every timeline it lands in.
@@ -67,31 +90,105 @@ pub fn person(repo: &Repo) -> Actor {
     }
 }
 
-/// Appends `events` to a change's timeline in `view`, writing one new
-/// segment. Does nothing if there are no events.
-pub fn append(view: &mut View, store: &Store, change: ChangeId, events: Vec<Event>) -> Result<()> {
+fn journal_path(repo: &Repo, change: &ChangeId) -> PathBuf {
+    repo.repo_dir().join(JOURNAL_DIR).join(change.to_letters())
+}
+
+fn checksum(data: &[u8]) -> [u8; CHECKSUM_LEN] {
+    blake3::hash(data).as_bytes()[..CHECKSUM_LEN]
+        .try_into()
+        .expect("BLAKE3 hashes are 32 bytes")
+}
+
+/// Splits journal bytes into events, stopping at the first record that's
+/// incomplete or damaged. Returns the events and the length of the valid
+/// prefix.
+fn parse(data: &[u8]) -> (Vec<Event>, usize) {
+    let mut events = Vec::new();
+    let mut offset = 0;
+    while data.len() - offset >= HEADER_LEN {
+        let header = &data[offset..offset + HEADER_LEN];
+        let len = u32::from_be_bytes(header[..4].try_into().expect("4 bytes")) as usize;
+        let start = offset + HEADER_LEN;
+        if len > MAX_RECORD_LEN || data.len() - start < len {
+            break;
+        }
+        let body = &data[start..start + len];
+        if checksum(body) != header[4..] {
+            break;
+        }
+        match Event::decode(body) {
+            Ok(event) => events.push(event),
+            Err(_) => break,
+        }
+        offset = start + len;
+    }
+    (events, offset)
+}
+
+/// Appends `events` to a change's timeline. Does nothing if there are none.
+///
+/// The journal is locked while appending, so events from concurrent commands
+/// never interleave. A partial record left by a crash is cut off first.
+pub fn record(repo: &Repo, change: &ChangeId, events: &[Event]) -> Result<()> {
     if events.is_empty() {
         return Ok(());
     }
-    let segment = Timeline {
-        previous: view.timelines.get(&change).copied(),
-        events,
-    };
-    let id = store.write(&segment)?;
-    view.timelines.insert(change, id);
+    let path = journal_path(repo, change);
+    let context = || format!("recording in {}", path.display());
+    let dir = path.parent().expect("journal paths have a parent");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(io_error(context()))?;
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(io_error(context()))?;
+    file.lock().map_err(io_error(context()))?;
+
+    let mut existing = Vec::new();
+    file.read_to_end(&mut existing)
+        .map_err(io_error(context()))?;
+    let (_, valid) = parse(&existing);
+    if valid != existing.len() {
+        file.set_len(valid as u64).map_err(io_error(context()))?;
+    }
+    file.seek(SeekFrom::Start(valid as u64))
+        .map_err(io_error(context()))?;
+
+    let mut records = Vec::new();
+    for event in events {
+        let body = event.encode();
+        records.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        records.extend_from_slice(&checksum(&body));
+        records.extend_from_slice(&body);
+    }
+    file.write_all(&records).map_err(io_error(context()))?;
+    file.sync_data().map_err(io_error(context()))?;
     Ok(())
 }
 
-/// Every event in a change's timeline, oldest first.
+/// Every event in a change's timeline, oldest first. A damaged record and
+/// everything after it are left out.
 pub fn events(repo: &Repo, change: &ChangeId) -> Result<Vec<Event>> {
-    let mut segments = Vec::new();
-    let mut next = repo.view().timelines.get(change).copied();
-    while let Some(id) = next {
-        let segment: Timeline = repo.store().read(&id)?;
-        next = segment.previous;
-        segments.push(segment.events);
+    let path = journal_path(repo, change);
+    let mut data = Vec::new();
+    match File::open(&path) {
+        Ok(mut file) => {
+            file.read_to_end(&mut data)
+                .map_err(io_error(format!("reading {}", path.display())))?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
     }
-    Ok(segments.into_iter().rev().flatten().collect())
+    Ok(parse(&data).0)
 }
 
 /// The people and agents who took part in a timeline.
@@ -134,42 +231,85 @@ mod tests {
         assert!(cut.ends_with(TRUNCATED));
     }
 
+    fn summary(text: &str) -> Event {
+        event(
+            Actor::Agent(Agent {
+                name: "Builder".to_owned(),
+                ..Agent::default()
+            }),
+            EventKind::Summary {
+                text: text.to_owned(),
+            },
+        )
+    }
+
+    fn texts(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .map(|event| match &event.kind {
+                EventKind::Summary { text } => text.clone(),
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+
     #[test]
     fn appends_and_reads_events_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let mut repo = Repo::init(dir.path(), None).unwrap();
-        let change = repo
-            .read_commit(&repo.working_copy_commit_id().unwrap())
-            .unwrap()
-            .change_id;
-        let agent = Agent {
-            name: "Builder".to_owned(),
-            ..Agent::default()
-        };
-        for text in ["one", "two", "three"] {
-            let event = event(
-                Actor::Agent(agent.clone()),
-                EventKind::Summary {
-                    text: text.to_owned(),
-                },
-            );
-            repo.transact("record", None, |view, store| {
-                append(view, store, change, vec![event])
-            })
-            .unwrap();
-        }
-        let texts: Vec<_> = events(&repo, &change)
-            .unwrap()
-            .into_iter()
-            .map(|event| match event.kind {
-                EventKind::Summary { text } => text,
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(texts, ["one", "two", "three"]);
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let change = ChangeId::random();
+        assert!(events(&repo, &change).unwrap().is_empty());
+        record(&repo, &change, &[summary("one"), summary("two")]).unwrap();
+        record(&repo, &change, &[summary("three")]).unwrap();
         assert_eq!(
-            contributors(&events(&repo, &change).unwrap()).agents,
-            [agent]
+            texts(&events(&repo, &change).unwrap()),
+            ["one", "two", "three"]
         );
+        let who = contributors(&events(&repo, &change).unwrap());
+        assert_eq!(who.agents.len(), 1);
+    }
+
+    #[test]
+    fn journals_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let change = ChangeId::random();
+        record(&repo, &change, &[summary("secret")]).unwrap();
+        let path = journal_path(&repo, &change);
+        let mode =
+            |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+    }
+
+    #[test]
+    fn a_partial_record_from_a_crash_is_dropped_and_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let change = ChangeId::random();
+        record(&repo, &change, &[summary("kept")]).unwrap();
+        let path = journal_path(&repo, &change);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&[0, 0, 0, 50, 1, 2, 3]).unwrap();
+        assert_eq!(texts(&events(&repo, &change).unwrap()), ["kept"]);
+
+        record(&repo, &change, &[summary("after")]).unwrap();
+        assert_eq!(texts(&events(&repo, &change).unwrap()), ["kept", "after"]);
+    }
+
+    #[test]
+    fn a_damaged_record_ends_the_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let change = ChangeId::random();
+        record(&repo, &change, &[summary("first"), summary("second")]).unwrap();
+        let path = journal_path(&repo, &change);
+        let mut data = fs::read(&path).unwrap();
+        let last = data.len() - 1;
+        data[last] ^= 0xff;
+        fs::write(&path, data).unwrap();
+        assert_eq!(texts(&events(&repo, &change).unwrap()), ["first"]);
     }
 }

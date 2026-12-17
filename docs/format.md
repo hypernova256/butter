@@ -12,8 +12,7 @@ An object ID is the 32-byte BLAKE3 hash of:
 <kind name> 0x00 <body>
 ```
 
-The kind names are `blob`, `tree`, `commit`, `view`, `operation`, and
-`timeline`.
+The kind names are `blob`, `tree`, `commit`, `view`, and `operation`.
 Including the kind means two objects of different kinds never share an ID.
 
 Object IDs are written as 64 lowercase hex digits. The all-zero ID names the
@@ -89,7 +88,7 @@ tz offset: i16  minutes east of UTC
 A **view** body records the repository state after an operation:
 
 ```text
-version: u8 = 2
+version: u8 = 1
 head count: varint
 heads: 32-byte commit IDs, sorted, no duplicates
 workspace count: varint
@@ -98,14 +97,10 @@ workspace count times, sorted by name:
   working-copy commit: 32 bytes
   path: bytes     the workspace's directory; empty for the default workspace
   agent marker: u8  0 none, 1 followed by an agent
-timeline count: varint
-timeline count times, sorted by change ID:
-  change ID: 16 bytes
-  newest timeline segment: 32 bytes
 ```
 
 An agent is four strings: name, model, harness, and the harness's session
-ID. Version 1 views are the same without the timeline count and entries.
+ID.
 
 An **operation** body:
 
@@ -124,33 +119,46 @@ revert marker: u8   0 none,
                     2 a redo, followed by the 32-byte ID of the undo it reverses
 ```
 
-A **timeline** body is one segment of a change's timeline:
-
-```text
-version: u8 = 1
-previous marker: u8   0 none, 1 followed by the 32-byte ID of the previous segment
-event count: varint
-event count times:
-  time: i64, tz offset: i16
-  actor: u8           1 a person, followed by name and email strings
-                      2 an agent, followed by an agent
-  kind: u8, then:
-    1 prompt          text: string
-    2 reply           text: string
-    3 tool call       tool: string, input: string (JSON)
-    4 edit            before tree: 32 bytes, after tree: 32 bytes
-    5 marker          label: string
-    6 summary         text: string
-```
-
 ## Storage
 
 An object is stored as a zstd frame that decompresses to one kind byte
-followed by the body. The kind bytes are 1 blob, 2 tree, 3 commit, 4 view, and
-5 operation, and 6 timeline.
+followed by the body. The kind bytes are 1 blob, 2 tree, 3 commit, 4 view,
+and 5 operation.
 
 Objects live at `.butter/store/objects/<first two hex digits>/<other 62>`.
 Readers check that the decompressed contents hash to the object's ID.
 
 New objects are written to `.butter/store/tmp/`, made durable, and then
 renamed into `objects/`, so a file in `objects/` is always complete.
+
+## Timelines
+
+Timelines aren't objects. Each change's timeline is a journal file,
+`.butter/timelines/<change ID>`, so an event can be redacted by rewriting the
+file and a timeline dropped by deleting it. The directory is mode 0700 and
+each file 0600.
+
+A journal is a sequence of records:
+
+```text
+length: u32, big-endian   the length of the event
+checksum: 16 bytes        the start of the event's BLAKE3 hash
+event: length bytes
+```
+
+Readers stop at the first record that's incomplete or whose checksum doesn't
+match. An event is:
+
+```text
+version: u8 = 1
+time: i64, tz offset: i16
+actor: u8           1 a person, followed by name and email strings
+                    2 an agent, followed by an agent
+kind: u8, then:
+  1 prompt          text: string
+  2 reply           text: string
+  3 tool call       tool: string, input: string (JSON)
+  4 edit            before tree: 32 bytes, after tree: 32 bytes
+  5 marker          label: string
+  6 summary         text: string
+```

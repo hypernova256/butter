@@ -120,7 +120,6 @@ impl Repo {
                 },
             )]
             .into(),
-            timelines: Default::default(),
         };
         let operation = Operation {
             parents: Vec::new(),
@@ -397,13 +396,12 @@ impl Repo {
 
     /// Records an operation. `edit` changes the latest view, which may be
     /// newer than the one this command started with, so it must describe the
-    /// change rather than replace the view wholesale. It can write objects,
-    /// such as timeline segments, to the store it's given.
+    /// change rather than replace the view wholesale.
     pub fn transact(
         &mut self,
         description: impl Into<String>,
         revert: Option<Revert>,
-        edit: impl FnOnce(&mut View, &Store) -> Result<()>,
+        edit: impl FnOnce(&mut View) -> Result<()>,
     ) -> Result<ObjectId> {
         // Make the commits, trees, and files this operation refers to durable
         // before taking the lock, so other workspaces don't wait on it.
@@ -411,7 +409,7 @@ impl Repo {
         let _lock = lock_file(&self.repo_dir.join(OP_LOCK_FILE), &mut || {})?;
         self.reload()?;
         let mut view = self.view.clone();
-        edit(&mut view, &self.store)?;
+        edit(&mut view)?;
 
         let operation = Operation {
             parents: vec![self.op_id],
@@ -776,7 +774,7 @@ mod tests {
         let first_op = repo.op_id();
         let extra = ObjectId::from_bytes([7; 32]);
         let op_id = repo
-            .transact("test", None, |view, _| {
+            .transact("test", None, |view| {
                 view.heads.insert(extra);
                 Ok(())
             })
@@ -814,13 +812,13 @@ mod tests {
         let a = ObjectId::from_bytes([1; 32]);
         let b = ObjectId::from_bytes([2; 32]);
         let first_op = first
-            .transact("a", None, |view, _| {
+            .transact("a", None, |view| {
                 view.heads.insert(a);
                 Ok(())
             })
             .unwrap();
         second
-            .transact("b", None, |view, _| {
+            .transact("b", None, |view| {
                 view.heads.insert(b);
                 Ok(())
             })

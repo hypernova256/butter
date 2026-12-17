@@ -188,3 +188,25 @@ fn setup_prints_instructions_for_each_harness() {
         assert!(output.contains(needle), "{harness}: {output}");
     }
 }
+
+#[test]
+fn agent_events_dont_get_in_the_way_of_undo() {
+    let repo = TestRepo::new();
+    repo.butter(&["describe", "-m", "Mine"]);
+    let stop = json!({
+        "cwd": repo.root.to_str().unwrap(),
+        "hook_event_name": "Stop",
+        "last_assistant_message": "Finished."
+    });
+    claude(&repo, stop);
+
+    let output = repo.butter(&["undo"]);
+    assert!(output.contains("describe commit"), "{output}");
+    assert!(!repo.butter(&["log"]).contains("Mine"));
+    // The timeline still shows what the agent said.
+    let kinds: Vec<String> = timeline(&repo)
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["reply"]);
+}

@@ -25,7 +25,7 @@ pub fn new_commit(repo: &mut Repo, description: String) -> Result<ObjectId> {
     let commit_id = repo.store().write(&commit)?;
 
     let workspace = repo.workspace_name().to_owned();
-    repo.transact("new empty commit", None, |view, _| {
+    repo.transact("new empty commit", None, |view| {
         move_workspace(view, &workspace, parent_id, commit_id)
     })?;
     working_copy::record_unchanged_tree(repo)?;
@@ -59,22 +59,18 @@ pub fn describe(repo: &mut Repo, id: ObjectId, description: String) -> Result<Ob
 
     let workspace = repo.workspace_name().to_owned();
     let short_change: String = change.to_letters().chars().take(8).collect();
-    repo.transact(
-        format!("describe commit {short_change}"),
-        None,
-        |view, _| {
-            for (old, new) in &replaced {
-                view.heads.remove(old);
-                if let Some(entry) = view.workspaces.get_mut(&workspace)
-                    && entry.commit == *old
-                {
-                    entry.commit = *new;
-                }
+    repo.transact(format!("describe commit {short_change}"), None, |view| {
+        for (old, new) in &replaced {
+            view.heads.remove(old);
+            if let Some(entry) = view.workspaces.get_mut(&workspace)
+                && entry.commit == *old
+            {
+                entry.commit = *new;
             }
-            view.heads.extend(tips.iter().map(|tip| replaced[tip]));
-            Ok(())
-        },
-    )?;
+        }
+        view.heads.extend(tips.iter().map(|tip| replaced[tip]));
+        Ok(())
+    })?;
     working_copy::record_unchanged_tree(repo)?;
     Ok(new_id)
 }

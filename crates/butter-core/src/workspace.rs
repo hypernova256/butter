@@ -139,7 +139,7 @@ pub fn add(repo: &mut Repo, name: &str, base: ObjectId, agent: Option<Agent>) ->
     let own_name = repo.workspace_name().to_owned();
     let created =
         create_workspace_dir(&dir, repo.repo_dir(), name, commit_id, base_tree).and_then(|()| {
-            repo.transact(format!("add workspace {name}"), None, |view, _| {
+            repo.transact(format!("add workspace {name}"), None, |view| {
                 if view.workspaces.contains_key(name) {
                     return Err(Error::WorkspaceExists(name.to_owned()));
                 }
@@ -242,7 +242,7 @@ pub fn forget(repo: &mut Repo, name: &str, delete: bool) -> Result<()> {
     let commit_id = repo.workspace_commit(name)?;
     let commit = repo.read_commit(&commit_id)?;
     let unused = is_unused(repo, &commit)?;
-    repo.transact(format!("forget workspace {name}"), None, |view, _| {
+    repo.transact(format!("forget workspace {name}"), None, |view| {
         let workspace = view
             .workspaces
             .remove(name)
