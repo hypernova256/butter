@@ -8,7 +8,7 @@ butter is early. Milestone 1, the local core, is in progress.
 
 ## Build and run
 
-You need a Rust toolchain, version 1.85 or later.
+You need a Rust toolchain, version 1.89 or later.
 
 ```sh
 cargo build --release

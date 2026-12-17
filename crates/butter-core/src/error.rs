@@ -1,0 +1,50 @@
+use std::io;
+use std::path::PathBuf;
+
+use butter_store::StoreError;
+
+use crate::config::ConfigError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("no butter repository in {0} or any parent directory")]
+    NotARepository(PathBuf),
+    #[error("{0} is already a butter repository")]
+    AlreadyExists(PathBuf),
+    #[error(
+        "the repository in {0} is incomplete because `butter init` was interrupted; \
+         delete its .butter directory and run `butter init` again"
+    )]
+    IncompleteInit(PathBuf),
+    #[error("the repository is damaged: {0}")]
+    Damaged(String),
+    #[error("revision {0:?} doesn't match any commit")]
+    UnknownRevision(String),
+    #[error("revision {revision:?} is ambiguous; it matches {count} commits")]
+    AmbiguousRevision { revision: String, count: usize },
+    #[error("{0}")]
+    InvalidRevision(String),
+    #[error("the root commit can't be changed")]
+    RootCommit,
+    #[error("there is no earlier operation to undo")]
+    NothingToUndo,
+    #[error("{0}")]
+    Checkout(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("{context}: {source}")]
+    Io {
+        context: String,
+        #[source]
+        source: io::Error,
+    },
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub(crate) fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> Error {
+    let context = context.into();
+    move |source| Error::Io { context, source }
+}

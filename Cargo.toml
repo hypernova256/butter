@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/toastydotsh/butter"
 
@@ -14,8 +14,9 @@ blake3 = "1.8.9"
 butter-store = { path = "crates/butter-store" }
 clap = { version = "4.6.10", features = ["derive"] }
 getrandom = "0.4.4"
+jiff = "1.1.1"
 proptest = "1.12.0"
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1.1.6", features = ["fs", "system"] }
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
