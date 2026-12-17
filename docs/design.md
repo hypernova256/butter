@@ -39,9 +39,8 @@ Butter stores content-addressed objects hashed with BLAKE3:
 
 - **Blob.** File contents.
 - **Tree.** A directory listing of names, modes, and object IDs.
-- **Commit.** A tree, its parents, a message, a stable change ID, provenance,
-  and a reference to its timeline.
-- **Timeline.** The ordered events that produced a commit. Butter stores it
+- **Commit.** A tree, its parents, a message, and a stable change ID.
+- **Timeline.** The ordered events that produced a change. Butter stores it
   apart from the commit, so syncing and cloning never need it.
 - **Review attestation.** A signed statement that a person reviewed one
   version of a commit's changes.
@@ -74,31 +73,59 @@ repository's `.butter.override.toml`.
 
 ### Timelines
 
-A timeline is a list of events in time order:
+A timeline is a list of events in time order, each with a time and the
+person or agent behind it:
 
-- File edits, as hunks against the previous state.
-- Reasoning notes from the agent, as the harness exposes them.
-- Tool calls and their results, where the harness reports them.
-- Summaries written by the agent or a person.
-- Markers that group events, such as "turn boundary". Harness hooks add a
-  marker between human messages by default, and agents can add their own.
+- Prompts a person sent an agent.
+- Replies and reasoning from the agent, as the harness exposes them.
+- Tool calls, with the tool's input but not its output, which is large and
+  often holds secrets or logs.
+- Edits: the trees before and after a snapshot that changed files.
+- Summaries written by an agent or a person, with `butter note`.
+- Markers that group events. Harness hooks add a "turn" marker at each
+  prompt, and `butter mark` adds others.
+
+Timelines belong to changes, not commits. The view maps each change ID to
+its timeline, so rewording or snapshotting a commit keeps its timeline and
+recording an event never rewrites a commit. A timeline is a chain of
+segments: each records the events from one operation and points to the
+segment before it, so recording writes only the new events. Undo and redo
+reverse timeline entries like the rest of the view. Each event's text is
+capped at 64 KiB, and a tool's input at 16 KiB.
 
 Markers are optional. The review UI groups events by marker when there are
 any and shows a flat timeline when there are none. When an agent squashes or
 splits commits, butter moves the events, and their markers, with the hunks
-they produced.
+they produced. Squash and split don't exist yet.
+
+### Recording agents
+
+Agents don't need to know about butter. Each harness's hooks run
+`butter hook`, which snapshots the workspace and records the event in one
+operation, so edits land between the tool calls that made them:
+
+- `butter hook claude-code` and `butter hook codex` read the hook JSON those
+  harnesses send for prompts, tool calls, and replies.
+- `butter hook event` reads butter's own JSON, which the OpenCode plugin and
+  Pi extension send.
+- `butter hook setup <harness>` prints the configuration or plugin to add.
+
+A hook never fails: problems go to standard error, the command exits
+successfully, and outside a butter repository it does nothing. Edits found
+when a prompt arrives are credited to the person, because the agent was
+idle. Edits found after a tool call are credited to the agent.
 
 ### Provenance
 
-Each commit lists everyone who contributed to it:
+`butter timeline` lists everyone who contributed to a change, derived from
+its events:
 
 - People, by their configured name and email.
-- Agents, with name, model, harness, and the harness's session ID.
-- Which person prompted each agent.
-- A conversational summary of the work. This holds context that doesn't
-  belong in a commit message.
+- Agents, with name, model, harness, and the harness's session ID. A
+  workspace's recorded agent fills in fields its harness doesn't send.
 
-A commit made by several agents lists all of them.
+A change made by several agents lists all of them. Summaries from
+`butter note` hold context that doesn't belong in a commit message.
 
 ## Identity and configuration
 
@@ -415,8 +442,9 @@ fixed before sync brings in other people's trees.
    with `undo`. One workspace per repository.
 2. **Workspaces.** Done: `butter workspace` and `butter w cd`, `butter peek`,
    per-workspace undo and redo, and the experimental agent hunk index.
-3. **Timelines and provenance.** Harness hooks, the filesystem watcher, and
-   timeline events.
+3. **Timelines and provenance.** Done: timeline events, harness hooks for
+   Claude Code, Codex, OpenCode, and Pi, and `butter timeline`. The
+   filesystem watcher moves to after review.
 4. **Review.** Signed attestations, trust settings, secret scanning, and
    redaction.
 

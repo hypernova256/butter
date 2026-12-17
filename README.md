@@ -53,6 +53,9 @@ Every command first records the files on disk in the working-copy commit,
 | `butter agents [--json]` | Experimental: list every workspace's changed lines |
 | `butter shell init SHELL` | Print shell integration for bash, zsh, fish, or nu |
 | `butter verify` | Check that every object is intact and nothing is missing |
+| `butter timeline [-r REV] [--json]` | Show the prompts, tool calls, replies, and edits behind a change |
+| `butter note TEXT` / `butter mark LABEL` | Add a summary or a marker to the timeline |
+| `butter hook setup HARNESS` | Print how to record Claude Code, Codex, OpenCode, or Pi sessions |
 
 `butter w` is short for `butter workspace`.
 
@@ -88,6 +91,14 @@ A revision is `@`, `root`, or a prefix of a change ID (letters `k` to `z`) or
 commit ID (hex). Add `-` for its parent, so `@-` is the working copy's parent.
 
 butter ignores files matched by `.gitignore` and `.butterignore` files.
+
+### Agent timelines
+
+butter records what agents do in each change's timeline: your prompts, their
+tool calls (without the output), their replies, and the edits in between.
+Run `butter hook setup claude-code` (or `codex`, `opencode`, `pi`) and add
+what it prints to that tool's configuration. Then `butter timeline` shows
+the story behind a change. Timelines stay on your machine.
 
 ## Development
 
