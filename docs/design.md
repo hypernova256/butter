@@ -364,6 +364,10 @@ files (ext4, NVMe, 32 cores): about 25 ms to walk the files and 15 ms to load
 the working-copy state. Meeting the 10 ms budget needs the filesystem watcher
 from milestone 3, so a snapshot only looks at files the watcher saw change.
 
+Creating a workspace doesn't use copy-on-write clones yet. It writes every
+file from the store, which takes about 1.4 seconds for 100,000 files on
+ext4, against the 100 ms budget for filesystems with reflinks.
+
 Each command holds its own workspace's lock for its whole run, and a
 repository-wide lock only while it records an operation. An operation is
 applied as a change on top of the latest view, so commands in different
