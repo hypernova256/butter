@@ -55,7 +55,9 @@ count times:
 
 Entries are sorted by name, compared as bytes, with no duplicates. A name must
 be 1 to 255 bytes, must not be `.` or `..`, must not contain `/` or NUL, and
-must not equal `.butter` or `.git` in any ASCII case.
+must not match `.butter`, `.git`, or `.jj`. A name matches if it's equal
+ignoring ASCII case after removing the code points HFS+ ignores: U+200C to
+U+200F, U+202A to U+202E, U+206A to U+206F, and U+FEFF.
 
 A **commit** body:
 

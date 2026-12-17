@@ -91,10 +91,38 @@ impl EntryKind {
 /// The longest file name most filesystems accept.
 pub const MAX_NAME_LEN: usize = 255;
 
-/// Names that a tree may never contain, compared without case. Checking out
-/// `.butter` would overwrite repository metadata, and `.git` would break
-/// conversion to Git and confuse Git tools.
-const RESERVED_NAMES: [&[u8]; 2] = [b".butter", b".git"];
+/// Directories that hold version-control metadata. Trees may never contain
+/// them, at any depth, and snapshots never record them. Checking one out
+/// could overwrite butter's, Git's, or jj's repository data.
+pub const RESERVED_NAMES: [&str; 3] = [".butter", ".git", ".jj"];
+
+/// Whether a file system could treat `name` as the same file as
+/// `reserved`. macOS ignores case, and HFS+ also ignores some invisible
+/// Unicode code points, so `.GIT` and `.git` followed by U+200C both name
+/// `.git` there. This follows Git's check for CVE-2014-9390.
+pub fn names_match(name: &[u8], reserved: &str) -> bool {
+    match std::str::from_utf8(name) {
+        Ok(name) => {
+            let visible: String = name.chars().filter(|c| !is_hfs_ignorable(*c)).collect();
+            visible.eq_ignore_ascii_case(reserved)
+        }
+        Err(_) => name.eq_ignore_ascii_case(reserved.as_bytes()),
+    }
+}
+
+/// Code points HFS+ drops when comparing names.
+fn is_hfs_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+    )
+}
+
+pub fn is_reserved_name(name: &[u8]) -> bool {
+    RESERVED_NAMES
+        .iter()
+        .any(|reserved| names_match(name, reserved))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid file name {name:?}: {reason}")]
@@ -115,10 +143,7 @@ pub fn validate_name(name: &[u8]) -> Result<(), InvalidName> {
         Some("it contains a NUL byte")
     } else if name.len() > MAX_NAME_LEN {
         Some("it is longer than 255 bytes")
-    } else if RESERVED_NAMES
-        .iter()
-        .any(|reserved| name.eq_ignore_ascii_case(reserved))
-    {
+    } else if is_reserved_name(name) {
         Some("the name is reserved")
     } else {
         None
@@ -512,12 +537,19 @@ mod tests {
             b".BUTTER",
             b".git",
             b".Git",
+            b".jj",
+            b".JJ",
+            ".git\u{200c}".as_bytes(),
+            "\u{feff}.butter".as_bytes(),
+            ".b\u{200d}utter".as_bytes(),
         ] {
             assert!(validate_name(name).is_err(), "{name:?} should be rejected");
         }
         assert!(validate_name(&[b'a'; 256]).is_err());
         assert!(validate_name(b".butterfly").is_ok());
         assert!(validate_name(b".gitignore").is_ok());
+        assert!(validate_name(b".jjconfig").is_ok());
+        assert!(validate_name(&[b'.', b'g', b'i', b't', 0xff]).is_ok());
     }
 
     #[test]

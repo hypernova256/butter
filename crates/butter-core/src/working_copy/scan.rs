@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use butter_store::object::validate_name;
+use butter_store::object::{is_reserved_name, validate_name};
 use butter_store::{EntryKind, ObjectId, Store, Tree, TreeEntry};
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use rayon::prelude::*;
@@ -26,9 +26,6 @@ const RACY_WINDOW_NS: i64 = 2_000_000_000;
 /// Ignore files with `.gitignore` syntax that butter reads in addition to
 /// `.gitignore`. Its rules take precedence where the two disagree.
 pub const IGNORE_FILE: &str = ".butterignore";
-
-/// Directories that are never part of the working copy, at any depth.
-const METADATA_DIRS: [&str; 3] = [".butter", ".git", ".jj"];
 
 pub struct Scan {
     pub tree_id: ObjectId,
@@ -246,10 +243,7 @@ fn walk(root: &Path) -> Result<(Vec<Found>, Vec<PathBuf>)> {
             if entry.depth() == 0 {
                 return true;
             }
-            if METADATA_DIRS
-                .iter()
-                .any(|dir| name.as_bytes().eq_ignore_ascii_case(dir.as_bytes()))
-            {
+            if is_reserved_name(name.as_bytes()) {
                 return false;
             }
             if entry.depth() == 1 && name == OVERRIDE_CONFIG_FILE {
