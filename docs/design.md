@@ -602,6 +602,16 @@ descendants, which nothing depends on, since sync uses bookmarks.
   `[redacted]` event put at a redacted position shows as removed by that
   reviewer. Sync must decide whether positions match on the host or bind
   marks to something stable.
+- `butter push` doesn't yet use the host's redaction endpoint. Redacting
+  an event after it was pushed leaves the host's copy until it's redacted
+  there; `push` warns when that happens.
+- A push larger than the host's `max_push_bytes` can't be split, and a
+  push holds its whole pack in a temporary file.
+- A host that sends one byte just under every two minutes keeps a command,
+  and its workspace's lock, waiting. Butter checks for stalls, not slow
+  throughput.
+- Two workspaces pushing to the same remote at once can race on the record
+  of what was uploaded, which at worst re-sends events or warns needlessly.
 - A key in `/var/lib/butter-review-keys` belongs to a user ID. If the user
   is deleted and the ID reused, the new account gets the old key, so delete
   the key with the user.
@@ -629,9 +639,11 @@ descendants, which nothing depends on, since sync uses bookmarks.
    auto-redaction in `butter timeline`, custom secret rules, signing with
    the system password, and redaction by reviewers. Left: dropping reviewed
    timelines, which waits for sync so the host keeps the copy.
-5. **Sync.** Pushing to and fetching from butter hosts such as toasty.sh over
-   the HTTPS protocol, with timelines fetched on demand. Converting to and
-   from Git remains a separate tool.
+5. **Sync.** In progress. Done: the protocol spec and test vectors,
+   bookmarks, `butter remote`, `fetch`, and `push`, SSH sign-in, and
+   dropping reviewed timelines once a host shows it has them. Left:
+   redacting on the host, splitting large pushes, and a first run against
+   the toasty.sh host. Converting to and from Git remains a separate tool.
 
 ## Open questions
 
