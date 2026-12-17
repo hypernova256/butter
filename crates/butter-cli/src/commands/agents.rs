@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Write;
 
 use anyhow::{Result, bail};
@@ -30,9 +31,12 @@ struct WorkspaceEntry {
     change_id: String,
     commit_id: String,
     description: String,
-    /// A command was running in the workspace, so this is its last recorded
+    /// The workspace couldn't be recorded just now, because a command was
+    /// running in it or because of `problem`, so this is its last recorded
     /// state.
     stale: bool,
+    /// Why the workspace couldn't be recorded, if something went wrong.
+    problem: Option<String>,
     files: Vec<FileEntry>,
 }
 
@@ -70,24 +74,36 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     }
 
     // Record each workspace's latest files, unless a command is using it.
+    // A workspace that can't be recorded, such as one whose directory was
+    // deleted, shows its last recorded state and the problem.
     let names: Vec<String> = repo.view().workspaces.keys().cloned().collect();
     let mut stale = Vec::new();
+    let mut problems: HashMap<String, String> = HashMap::new();
     for name in &names {
         if name == repo.workspace_name() {
             continue;
         }
-        match repo.try_open_other(name)? {
-            Some(mut other) => {
-                snapshot(&mut other)?;
+        let recorded = repo
+            .try_open_other(name)
+            .and_then(|other| other.map(|mut other| snapshot(&mut other)).transpose());
+        match recorded {
+            Ok(Some(_)) => {}
+            Ok(None) => stale.push(name.clone()),
+            Err(err) => {
+                stale.push(name.clone());
+                problems.insert(name.clone(), err.to_string());
             }
-            None => stale.push(name.clone()),
         }
     }
     repo.reload()?;
 
     let entries = names
         .iter()
-        .map(|name| entry(&repo, name, stale.contains(name)))
+        .map(|name| {
+            let mut entry = entry(&repo, name, stale.contains(name))?;
+            entry.problem = problems.remove(name);
+            Ok(entry)
+        })
         .collect::<Result<Vec<_>>>()?;
 
     let mut out = ui::stdout();
@@ -105,6 +121,9 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
             )?;
             if let Some(agent) = &entry.agent {
                 writeln!(out, "    agent: {}", agent_text(agent))?;
+            }
+            if let Some(problem) = &entry.problem {
+                writeln!(out, "    problem: {}", ui::printable(problem))?;
             }
             for file in &entry.files {
                 let ranges = match &file.hunks {
@@ -189,6 +208,7 @@ fn entry(repo: &Repo, name: &str, stale: bool) -> Result<WorkspaceEntry> {
         commit_id: commit_id.to_hex(),
         description: commit.description,
         stale,
+        problem: None,
         files,
     })
 }

@@ -56,3 +56,23 @@ fn agents_lists_each_workspaces_changed_lines() {
     assert!(text.contains("  agent1: "), "{text}");
     assert!(text.contains("    modified lib.rs +2,1"), "{text}");
 }
+
+#[test]
+fn agents_reports_a_broken_workspace_without_failing() {
+    let repo = TestRepo::new();
+    repo.add_global_config("\n[experimental]\nagent_index = true\n");
+    repo.butter(&["workspace", "add", "gone"]);
+    let path = PathBuf::from(repo.butter(&["w", "path", "gone"]).trim_end());
+    fs::remove_dir_all(&path).unwrap();
+
+    let output = repo.butter(&["agents", "--json"]);
+    let workspaces: serde_json::Value = serde_json::from_str(&output).unwrap();
+    let gone = workspaces
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "gone")
+        .unwrap();
+    assert_eq!(gone["stale"], true);
+    assert!(gone["problem"].is_string(), "{gone}");
+}
