@@ -22,6 +22,10 @@ use crate::error::{Error, Result, io_error};
 /// filesystem's timestamp granularity, so the next scan rereads them.
 const RACY_WINDOW_NS: i64 = 2_000_000_000;
 
+/// Ignore files with `.gitignore` syntax that butter reads in addition to
+/// `.gitignore`. Its rules take precedence where the two disagree.
+pub const IGNORE_FILE: &str = ".butterignore";
+
 /// Directories that are never part of the working copy, at any depth.
 const METADATA_DIRS: [&str; 3] = [".butter", ".git", ".jj"];
 
@@ -182,6 +186,7 @@ fn walk(root: &Path) -> Result<(Vec<Found>, Vec<PathBuf>)> {
         .git_global(false)
         .git_exclude(false)
         .require_git(false)
+        .add_custom_ignore_filename(IGNORE_FILE)
         .follow_links(false)
         .filter_entry(move |entry| {
             let name = entry.file_name();

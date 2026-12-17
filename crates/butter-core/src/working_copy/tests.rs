@@ -104,6 +104,32 @@ fn respects_ignore_rules_but_keeps_tracked_files() {
 }
 
 #[test]
+fn reads_butterignore_files_like_gitignore() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, ".butterignore", "*.tmp\n");
+    write(root, "nested/.butterignore", "secret\n");
+    write(root, ".gitignore", "*.log\n");
+    write(root, "a.tmp", "x");
+    write(root, "b.log", "x");
+    write(root, "nested/secret", "x");
+    write(root, "secret", "x");
+    snapshot(&mut repo).unwrap();
+
+    let paths: Vec<String> = files(&repo).into_keys().collect();
+    assert_eq!(
+        paths,
+        [
+            ".butterignore",
+            ".gitignore",
+            "nested/.butterignore",
+            "secret"
+        ]
+    );
+}
+
+#[test]
 fn leaves_out_metadata_and_personal_config() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

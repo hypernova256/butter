@@ -63,6 +63,15 @@ Butter uses bookmarks, as jj does: named pointers to commits that people and
 agents create when they want to share or track a line of work. A workspace
 doesn't need a bookmark, because butter already tracks each workspace's head.
 
+### Ignored files
+
+Butter reads `.gitignore` and `.butterignore` files, which use the same
+syntax. Where they disagree, `.butterignore` wins. A file that is already
+tracked stays tracked when an ignore rule later matches it.
+
+Butter never tracks `.butter`, `.git`, or `.jj` directories, or the
+repository's `.butter.override.toml`.
+
 ### Timelines
 
 A timeline is a list of events in time order:
