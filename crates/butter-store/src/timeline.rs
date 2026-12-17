@@ -55,6 +55,12 @@ pub enum EventKind {
     Marker { label: String },
     /// A summary written by an agent or a person.
     Summary { text: String },
+    /// A reviewer removed the text of the event at `event`, counting from
+    /// zero. `statement` is the signed redaction.
+    Redaction { event: u64, statement: String },
+    /// A reviewer said a finding in the event at `event` isn't a secret.
+    /// `statement` is the signed unredaction, naming the finding.
+    Unredaction { event: u64, statement: String },
 }
 
 impl EventKind {
@@ -64,7 +70,7 @@ impl EventKind {
             Self::Prompt { text } | Self::Reply { text } | Self::Summary { text } => Some(text),
             Self::ToolCall { input, .. } => Some(input),
             Self::Marker { label } => Some(label),
-            Self::Edit { .. } => None,
+            Self::Edit { .. } | Self::Redaction { .. } | Self::Unredaction { .. } => None,
         }
     }
 
@@ -73,8 +79,17 @@ impl EventKind {
             Self::Prompt { text } | Self::Reply { text } | Self::Summary { text } => Some(text),
             Self::ToolCall { input, .. } => Some(input),
             Self::Marker { label } => Some(label),
-            Self::Edit { .. } => None,
+            Self::Edit { .. } | Self::Redaction { .. } | Self::Unredaction { .. } => None,
         }
+    }
+
+    /// The event with its text replaced by `replacement` and its findings
+    /// dropped. Events without text are unchanged.
+    pub fn without_text(mut self, replacement: &str) -> EventKind {
+        if let Some(text) = self.text_mut() {
+            *text = replacement.to_owned();
+        }
+        self
     }
 
     fn tag(&self) -> u8 {
@@ -85,6 +100,8 @@ impl EventKind {
             Self::Edit { .. } => 4,
             Self::Marker { .. } => 5,
             Self::Summary { .. } => 6,
+            Self::Redaction { .. } => 7,
+            Self::Unredaction { .. } => 8,
         }
     }
 }
@@ -116,6 +133,10 @@ fn write_event(w: &mut Writer, event: &Event) {
             w.object_id(after);
         }
         EventKind::Marker { label } => w.str(label),
+        EventKind::Redaction { event, statement } | EventKind::Unredaction { event, statement } => {
+            w.u64(*event);
+            w.str(statement);
+        }
     }
     w.u64(event.findings.len() as u64);
     for finding in &event.findings {
@@ -155,6 +176,14 @@ fn read_event(r: &mut Reader, version: u8) -> Result<Event, DecodeError> {
         },
         6 => EventKind::Summary {
             text: r.str()?.to_owned(),
+        },
+        7 => EventKind::Redaction {
+            event: r.u64()?,
+            statement: r.str()?.to_owned(),
+        },
+        8 => EventKind::Unredaction {
+            event: r.u64()?,
+            statement: r.str()?.to_owned(),
         },
         _ => return Err(DecodeError::new("unknown event kind")),
     };
@@ -292,6 +321,14 @@ mod tests {
             },
             EventKind::Summary {
                 text: "Parser handles empty input".to_owned(),
+            },
+            EventKind::Redaction {
+                event: 1,
+                statement: "butter redaction v1\n".to_owned(),
+            },
+            EventKind::Unredaction {
+                event: 2,
+                statement: "butter unredaction v1\n".to_owned(),
             },
         ];
         for (index, kind) in kinds.into_iter().enumerate() {

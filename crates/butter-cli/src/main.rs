@@ -29,6 +29,7 @@ enum Command {
     Note(commands::note::NoteArgs),
     Op(commands::op::Args),
     Peek(commands::peek::Args),
+    Redact(commands::redact::RedactArgs),
     Redo(commands::redo::Args),
     Review(commands::review::Args),
     Shell(commands::shell::Args),
@@ -36,6 +37,7 @@ enum Command {
     Timeline(commands::timeline::Args),
     Trust(commands::trust::Args),
     Undo(commands::undo::Args),
+    Unredact(commands::redact::UnredactArgs),
     Verify(commands::verify::Args),
     #[command(alias = "w")]
     Workspace(commands::workspace::Args),
@@ -55,6 +57,7 @@ fn main() -> ExitCode {
         Command::Note(args) => commands::note::note(&cli.global, args),
         Command::Op(args) => commands::op::run(&cli.global, args),
         Command::Peek(args) => commands::peek::run(&cli.global, args),
+        Command::Redact(args) => commands::redact::redact(&cli.global, args),
         Command::Redo(args) => commands::redo::run(&cli.global, args),
         Command::Review(args) => commands::review::run(&cli.global, args),
         Command::Shell(args) => commands::shell::run(args),
@@ -62,6 +65,7 @@ fn main() -> ExitCode {
         Command::Timeline(args) => commands::timeline::run(&cli.global, args),
         Command::Trust(args) => commands::trust::run(&cli.global, args),
         Command::Undo(args) => commands::undo::run(&cli.global, args),
+        Command::Unredact(args) => commands::redact::unredact(&cli.global, args),
         Command::Verify(args) => commands::verify::run(&cli.global, args),
         Command::Workspace(args) => commands::workspace::run(&cli.global, args),
     };

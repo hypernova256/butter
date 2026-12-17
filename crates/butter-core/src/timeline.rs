@@ -123,14 +123,33 @@ fn scan(scanner: &Scanner, kind: &EventKind) -> Vec<Finding> {
         .collect()
 }
 
-/// An event ready to show: every secret replaced by `[auto-redacted: <rule>]`,
-/// and the rules that matched. Findings stored when the event was recorded
-/// are combined with a scan using the current rules, since stored findings
-/// can be missing from older events or removed by anyone who can write the
-/// journal.
-pub fn redact(scanner: &Scanner, event: &Event) -> (Event, Vec<String>) {
+/// Every finding in an event's text: those stored when it was recorded and
+/// those a scan with the current rules finds, since stored findings can be
+/// missing from older events or removed by anyone who can write the journal.
+pub fn findings(scanner: &Scanner, event: &Event) -> Vec<Finding> {
     let mut findings = event.findings.clone();
     findings.extend(scan(scanner, &event.kind));
+    findings.sort_by(|a, b| (a.start, a.end, &a.rule).cmp(&(b.start, b.end, &b.rule)));
+    findings.dedup();
+    findings
+}
+
+/// An event ready to show: every secret replaced by `[auto-redacted: <rule>]`,
+/// except findings in `unredacted`, as (rule, start, end), which a reviewer
+/// said aren't secrets. Also returns the rules whose findings were redacted.
+pub fn redact(
+    scanner: &Scanner,
+    event: &Event,
+    unredacted: &[(String, u32, u32)],
+) -> (Event, Vec<String>) {
+    let findings: Vec<Finding> = findings(scanner, event)
+        .into_iter()
+        .filter(|finding| {
+            !unredacted.iter().any(|(rule, start, end)| {
+                *rule == finding.rule && *start == finding.start && *end == finding.end
+            })
+        })
+        .collect();
     let mut rules: Vec<String> = Vec::new();
     for finding in &findings {
         if !rules.contains(&finding.rule) {
@@ -326,6 +345,70 @@ pub fn record(repo: &Repo, change: &ChangeId, events: &[Event]) -> Result<()> {
     file.seek(SeekFrom::Start(valid as u64))
         .map_err(io_error(context()))?;
 
+    file.write_all(&encode_records(events))
+        .map_err(io_error(context()))?;
+    file.sync_data().map_err(io_error(context()))?;
+    if created || tail == Tail::Damaged {
+        // A new file's directory entry must be durable too.
+        sync_dir(dir).map_err(io_error(context()))?;
+    }
+    Ok(())
+}
+
+/// Rewrites a change's timeline with `edit`, such as to remove a redacted
+/// event's text. The new journal replaces the old one atomically while the
+/// old one is locked, and appends waiting on the lock reopen the new one.
+/// A damaged journal is refused rather than rewritten without its later
+/// events.
+pub fn rewrite(
+    repo: &Repo,
+    change: &ChangeId,
+    edit: impl FnOnce(&mut Vec<Event>) -> Result<()>,
+) -> Result<()> {
+    let path = journal_path(repo, change);
+    let context = || format!("rewriting {}", path.display());
+    let dir = path.parent().expect("journal paths have a parent");
+    if !path.exists() {
+        return Err(crate::error::Error::Review(format!(
+            "change {} has no timeline",
+            change.to_letters()
+        )));
+    }
+    let (mut file, _) = open_locked(&path).map_err(io_error(context()))?;
+    let mut existing = Vec::new();
+    file.read_to_end(&mut existing)
+        .map_err(io_error(context()))?;
+    let (mut events, _, tail) = parse(&existing);
+    if tail == Tail::Damaged {
+        return Err(crate::error::Error::Damaged(format!(
+            "the timeline in {} is damaged",
+            path.display()
+        )));
+    }
+    edit(&mut events)?;
+
+    let fresh_path = path.with_file_name(format!(".{}.tmp-{}", change.to_letters(), random_name()));
+    let result = (|| {
+        let mut fresh = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&fresh_path)?;
+        fresh.write_all(&encode_records(&events))?;
+        fresh.sync_all()?;
+        fs::rename(&fresh_path, &path)?;
+        sync_dir(dir)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&fresh_path);
+    }
+    result.map_err(io_error(context()))?;
+    drop(file);
+    Ok(())
+}
+
+/// Journal records for `events`.
+fn encode_records(events: &[Event]) -> Vec<u8> {
     let mut records = Vec::new();
     for event in events {
         let body = event.encode();
@@ -333,13 +416,7 @@ pub fn record(repo: &Repo, change: &ChangeId, events: &[Event]) -> Result<()> {
         records.extend_from_slice(&checksum(&body));
         records.extend_from_slice(&body);
     }
-    file.write_all(&records).map_err(io_error(context()))?;
-    file.sync_data().map_err(io_error(context()))?;
-    if created || tail == Tail::Damaged {
-        // A new file's directory entry must be durable too.
-        sync_dir(dir).map_err(io_error(context()))?;
-    }
-    Ok(())
+    records
 }
 
 /// Every event in a change's timeline, oldest first. A damaged record and
@@ -401,7 +478,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(&text[finding.start as usize..finding.end as usize], TOKEN);
-        let (shown, rules) = redact(Scanner::default_rules(), &event);
+        let (shown, rules) = redact(Scanner::default_rules(), &event, &[]);
         assert_eq!(
             shown.kind.text(),
             Some("use [auto-redacted: github-pat] for the API")
@@ -413,7 +490,10 @@ mod tests {
         let mut stripped = event.clone();
         stripped.findings.clear();
         assert_eq!(
-            redact(Scanner::default_rules(), &stripped).0.kind.text(),
+            redact(Scanner::default_rules(), &stripped, &[])
+                .0
+                .kind
+                .text(),
             shown.kind.text()
         );
     }

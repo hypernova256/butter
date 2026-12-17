@@ -8,6 +8,7 @@ pub mod new;
 pub mod note;
 pub mod op;
 pub mod peek;
+pub mod redact;
 pub mod redo;
 pub mod review;
 pub mod shell;

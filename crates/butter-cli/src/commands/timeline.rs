@@ -3,6 +3,7 @@ use std::io::Write;
 use anyhow::Result;
 use butter_core::Repo;
 use butter_core::diff::diff_trees;
+use butter_core::redaction::{self, Marks, REDACTED_TEXT};
 use butter_core::revision::resolve;
 use butter_core::timeline::{contributors, events, redact};
 use butter_store::{Actor, Event, EventKind};
@@ -29,11 +30,23 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     let repo = ui::open_repo(global)?;
     let id = resolve(&repo, &args.revision)?;
     let commit = repo.read_commit(&id)?;
-    // Secrets the scanner found are never shown; the originals stay in the
-    // local timeline.
-    let shown: Vec<(Event, Vec<String>)> = events(&repo, &commit.change_id)?
+    let recorded = events(&repo, &commit.change_id)?;
+    let marks = redaction::marks(&repo, &commit.change_id, &recorded)?;
+    // Secrets the scanner found are never shown, unless a reviewer said
+    // they aren't secrets; the originals stay in the local timeline.
+    let shown: Vec<(Event, Vec<String>)> = recorded
         .iter()
-        .map(|event| redact(repo.scanner(), event))
+        .enumerate()
+        .map(|(index, event)| {
+            let unredacted: Vec<(String, u32, u32)> = marks
+                .unredacted
+                .get(&(index as u64))
+                .into_iter()
+                .flatten()
+                .map(|(rule, start, end, _)| (rule.clone(), *start, *end))
+                .collect();
+            redact(repo.scanner(), event, &unredacted)
+        })
         .collect();
     for warning in repo.scanner_warnings() {
         eprintln!("warning: {warning}");
@@ -43,7 +56,8 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     if args.json {
         let entries = shown
             .iter()
-            .map(|(event, rules)| json_event(&repo, event, rules))
+            .enumerate()
+            .map(|(index, (event, rules))| json_event(&repo, &marks, index, event, rules))
             .collect::<Result<Vec<_>>>()?;
         serde_json::to_writer_pretty(&mut out, &entries)?;
         writeln!(out)?;
@@ -63,15 +77,15 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     if events.is_empty() {
         writeln!(out, "No events recorded.")?;
     }
-    for event in &events {
+    for (index, event) in events.iter().enumerate() {
         if let EventKind::Marker { label } = &event.kind {
             writeln!(out, "── {} ──", ui::printable(label))?;
             continue;
         }
-        let (kind, text) = describe(&repo, &event.kind)?;
+        let (kind, text) = describe(&repo, &marks, index, &event.kind)?;
         writeln!(
             out,
-            "{}  {:<12} {kind}: {}",
+            "#{index:<3} {}  {:<12} {kind}: {}",
             ui::format_time(&event.time),
             ui::printable(&actor_name(&event.actor)),
             preview(&text)
@@ -102,9 +116,39 @@ fn actor_name(actor: &Actor) -> String {
 }
 
 /// The event's kind and its text, with an edit described by its changed
-/// files.
-fn describe(repo: &Repo, kind: &EventKind) -> Result<(&'static str, String)> {
+/// files, and redactions by what they did and whether they check out.
+fn describe(
+    repo: &Repo,
+    marks: &Marks,
+    index: usize,
+    kind: &EventKind,
+) -> Result<(&'static str, String)> {
+    let index = index as u64;
+    let checked = marks.verified.get(&index).copied().unwrap_or(false);
+    let unchecked = if checked {
+        ""
+    } else {
+        " (its signature doesn't check out, so it's ignored)"
+    };
+    if kind.text() == Some(REDACTED_TEXT) {
+        let by = marks
+            .redacted_by
+            .get(&index)
+            .map_or("someone", String::as_str);
+        return Ok(("redacted", format!("removed by {by}")));
+    }
     Ok(match kind {
+        EventKind::Redaction { event, .. } => (
+            "redaction",
+            format!(
+                "event #{event} removed by {}{unchecked}",
+                redactor(marks, *event)
+            ),
+        ),
+        EventKind::Unredaction { event, .. } => (
+            "unredaction",
+            format!("a finding in event #{event} was marked as not a secret{unchecked}"),
+        ),
         EventKind::Prompt { text } => ("prompt", text.clone()),
         EventKind::Reply { text } => ("reply", text.clone()),
         EventKind::Summary { text } => ("summary", text.clone()),
@@ -153,6 +197,12 @@ struct JsonEvent {
     /// The rules whose findings were redacted from the text.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     redacted: Vec<String>,
+    /// For redactions and unredactions, whether the signature checks out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified: Option<bool>,
+    /// Who removed this event's text, if a reviewer did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed_by: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -176,7 +226,21 @@ struct JsonFile {
     status: &'static str,
 }
 
-fn json_event(repo: &Repo, event: &Event, rules: &[String]) -> Result<JsonEvent> {
+/// Who removed event `event`, if a checked redaction says.
+fn redactor(marks: &Marks, event: u64) -> &str {
+    marks
+        .redacted_by
+        .get(&event)
+        .map_or("someone", String::as_str)
+}
+
+fn json_event(
+    repo: &Repo,
+    marks: &Marks,
+    index: usize,
+    event: &Event,
+    rules: &[String],
+) -> Result<JsonEvent> {
     let actor = match &event.actor {
         Actor::Person { name, email } => JsonActor::Person {
             name: name.clone(),
@@ -199,8 +263,17 @@ fn json_event(repo: &Repo, event: &Event, rules: &[String]) -> Result<JsonEvent>
         input: None,
         files: None,
         redacted: rules.to_vec(),
+        verified: None,
+        removed_by: (event.kind.text() == Some(REDACTED_TEXT))
+            .then(|| redactor(marks, index as u64).to_owned()),
     };
     match &event.kind {
+        EventKind::Redaction { .. } | EventKind::Unredaction { .. } => {
+            let (kind, text) = describe(repo, marks, index, &event.kind)?;
+            entry.kind = kind;
+            entry.text = Some(text);
+            entry.verified = marks.verified.get(&(index as u64)).copied();
+        }
         EventKind::Prompt { text } => (entry.kind, entry.text) = ("prompt", Some(text.clone())),
         EventKind::Reply { text } => (entry.kind, entry.text) = ("reply", Some(text.clone())),
         EventKind::Summary { text } => (entry.kind, entry.text) = ("summary", Some(text.clone())),
