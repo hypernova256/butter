@@ -21,6 +21,7 @@ rustPlatform.buildRustPackage {
       (root + "/Cargo.lock")
       (root + "/crates")
       (root + "/packaging")
+      (root + "/spec")
     ];
   };
 

@@ -75,6 +75,18 @@ description: string
 ```
 
 A commit whose only parent is the all-zero ID starts from the root commit.
+Readers reject a commit that:
+
+- has no parents, or lists a parent twice;
+- has the all-zero ID as one of several parents;
+- has the all-zero ID as its tree or change ID.
+
+Names, emails, and descriptions are any valid UTF-8, including line breaks;
+readers escape them when showing them.
+
+The empty tree, the body `01 00`, has the ID
+`599736c95e2824868c9be9d4a0c2edb622269c5d0225e6ec6dbaa8e2b4f191d1`. No stored tree refers to it, but a commit
+with no files has it as its tree.
 
 A signature is:
 
@@ -150,7 +162,7 @@ Readers stop at the first record that's incomplete or whose checksum doesn't
 match. An event is:
 
 ```text
-version: u8 = 1
+version: u8 = 2
 time: i64, tz offset: i16
 actor: u8           1 a person, followed by name and email strings
                     2 an agent, followed by an agent
@@ -161,7 +173,51 @@ kind: u8, then:
   4 edit            before tree: 32 bytes, after tree: 32 bytes
   5 marker          label: string
   6 summary         text: string
+  7 redaction       event: u64, statement: string
+  8 unredaction     event: u64, statement: string
+finding count: u64
+finding count times:
+  rule: string
+  start: u64
+  end: u64
 ```
+
+Here `u64` is 8 bytes, big-endian, unlike lengths, which are varints.
+
+An event's **text** is a prompt's, reply's, or summary's text, a tool call's
+input, or a marker's label; other kinds have none. Findings are secrets the
+scanner found in the text, as byte ranges with `start <= end <= text length`.
+Readers reject events whose findings fall outside the text. Version 1 events,
+from before findings, have no finding count and decode with none.
+
+Redaction and unredaction events record a reviewer's signed statement about
+the event at position `event` in the same timeline, counting from zero. The
+statement is the text below followed by an SSH signature, in the namespace
+`butter-redact` or `butter-unredact`:
+
+```text
+butter redaction v1
+change <change ID letters>
+event <position>
+reviewer <name>
+time <milliseconds since the Unix epoch>
+```
+
+```text
+butter unredaction v1
+change <change ID letters>
+event <position>
+rule <rule ID>
+hash <64 lowercase hex digits>
+reviewer <name>
+time <milliseconds since the Unix epoch>
+```
+
+A redacted event's text is replaced by `[redacted]`, and a redacted tool
+call's tool name too. An unredaction's `hash` is the BLAKE3 hash, in
+derive-key mode with the context `butter 2026 unredaction v1`, of the text
+the finding matched; the finding is shown again only where its rule matches
+text with that hash. Both count only if signed by a trusted reviewer.
 
 ## Review attestations
 
@@ -201,10 +257,13 @@ each changed file it hashes:
 
 A review counts for a commit when:
 
-- its signature verifies against a trusted reviewer key, which must be a
-  security key (`sk-ssh-ed25519` or `sk-ecdsa-sha2-nistp256`) whose
-  application starts with `ssh:`, and the signature's algorithm matches;
-- the signature's flags byte has the user-presence bit (`0x01`) set;
+- its signature verifies against a trusted reviewer key, and the signature's
+  algorithm matches the key's;
+- for a security key (`sk-ssh-ed25519` or `sk-ecdsa-sha2-nistp256`), its
+  application starts with `ssh:` and the signature's flags byte has the
+  user-presence bit (`0x01`) set; for a reviewer marked
+  `signer = "system-password"` in the root-owned system config, the key is a
+  plain `ssh-ed25519` key and has no flags;
 - the payload's change ID and changes ID both match the commit.
 
 If the commit's first parent's tree differs from `base`, the review counts

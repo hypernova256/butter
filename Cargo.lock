@@ -263,6 +263,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "zstd",
 ]
 
 [[package]]

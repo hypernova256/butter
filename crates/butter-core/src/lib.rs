@@ -9,6 +9,7 @@ pub mod repo;
 pub mod review;
 pub mod revision;
 pub mod rewrite;
+pub mod sync;
 pub mod timeline;
 pub mod tree;
 pub mod trust;

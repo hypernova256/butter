@@ -1,0 +1,614 @@
+# Sync protocol
+
+Status: draft, protocol version 1. This is everything a host needs to sync
+with butter: what it must accept and what it must return. How a host stores
+repositories, builds packs, or checks permissions inside is up to it. A host
+built from this document and [format.md](format.md) alone should work with
+the butter client; where it doesn't, this document is wrong and should be
+fixed. The test vectors in [`spec/vectors/`](../spec/vectors/) give exact
+bytes for the encodings described here.
+
+The words MUST, MUST NOT, SHOULD, and MAY are used as in RFC 2119.
+
+## Overview
+
+A host keeps repositories. Each has:
+
+- **Objects**: blobs, trees, and commits, as in format.md. Views and
+  operations never leave a machine; they never appear in this protocol.
+- **Bookmarks**: names pointing to commits, such as `main`.
+- **Reviews**: signed review attestations, as in format.md.
+- **Timelines**: what produced each change, uploaded in segments as changes
+  are pushed, and fetched only when someone asks.
+
+A client pushes bookmarks, sending the commits they point to and what goes
+with them, and fetches bookmarks, receiving the same, except timelines.
+
+### Published
+
+An object is **published** in a repository when it's reachable from one of
+the repository's bookmarks: the commit a bookmark points to, its parents,
+their parents, and so on, and every commit's tree, every tree's entries, and
+so on down. A change is published when a published commit has its change ID.
+
+Everything a host sends or accepts is decided by what's published, never by
+what it happens to have stored. Objects a host stores for another
+repository, for a deleted bookmark, or from a failed push MUST NOT be
+readable, usable in a push, or detectable through this repository.
+
+## Conventions
+
+### Transport
+
+A repository is named by a base URL such as
+`https://toasty.sh/essam/project`. Every endpoint is the base URL followed by
+the endpoint path, such as `https://toasty.sh/essam/project/butter/v1/info`.
+
+- Clients MUST refuse `http://` URLs, except when the host name is
+  `localhost`, `127.0.0.1`, or `[::1]` and every address it resolves to is a
+  loopback address. That exception exists for testing.
+- A base URL has no user information, query, or fragment. Clients MUST
+  refuse one that does.
+- Clients MUST NOT follow redirects, and report one as an error, so
+  credentials never reach another host.
+- Requests and responses MUST NOT use `Content-Encoding`. Packs carry their
+  own compression.
+- Hosts SHOULD support HTTP/1.1 and HTTP/2.
+
+### JSON
+
+Requests and responses with a JSON body use `Content-Type: application/json`
+and UTF-8. Both sides MUST:
+
+- match keys case-sensitively;
+- reject duplicate keys and invalid UTF-8;
+- treat a required field that's missing as an error, distinct from `null`;
+- ignore unknown fields, so later versions can add them.
+
+A JSON request body is at most 1 MiB; a host returns 413 `too_large` for a
+larger one.
+
+### IDs
+
+Object IDs are 64 lowercase hex digits. Change IDs are the 32 letters from
+`k` to `z` described in format.md. Both sides MUST reject any other form,
+including uppercase hex, and MUST reject the all-zero object ID wherever a
+commit is expected, since the root commit isn't an object.
+
+### Showing text
+
+Bookmark names, user names, error messages, and timeline text all come from
+other people. Clients MUST escape control characters, and SHOULD escape
+invisible and direction-changing characters, before printing them.
+
+## Errors
+
+A failed request returns a 4xx or 5xx status and a JSON body:
+
+```json
+{"error": {"code": "stale_bookmark", "message": "main moved since you fetched", "bookmarks": {"main": "3f2a..."}}}
+```
+
+`message` is for people. Clients act on `code` and the structured fields:
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| 400 | `bad_request` | The request is malformed. |
+| 400 | `bad_pack` | A pack failed validation; `message` says which check. |
+| 401 | `unauthenticated` | The request needs a session, or its session isn't valid. |
+| 403 | `forbidden` | The user may read this repository but not do this. |
+| 403 | `protected_bookmark` | The host's policy forbids this bookmark update. |
+| 404 | `not_found` | It doesn't exist, isn't published, or the user may not read the repository. |
+| 409 | `stale_bookmark` | A bookmark's `old` value doesn't match. `bookmarks` maps each requested name to its current target or `null`. |
+| 409 | `missing_objects` | The push refers to objects that are neither in it nor published. `missing` lists up to 100 of their IDs. |
+| 413 | `too_large` | A limit was exceeded. |
+| 429 | `rate_limited` | Try again later; a `Retry-After` header SHOULD say when. |
+| 5xx | `internal` | The host failed. |
+
+A 401 response MUST include `WWW-Authenticate: Butter-Session`.
+
+When several errors apply, the host returns the first in this order:
+`unauthenticated`, `not_found`, `forbidden`, `too_large`, `bad_request`,
+`bad_pack`, `missing_objects`, `protected_bookmark`, `stale_bookmark`.
+
+### Not revealing repositories
+
+A request without a session to a repository that isn't public, or that
+doesn't exist, gets 401 `unauthenticated` either way. A request with a
+session to a repository the user may not read, or that doesn't exist, gets
+404 `not_found` either way. `info` and `auth/challenge` answer the same for
+every path.
+
+## Info
+
+`GET /butter/v1/info`, no session needed:
+
+```json
+{
+  "protocol": 1,
+  "limits": {
+    "max_object_bytes": 67108864,
+    "max_push_bytes": 2147483648,
+    "max_pack_objects": 10000000,
+    "max_timeline_bytes": 16777216
+  }
+}
+```
+
+All fields are required. A client MUST stop if `protocol` isn't `1`. The
+limits are what the host accepts in a push; a client MUST NOT send more.
+The values above are the least a host SHOULD accept. A host answers the same
+for every repository path, existing or not.
+
+A client applies its own limits to what it receives, whatever `info` says,
+since a hostile host chooses those values.
+
+## Authentication
+
+Reading a public repository needs no session; everything else does. A client
+gets a session by signing a challenge with an SSH key. Hosts link public keys
+to users, as Git hosts do for SSH.
+
+### Challenge
+
+`POST /butter/v1/auth/challenge`:
+
+```json
+{"key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDsA..."}
+```
+
+`key` is the key type, one space, and the standard base64 (with padding) of
+the key blob, as in an OpenSSH public key line without a comment. The
+response:
+
+```json
+{"challenge": "q3X0lF3J1x2nYq8b6Hc1Qw8xP8l2eWb3vC6ZkT2s9mQ", "expires_in": 60}
+```
+
+`challenge` is 43 characters of unpadded base64url, encoding 32 bytes. It's
+opaque to the client: a host MAY make it random and remember it, or derive it
+statelessly, such as with an HMAC over the key, repository, and expiry. A
+client MUST check that it's 43 characters from `A`-`Z`, `a`-`z`, `0`-`9`,
+`-`, and `_` before signing anything with it.
+
+The host answers the same whether or not it knows the key or the repository,
+and MUST rate-limit this endpoint.
+
+### Statement
+
+The client signs this statement, each line ending in a newline (`0x0a`),
+with nothing before or after:
+
+```text
+butter host auth v1
+host <origin>
+repository <path>
+challenge <challenge>
+key <fingerprint>
+time <time>
+```
+
+- `origin` is the base URL's origin, serialized as the WHATWG URL standard
+  does: the lowercase scheme, `://`, the host in lowercase ASCII (IDNs as
+  punycode, IPv6 in brackets), and `:port` only if the port isn't the
+  scheme's default. For example `https://toasty.sh` or
+  `http://localhost:8080`.
+- `path` is the base URL's path exactly as the client sent it in requests,
+  percent-encoding included, without a trailing slash, such as
+  `/essam/project`.
+- `fingerprint` is `SHA256:` followed by the unpadded standard base64 of the
+  SHA-256 hash of the key blob, as `ssh-keygen -l` prints it.
+- `time` is the client's clock, in milliseconds since the Unix epoch, in
+  decimal with no sign or leading zeros. It's informational; freshness comes
+  from the challenge.
+
+The signature is an SSH signature as defined in OpenSSH's `PROTOCOL.sshsig`,
+in the namespace `butter-host-auth`, over exactly the statement's bytes,
+with a hash algorithm of `sha512` or `sha256`, armored as `ssh-keygen -Y
+sign` writes it.
+
+### Session
+
+`POST /butter/v1/auth/session`:
+
+```json
+{"key": "ssh-ed25519 AAAA...", "statement": "butter host auth v1\nhost ...", "signature": "-----BEGIN SSH SIGNATURE-----\n..."}
+```
+
+The host MUST check all of the following, and answer every failure with the
+same 401 `unauthenticated`:
+
+- the statement is exactly the six lines above, in order;
+- `host` and `repository` equal the origin and path the host is configured
+  to serve this repository at. The host MUST NOT derive them from request
+  headers such as `Host` or `X-Forwarded-Host`, or a relay could replay a
+  statement made for another host;
+- `challenge` is one the host issued for this key and repository, unexpired
+  and unused, and the host marks it used;
+- `key` in the statement is the fingerprint of `key` in the request;
+- the signature is valid over the statement's bytes, in the namespace
+  `butter-host-auth`, by `key`. The public key embedded in the signature MUST
+  be byte-for-byte the same key; verifying against the embedded key alone is
+  a classic mistake;
+- the key's type is `ssh-ed25519`, `sk-ssh-ed25519@openssh.com`,
+  `ecdsa-sha2-nistp256`, or `sk-ecdsa-sha2-nistp256@openssh.com`. A host MAY
+  also accept `ssh-mldsa44-ed25519`, and MUST NOT accept RSA or DSA keys;
+- the key belongs to a user of the host.
+
+It checks the signature before looking up the key, so timing doesn't reveal
+which keys it knows. A security key's user-presence flag isn't required:
+authentication says who is pushing, not that a person approved it, which
+reviews prove separately.
+
+The response, for any registered key with a valid signature, whether or not
+its user may read the repository:
+
+```json
+{"token": "c2Vzc2lvbi10b2tlbi1leGFtcGxl", "expires_in": 600, "user": "essam"}
+```
+
+- The token is opaque, from at least 32 random bytes, and valid only for
+  this repository, for at most `expires_in` seconds, at most 3600. A host
+  SHOULD store only a hash of it, and SHOULD bind it to the repository
+  itself rather than its path, so renaming one and creating another at the
+  same path doesn't carry sessions over.
+- Requests send it as `Authorization: Butter-Session <token>`. A host MUST
+  NOT accept sessions in cookies.
+- A host checks the token, and the user's permission, when each request
+  starts, so a long push isn't cut off when the token expires mid-upload.
+- Removing a key from a user ends its sessions.
+
+Clients keep the token in memory for one command and never write it to disk.
+On a 401 a client gets a new session and retries once.
+
+## Bookmarks
+
+`GET /butter/v1/bookmarks` returns every bookmark:
+
+```json
+{"bookmarks": {"main": "3f2a...", "feature/parser": "9b01..."}}
+```
+
+A bookmark name is 1 to 255 bytes from `A`-`Z`, `a`-`z`, `0`-`9`, `.`, `_`,
+`-`, and `/`. It's split into components at `/`, and:
+
+- no component is empty, so a name doesn't start or end with `/` or contain
+  `//`;
+- no component starts with `.` or `-`, or ends with `.` or `.lock`;
+- no component is `@`.
+
+Names are case-sensitive: `Main` and `main` are different bookmarks, so a
+host must not store them in a way that folds case. Both sides MUST reject
+other names.
+
+## Packs
+
+A pack carries objects, reviews, and timeline segments. Its media type is
+`application/x-butter-pack`.
+
+### Compression
+
+A pack is exactly one zstd frame (RFC 8878):
+
+- with a window of at most 2^23 bytes when sent, and a receiver MUST reject
+  a frame whose window is over 2^27 bytes;
+- with no dictionary, no skippable frames, and nothing after the frame;
+- whose declared content size, if any, is never trusted: a receiver counts
+  decompressed bytes as they stream and stops at its limits.
+
+### Contents
+
+The frame decompresses to:
+
+```text
+magic: 8 bytes        "BTRPACK" followed by 0x01
+entries, each starting with a type byte:
+  1 object
+  2 review
+  3 timeline segment
+  0 end, after which only the checksum follows
+checksum: 32 bytes    the BLAKE3 hash of every decompressed byte before it,
+                      from the magic through the end type byte
+```
+
+Varints are unsigned LEB128, minimally encoded, at most 10 bytes, as in
+format.md. The checksum catches a truncated transfer, since an HTTP body can
+end early after a `200`; it isn't a security feature, which object IDs and
+TLS provide.
+
+An **object** entry:
+
+```text
+kind: u8      1 blob, 2 tree, 3 commit
+length: varint
+body: length bytes, as in format.md
+```
+
+The object's ID isn't sent; the receiver computes it. Any other kind,
+including 4 (view) and 5 (operation), MUST be rejected.
+
+A **review** entry:
+
+```text
+length: varint, at most 65536
+file: length bytes, a review attestation file as in format.md
+```
+
+A **timeline segment** entry:
+
+```text
+change id: 16 bytes
+event count: varint, at least 1
+event count times:
+  length: varint, at least 1
+  event: length bytes, an event as in format.md, version 2
+```
+
+### Order
+
+Senders MUST put every object after the objects it refers to: blobs and
+trees before the trees that contain them, a commit's tree and parents before
+the commit. Reviews and timeline segments come after all objects.
+
+### Validating a pack
+
+A receiver MUST check all of the following, and reject the whole pack (with
+`bad_pack`, for a host) if any fails, before acting on it:
+
+- the compression rules above, the magic, the entry types, the end entry,
+  the checksum, and that nothing follows it;
+- every object body decodes under every rule in format.md, and is at most
+  `max_object_bytes`, whatever its kind;
+- every object a tree or commit refers to appears earlier in the pack or is
+  already published, with the right kind: a tree entry of kind 4 refers to a
+  tree, of kinds 1, 2, and 3 to a blob; a commit's tree to a tree, and its
+  parents to commits or the all-zero root ID;
+- trees nest at most 128 levels deep, counting from a commit's tree;
+- no object appears twice, and no change has two segments;
+- every object in the pack is reachable from what the pack is for: on push,
+  from a bookmark's `new`; on fetch, from the `wants`. A pack with an object
+  that isn't is rejected, so nothing unasked for gets stored;
+- every review and segment is for a change of a commit reachable from what
+  the pack is for, or already published;
+- the counts and sizes are within the receiver's limits: objects within
+  `max_pack_objects`, each segment's events within `max_timeline_bytes` in
+  total, each event at most 1 MiB, at most 100 reviews per change, and at
+  most 10,000 segments per pack.
+
+Receivers compute object IDs themselves and MUST NOT trust any ID a sender
+implies. A receiver holds a pack's contents apart from published data
+until the whole pack checks out, and discards them if it doesn't. Graph walks
+MUST be iterative, so a deep history can't exhaust a stack.
+
+## Reviews
+
+A review is a file in the format format.md describes. A host MUST verify
+each review it receives:
+
+- the payload is well-formed and canonical as format.md describes;
+- the signature is a valid SSH signature over the payload, in the namespace
+  `butter-review`, by the key embedded in the signature, of one of the key
+  types allowed for authentication.
+
+Whether a reviewer is trusted is each reader's decision: a host stores and
+serves reviews from any key, and clients check them against their own
+trusted reviewers. A host stores at most one review per key and payload, and
+MAY cap reviews per change. It accepts and serves reviews only for published
+changes, or changes in the push that sends them.
+
+## Fetch
+
+`POST /butter/v1/fetch`, with a session unless the repository is public:
+
+```json
+{
+  "wants": ["3f2a..."],
+  "haves": ["77c0...", "1e9d..."],
+  "reviews_for": ["zkmyqo..."]
+}
+```
+
+All three fields are required; each may be empty.
+
+- `wants`: at most 1,000 commit IDs, each the current target of a bookmark.
+  Any other gets 404 `not_found`; a client that raced a bookmark update
+  fetches the bookmarks and tries again.
+- `haves`: at most 256 commit IDs the client has, such as the bookmarks it
+  fetched last time. The host ignores any that isn't published.
+- `reviews_for`: at most 10,000 change IDs whose reviews the client wants,
+  so reviews made after a commit was fetched reach the client. The host
+  ignores any that isn't published.
+
+The response is `200` with `Content-Type: application/x-butter-pack`, holding:
+
+- every object reachable from `wants` that isn't reachable from a published
+  `have`, in the order above. A host MAY include objects the client has;
+- every review the host has for a change of a commit in the pack, or listed
+  in `reviews_for`.
+
+A fetch pack never holds timeline segments; a client MUST reject one that
+does. An empty pack is valid. A fetch pack has no total size limit, since a
+repository can be large; it's streamed, and the client applies its own
+limits to each entry and to the object count.
+
+The client checks the pack as above, with "published" meaning "already in
+the client's store", and checks that every object reachable from each want
+is then in its store, before recording anything.
+
+### What a client does with fetched bookmarks
+
+A client records fetched bookmarks as the remote's bookmarks, such as
+`main@origin`. It MUST NOT move its own bookmarks or any working copy
+because of a fetch, and SHOULD say when a remote bookmark moved to a commit
+that doesn't descend from where it was, since a host can rewrite history.
+
+## Push
+
+`POST /butter/v1/push`, with a session. The body, with
+`Content-Type: application/x-butter-push`, is:
+
+```text
+header length: u32, big-endian, at most 1 MiB
+header: header length bytes of JSON
+pack: the rest of the body
+```
+
+The pack is always present, and may be empty, such as for a push that only
+deletes a bookmark. The header:
+
+```json
+{
+  "bookmarks": [
+    {"name": "main", "old": "3f2a...", "new": "8d4b..."},
+    {"name": "old-feature", "old": "9b01...", "new": null},
+    {"name": "new-feature", "old": null, "new": "51ce..."}
+  ]
+}
+```
+
+- `bookmarks` holds 1 to 1,000 updates, each naming a different bookmark.
+- `old` and `new` are both required. `old` is what the client believes the
+  bookmark points to, or `null` if it doesn't exist. `new` is the target, or
+  `null` to delete it. They can't both be `null`.
+
+The pack holds the objects reachable from each `new` that the host doesn't
+have published, reviews for those commits' changes, and timeline segments.
+A client normally sends what isn't reachable from the host's bookmarks as it
+last fetched them, so a pack may repeat published objects.
+
+The host MUST, in order:
+
+1. Check the session, and that the user may push to the repository, before
+   reading the body: 401 `unauthenticated` or 403 `forbidden`.
+2. Check the header: 400 `bad_request` for a malformed one or a bad name.
+3. Read the pack apart from published data, and validate it as above:
+   `bad_pack` or `too_large`.
+4. Check that everything reachable from each `new` is in the pack or
+   published: 409 `missing_objects`.
+5. Apply its policy, such as refusing updates that aren't fast-forwards:
+   403 `protected_bookmark`.
+6. Make the pack's objects, reviews, and segments durable.
+7. In one atomic step: check that every bookmark's `old` still matches, that
+   every `new`'s objects are still published or in this pack, and update all
+   bookmarks, or none: 409 `stale_bookmark`.
+8. Respond.
+
+If any step fails, nothing from the push becomes visible, and the host
+discards what it read.
+
+If every bookmark already points to its `new`, the push succeeds without
+changes, so a client that lost a response can retry.
+
+The response lists every bookmark after the push:
+
+```json
+{"bookmarks": {"main": "8d4b...", "new-feature": "51ce..."}}
+```
+
+A push larger than `max_push_bytes` can't be sent in one request. This
+version has no way to split one; that's a known limit.
+
+### Timeline segments
+
+A client uploads, for each pushed change it has a timeline for, the events
+it hasn't uploaded to this host before, as one segment. Events are redacted
+first: every finding is replaced by `[auto-redacted: <rule>]` in the text,
+and the findings list is empty, so no secret and no secret's position leaves
+the machine. A finding a reviewer unredacted keeps its text, and the segment
+carries the signed unredaction event.
+
+A host keeps every segment it accepts, append-only, labeled with the user
+who uploaded it, and never replaces or removes one because of a later push;
+removing text takes a redaction. A host SHOULD drop a segment identical to
+one the same user already uploaded for the change.
+
+A host MUST scan uploaded segments for secrets, with rules a client can't
+turn off, and replace each finding with `[auto-redacted: <rule>]` before
+storing or serving it. A finding stays only where the segment has an
+unredaction event for it whose signature verifies against a reviewer the host
+trusts, with the matching hash, as format.md describes. Which reviewers a
+host trusts is its own policy.
+
+A redaction or unredaction event's `event` field counts from the start of
+its own segment. A host rejects a segment whose redaction or unredaction
+events point outside it.
+
+Edit events refer to the trees before and after each edit. Those trees
+aren't uploaded unless a pushed commit reaches them anyway, since they can
+hold files an agent created and deleted, which nothing has scanned. A host
+shows such edits by their tree IDs.
+
+## Timelines
+
+`GET /butter/v1/timelines/<change ID letters>`, with a session. A host MAY
+also allow it without one for a public repository, but SHOULD NOT by
+default, since prompts are more sensitive than code. The host answers 404
+`not_found` for a change that isn't published or has no segments.
+
+The response is `200` with `Content-Type: application/x-butter-timeline`:
+
+```text
+segment count: varint
+segment count times:
+  id: string             the host's name for the segment, 1 to 64 bytes of
+                         A-Z, a-z, 0-9, - and _
+  user: string           who uploaded it, as the host names them
+  uploaded: i64          when, in milliseconds since the Unix epoch
+  event count: varint
+  event count times:
+    length: varint
+    event: length bytes  an event, version 2, with no findings
+```
+
+Segments are in the order the host accepted them. Clients check every event
+as in a pack, apply their own size limits, and treat the text as untrusted.
+
+### Redacting on the host
+
+A reviewer removes an event's text from the host with
+`POST /butter/v1/timelines/<change ID letters>/redact`, with a session:
+
+```json
+{"segment": "s1", "event": 3, "statement": "butter host redaction v1\n...", "signature": "-----BEGIN SSH SIGNATURE-----\n..."}
+```
+
+The statement, signed in the namespace `butter-redact`:
+
+```text
+butter host redaction v1
+host <origin>
+repository <path>
+change <change ID letters>
+segment <segment id>
+event <position in the segment, from zero>
+reviewer <name>
+time <milliseconds since the Unix epoch>
+```
+
+The host checks that the session's user may push, that the statement matches
+the request and this host and repository as for authentication, and that the
+signature is valid by a key it trusts as a reviewer for this repository.
+Then it replaces the event's text, and a tool call's name, with `[redacted]`,
+for good, and adds the statement and signature to the segment as a redaction
+event at its end, so readers see who removed something and when. The
+response is `200` with `{}`. A repeated redaction of the same event succeeds
+without changes.
+
+## Limits a client applies
+
+Whatever a host advertises, the butter client accepts at most: 64 MiB per
+object, 100 million objects per fetch, 16 MiB per segment, 1 MiB per event,
+100,000 bookmarks, and 64 MiB for any JSON response.
+
+## Test vectors
+
+`spec/vectors/` holds JSON files with exact bytes, written by butter's
+reference implementation and checked by its tests:
+
+- `objects.json`: objects with their kind, body in hex, and ID.
+- `invalid-objects.json`: bodies a receiver MUST reject, with the reason.
+- `events.json`: timeline events with their encodings.
+- `packs.json`: a pack, its decompressed bytes, and its entries, and packs a
+  receiver MUST reject.
+- `auth.json`: a key, a challenge, the statement, and a signature a host
+  MUST accept, and variations it MUST refuse.
