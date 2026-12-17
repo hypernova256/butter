@@ -4,24 +4,29 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use notify::event::{AccessKind, AccessMode, EventKind};
-use notify::{RecursiveMode, Watcher};
+use butter_store::object::is_reserved_name;
+use notify::event::EventKindMask;
+use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use super::protocol::{self, Request, Response};
-use super::{Token, WATCH_DIR, socket_path, watch_dir};
+use super::{SocketPath, Token, WATCH_DIR, is_private_dir, socket_path, watch_dir, write_private};
 use crate::error::{Error, Result, io_error};
 use crate::repo::{REPO_DIR, create_private_dir_all, make_private, try_lock_file};
 
 /// How long a question waits for its cookie's event before answering that
-/// everything needs a scan.
-const COOKIE_TIMEOUT: Duration = Duration::from_secs(2);
+/// everything needs a scan. Short, since every command waits on it.
+const COOKIE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long the watcher waits for a question once connected.
+const READ_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The most paths an answer lists; past this a full scan is about as fast.
 const MAX_PATHS: usize = 50_000;
@@ -32,6 +37,9 @@ const MAX_REMEMBERED: usize = 1_000_000;
 
 /// How often the watcher checks whether to record edits, stop, or exit.
 const TICK: Duration = Duration::from_millis(100);
+
+/// The failure marker's text when the system's watch limit was reached.
+pub(super) const WATCH_LIMIT: &str = "the system's limit on watched directories was reached";
 
 /// How a watcher runs.
 pub struct Options {
@@ -64,23 +72,28 @@ struct Log {
     last_change: Instant,
     /// When changes started that `on_settled` hasn't seen.
     unsettled_since: Option<Instant>,
+    /// Set once the watcher can't vouch for anything anymore, such as after
+    /// lost events: it answers with rescans and exits.
+    broken: bool,
+    /// Why it broke, if a later watcher shouldn't be started for a while.
+    lasting_failure: Option<String>,
     stop: bool,
 }
 
 impl Log {
-    /// Forgets every change: tokens from before can't be answered.
-    fn lose_track(&mut self) {
-        self.seq += 1;
-        self.valid_from = self.seq;
-        self.changed.clear();
-        self.mark_changed();
-    }
-
     fn mark_changed(&mut self) {
         let now = Instant::now();
         self.last_activity = now;
         self.last_change = now;
         self.unsettled_since.get_or_insert(now);
+    }
+
+    /// Gives up after lost events or a failure: some directories may have
+    /// no watch now, so only a new watcher can vouch for changes again.
+    fn give_up(&mut self, lasting_failure: Option<String>) {
+        self.broken = true;
+        self.lasting_failure = self.lasting_failure.take().or(lasting_failure);
+        self.stop = true;
     }
 }
 
@@ -91,6 +104,8 @@ struct Shared {
     log: Mutex<Log>,
     wake: Condvar,
     next_cookie: AtomicU64,
+    /// The watcher, once made, for a round trip through its event loop.
+    watcher: OnceLock<Mutex<RecommendedWatcher>>,
 }
 
 impl Shared {
@@ -109,17 +124,16 @@ impl Shared {
     fn record(&self, event: notify::Result<notify::Event>) {
         let mut log = self.log();
         match event {
-            Err(_) => log.lose_track(),
+            Err(err) => {
+                let limit = matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
+                    || matches!(&err.kind, notify::ErrorKind::Io(io) if io.raw_os_error() == Some(28));
+                log.give_up(limit.then(|| WATCH_LIMIT.to_owned()));
+            }
             Ok(event) => {
                 if event.need_rescan() {
-                    log.lose_track();
+                    log.give_up(None);
                 }
-                // Reads change nothing, and a snapshot reading a file must
-                // not count as a change to it.
-                let read = matches!(
-                    event.kind,
-                    EventKind::Access(kind) if kind != AccessKind::Close(AccessMode::Write)
-                );
+                let cookie_prefix = format!("{REPO_DIR}/{WATCH_DIR}/cookie-{}-", self.id);
                 for path in &event.paths {
                     let Ok(relative) = path.strip_prefix(&self.root) else {
                         continue;
@@ -131,15 +145,18 @@ impl Shared {
                         }
                         continue;
                     }
-                    if let Some(rest) = relative.strip_prefix(REPO_DIR.as_bytes())
-                        && (rest.is_empty() || rest[0] == b'/')
-                    {
-                        if let Some(cookie) = cookie_number(rest) {
+                    if let Some(number) = relative.strip_prefix(cookie_prefix.as_bytes()) {
+                        if let Some(cookie) = std::str::from_utf8(number)
+                            .ok()
+                            .and_then(|number| number.parse().ok())
+                        {
                             log.cookies.insert(cookie);
                         }
                         continue;
                     }
-                    if read {
+                    // Butter's, Git's, and jj's own directories, at any
+                    // depth, are never part of a workspace's files.
+                    if relative.split(|&byte| byte == b'/').any(is_reserved_name) {
                         continue;
                     }
                     log.seq += 1;
@@ -148,46 +165,70 @@ impl Shared {
                     log.mark_changed();
                 }
                 if log.changed.len() > MAX_REMEMBERED {
-                    log.lose_track();
+                    log.seq += 1;
+                    log.valid_from = log.seq;
+                    log.changed.clear();
                 }
             }
         }
         self.wake.notify_all();
     }
 
-    /// What changed since `since`. Waits for a cookie first, so every
-    /// change made before the question is in the answer.
-    fn changes(&self, since: Option<Token>) -> Response {
+    /// Waits for an event on a new cookie file, so every change made before
+    /// now has been recorded. Returns whether it arrived in time.
+    fn sync(&self) -> bool {
         let cookie = self.next_cookie.fetch_add(1, Ordering::Relaxed);
-        let path = self.watch_dir.join(format!("cookie-{cookie}"));
-        let made = fs::File::create(&path).is_ok();
+        let path = self.watch_dir.join(format!("cookie-{}-{cookie}", self.id));
+        // A new file only: never one planted in its place, or a symlink.
+        let made = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .is_ok();
         let _ = fs::remove_file(&path);
-
+        if !made {
+            return false;
+        }
         let deadline = Instant::now() + COOKIE_TIMEOUT;
         let mut log = self.log();
-        let mut seen = false;
-        if made {
-            loop {
-                if log.cookies.remove(&cookie) {
-                    seen = true;
-                    break;
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                log = self
-                    .wake
-                    .wait_timeout(log, left)
-                    .unwrap_or_else(|err| err.into_inner())
-                    .0;
+        loop {
+            if log.cookies.remove(&cookie) {
+                break;
             }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || log.broken {
+                return false;
+            }
+            log = self
+                .wake
+                .wait_timeout(log, left)
+                .unwrap_or_else(|err| err.into_inner())
+                .0;
         }
+        drop(log);
+        // The cookie's event can arrive before the watcher adds watches for
+        // directories created in the same batch. A round trip through its
+        // event loop waits for that.
+        match self.watcher.get() {
+            Some(watcher) => watcher
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .watched_paths()
+                .is_ok(),
+            None => false,
+        }
+    }
+
+    /// What changed since `since`.
+    fn changes(&self, since: Option<Token>) -> Response {
+        let synced = self.sync();
+        let mut log = self.log();
         log.last_activity = Instant::now();
         let token = self.token(&log);
         let since = match since {
             Some(since)
-                if seen
+                if synced
+                    && !log.broken
                     && since.watcher == self.id
                     && since.seq >= log.valid_from
                     && since.seq <= log.seq =>
@@ -214,10 +255,10 @@ impl Shared {
         Response::Changes { token, paths }
     }
 
-    fn answer(&self, stream: &mut UnixStream) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        let Ok(message) = protocol::receive(stream) else {
+    fn answer(&self, mut stream: UnixStream) {
+        let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+        let Ok(message) = protocol::receive(&mut stream) else {
             return;
         };
         let response = match Request::decode(&message) {
@@ -233,16 +274,8 @@ impl Shared {
             }
             Err(_) => return,
         };
-        let _ = protocol::send(stream, &response.encode());
+        let _ = protocol::send(&mut stream, &response.encode());
     }
-}
-
-/// The number in a cookie's path below `.butter`, such as
-/// `/watch/cookie-12`.
-fn cookie_number(below_repo_dir: &[u8]) -> Option<u64> {
-    let prefix = format!("/{WATCH_DIR}/cookie-");
-    let digits = below_repo_dir.strip_prefix(prefix.as_bytes())?;
-    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 /// Watches the workspace at `options.root` until told to stop, until it's
@@ -255,26 +288,21 @@ pub fn serve(options: Options) -> Result<()> {
     let dir = watch_dir(&workspace_dir);
     create_private_dir_all(&dir)?;
     make_private(&dir)?;
-    let socket = socket_path(&workspace_dir, true).ok_or_else(|| {
-        Error::Watch(format!(
-            "{} is too long a path for the watcher's socket, and there's no \
-             private runtime directory to put it in",
-            workspace_dir.display()
-        ))
-    })?;
+    if !is_private_dir(&dir) {
+        return Err(Error::Watch(format!(
+            "{} isn't a private directory",
+            dir.display()
+        )));
+    }
     let Some(_lock) = try_lock_file(&dir.join("lock"))? else {
         return Ok(());
     };
-    // A socket left by a watcher that crashed.
-    let _ = fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket)
-        .map_err(io_error(format!("listening on {}", socket.display())))?;
 
     let now = Instant::now();
     let shared = Arc::new(Shared {
         id: butter_store::durable::random_name(),
         root: root.clone(),
-        watch_dir: dir,
+        watch_dir: dir.clone(),
         log: Mutex::new(Log {
             seq: 0,
             valid_from: 0,
@@ -283,33 +311,79 @@ pub fn serve(options: Options) -> Result<()> {
             last_activity: now,
             last_change: now,
             unsettled_since: None,
+            broken: false,
+            lasting_failure: None,
             stop: false,
         }),
         wake: Condvar::new(),
         next_cookie: AtomicU64::new(0),
+        watcher: OnceLock::new(),
     });
+
+    // Changes, but not reads: a scan opens every directory, and counting
+    // that would overflow the kernel's queue on every snapshot. Symlinks
+    // aren't followed, so a link can't send the watcher outside the
+    // workspace.
+    let config = Config::default()
+        .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
+        .with_follow_symlinks(false);
     let recording = Arc::clone(&shared);
-    let mut watcher = notify::recommended_watcher(move |event| recording.record(event))
+    let mut watcher = RecommendedWatcher::new(move |event| recording.record(event), config)
         .map_err(|err| Error::Watch(format!("can't watch files: {err}")))?;
-    watcher
-        .watch(&root, RecursiveMode::Recursive)
-        .map_err(|err| Error::Watch(format!("can't watch {}: {err}", root.display())))?;
+    let watched = watcher.watch(&root, RecursiveMode::Recursive);
+    if let Err(err) = watched {
+        let limit = matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
+            || matches!(&err.kind, notify::ErrorKind::Io(io) if io.raw_os_error() == Some(28));
+        let reason = if limit {
+            WATCH_LIMIT.to_owned()
+        } else {
+            format!("can't watch {}: {err}", root.display())
+        };
+        return Err(Error::Watch(reason));
+    }
+    let _ = shared.watcher.set(Mutex::new(watcher));
+
+    // Listening only once everything is watched, so no command waits on a
+    // watcher still setting up.
+    let socket = socket_path(&workspace_dir, true).ok_or_else(|| {
+        Error::Watch(format!(
+            "{} is too long a path for the watcher's socket",
+            workspace_dir.display()
+        ))
+    })?;
+    // A socket left by a watcher that crashed; this one holds the lock.
+    let _ = fs::remove_file(&socket.path);
+    let listener = UnixListener::bind(&socket.path)
+        .map_err(io_error(format!("listening on {}", socket.path.display())))?;
+    let socket_inode = fs::symlink_metadata(&socket.path)
+        .map(|metadata| metadata.ino())
+        .ok();
 
     let answering = Arc::clone(&shared);
     let accepter = thread::spawn(move || accept(&listener, &answering));
-
-    let result = run(&shared, &root, options);
+    let result = run(&shared, &root, &socket, socket_inode, options);
     shared.log().stop = true;
     let _ = accepter.join();
-    let _ = fs::remove_file(&socket);
-    drop(watcher);
+    // Only its own socket: one in its place belongs to a newer watcher.
+    if socket_inode.is_some()
+        && fs::symlink_metadata(&socket.path)
+            .map(|metadata| metadata.ino())
+            .ok()
+            == socket_inode
+    {
+        let _ = fs::remove_file(&socket.path);
+    }
+    if let Some(reason) = shared.log().lasting_failure.clone() {
+        write_private(&dir, "failed", reason.as_bytes());
+    }
     result
 }
 
-/// Answers questions until the watcher stops. Waits for connections with a
-/// timeout rather than blocking, so it notices the stop even when the socket
-/// is gone, such as when the workspace was removed.
-fn accept(listener: &UnixListener, shared: &Shared) {
+/// Answers questions until the watcher stops, each on its own thread so a
+/// slow asker can't hold up others. Waits for connections with a timeout
+/// rather than blocking, so it notices the stop even when the socket is
+/// gone, such as when the workspace was removed.
+fn accept(listener: &UnixListener, shared: &Arc<Shared>) {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let timeout = Timespec {
         tv_sec: 0,
@@ -320,16 +394,22 @@ fn accept(listener: &UnixListener, shared: &Shared) {
         if !matches!(poll(&mut fds, Some(&timeout)), Ok(ready) if ready > 0) {
             continue;
         }
-        if let Ok((mut stream, _)) = listener.accept() {
-            // Accepted sockets inherit nothing, but be sure answers block.
+        if let Ok((stream, _)) = listener.accept() {
             let _ = stream.set_nonblocking(false);
-            shared.answer(&mut stream);
+            let shared = Arc::clone(shared);
+            thread::spawn(move || shared.answer(stream));
         }
     }
 }
 
 /// Runs `on_settled` when changes pause, until it's time to exit.
-fn run(shared: &Shared, root: &Path, mut options: Options) -> Result<()> {
+fn run(
+    shared: &Shared,
+    root: &Path,
+    socket: &SocketPath,
+    socket_inode: Option<u64>,
+    mut options: Options,
+) -> Result<()> {
     let identity = workspace_identity(root);
     loop {
         let settled = {
@@ -351,8 +431,13 @@ fn run(shared: &Shared, root: &Path, mut options: Options) -> Result<()> {
             }
             settled
         };
-        // A workspace removed or replaced has nothing left to watch.
-        if identity.is_none() || workspace_identity(root) != identity {
+        // A workspace removed or replaced has nothing left to watch, and a
+        // watcher whose socket is gone can't be asked anything.
+        let socket_now = fs::symlink_metadata(&socket.path)
+            .map(|metadata| metadata.ino())
+            .ok();
+        if identity.is_none() || workspace_identity(root) != identity || socket_now != socket_inode
+        {
             return Ok(());
         }
         if settled
@@ -369,7 +454,6 @@ fn run(shared: &Shared, root: &Path, mut options: Options) -> Result<()> {
 
 /// The device and inode of a workspace's `.butter` directory.
 fn workspace_identity(root: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
     let metadata = fs::symlink_metadata(root.join(REPO_DIR)).ok()?;
     metadata.is_dir().then(|| (metadata.dev(), metadata.ino()))
 }

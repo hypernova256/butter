@@ -148,15 +148,15 @@ fn a_token_the_watcher_cant_answer_for_gets_a_rescan() {
 }
 
 #[test]
-fn changes_inside_butters_own_directory_arent_listed() {
+fn changes_inside_butter_git_and_jj_directories_arent_listed() {
     let watched = Watched::start(None);
     let token = watched.query(None).token().clone();
     fs::create_dir_all(watched.root.join("sub/.butter")).unwrap();
     let token = watched.changes(&token).1;
     watched.write(".butter/store/object", "x");
-    watched.write("sub/.butter/file", "a nested one is listed");
+    watched.write("sub/.butter/file", "nested ones too");
     let (paths, _) = watched.changes(&token);
-    assert_eq!(paths, ["sub/.butter/file"]);
+    assert!(paths.is_empty(), "{paths:?}");
     watched.stop();
 }
 
@@ -324,24 +324,87 @@ fn edits_found_once_changes_pause_are_recorded_as_the_workspace_agents() {
 }
 
 #[test]
-fn a_workspace_too_deep_for_a_socket_uses_the_runtime_directory() {
+fn a_workspace_too_deep_for_a_socket_path_still_gets_a_watcher() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path())
         .unwrap()
         .join("a-directory-name-long-enough".repeat(4));
     fs::create_dir_all(root.join(REPO_DIR)).unwrap();
-    assert!(
-        watch_dir(&root.join(REPO_DIR))
-            .join("sock")
-            .as_os_str()
-            .len()
-            > MAX_SOCKET_PATH
-    );
+    let in_place = watch_dir(&root.join(REPO_DIR)).join("sock");
+    assert!(in_place.as_os_str().len() > MAX_SOCKET_PATH);
     let watcher = spawn(&root, None);
     wait_for_watcher(&root);
-    let socket = socket_path(&root.join(REPO_DIR), false).unwrap();
-    assert!(!socket.starts_with(&root));
+    if cfg!(target_os = "linux") {
+        assert!(in_place.exists(), "the socket is in the workspace");
+    }
     assert!(stop(&root.join(REPO_DIR)));
     watcher.join().unwrap().unwrap();
-    assert!(!socket.exists(), "the watcher removed its socket");
+    assert!(!in_place.exists(), "the watcher removed its socket");
+}
+
+#[test]
+fn reads_and_links_out_of_the_workspace_arent_changes() {
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir(outside.path().join("sub")).unwrap();
+    let watched = Watched::start(None);
+    watched.write("a.txt", "a");
+    std::os::unix::fs::symlink(outside.path(), watched.root.join("link")).unwrap();
+    let token = watched.changes(&watched.query(None).token().clone()).1;
+
+    let _ = fs::read(watched.root.join("a.txt")).unwrap();
+    let _ = fs::read_dir(&watched.root).unwrap().count();
+    fs::write(outside.path().join("sub/b.txt"), "b").unwrap();
+    fs::create_dir_all(watched.root.join("dir/.git")).unwrap();
+    let token = watched.changes(&token).1;
+    fs::write(watched.root.join("dir/.git/index"), "x").unwrap();
+    let (paths, _) = watched.changes(&token);
+    assert!(paths.is_empty(), "{paths:?}");
+    watched.stop();
+}
+
+#[test]
+fn a_planted_symlink_never_redirects_the_watchers_files() {
+    use crate::working_copy::snapshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let victim = dir.path().join("victim");
+    fs::write(&victim, "precious").unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    let mut repo = Repo::init(&root, None).unwrap();
+    let root = repo.root().to_owned();
+    let watcher = spawn(&root, None);
+    wait_for_watcher(&root);
+    let token_path = repo.workspace_dir().join("working_copy/watch_token");
+    let _ = fs::remove_file(&token_path);
+    std::os::unix::fs::symlink(&victim, &token_path).unwrap();
+    snapshot(&mut repo).unwrap();
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+    assert!(!fs::symlink_metadata(&token_path).unwrap().is_symlink());
+    assert!(stop(repo.workspace_dir()));
+    watcher.join().unwrap().unwrap();
+}
+
+#[test]
+fn the_watcher_leaves_recording_edits_to_active_hooks() {
+    use butter_store::EventKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::init(dir.path(), None).unwrap();
+    let root = repo.root().to_owned();
+    let change = repo
+        .read_commit(&repo.working_copy_commit_id().unwrap())
+        .unwrap()
+        .change_id;
+    note_hook(repo.workspace_dir());
+    drop(repo);
+    fs::write(root.join("a.txt"), "a").unwrap();
+    assert!(snapshot_settled(&root, None));
+    let repo = Repo::open_for_reading(&root, None).unwrap();
+    let events = crate::timeline::events(&repo, &change).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::Edit { .. }))
+    );
 }

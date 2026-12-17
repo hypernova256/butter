@@ -81,6 +81,7 @@ pub fn start_if_wanted(repo: &Repo) {
 fn start(repo: &Repo) -> Result<()> {
     let exe = std::env::current_exe().context("finding the butter program")?;
     Command::new(exe)
+        .current_dir(repo.root())
         .arg("-R")
         .arg(repo.root())
         .args(["watch", "serve"])

@@ -151,6 +151,9 @@ fn record(global: &ui::Global, format: Format) -> Result<()> {
         Format::Butter => butter_event(&repo, input)?,
     };
     if let Some(recording) = recording {
+        // The hooks record who edited; the workspace's watcher leaves that
+        // to them while they're active.
+        butter_core::watch::note_hook(repo.workspace_dir());
         let snapshot = snapshot_with(&mut repo, recording)?;
         if let Some(error) = snapshot.timeline_error {
             anyhow::bail!("{error}");

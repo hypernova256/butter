@@ -57,6 +57,9 @@ struct Found {
     mtime_ns: i64,
     ctime_ns: i64,
     inode: u64,
+    /// How many names the file has. An edit through one name changes the
+    /// others, which a watcher reports under that name only.
+    links: u64,
 }
 
 /// The paths a partial scan looks at: ones a watcher saw change, each with
@@ -149,6 +152,22 @@ fn scan_in(store: &Store, root: &Path, previous: State, scope: Option<Arc<Scope>
         }
     }
     drop(seen);
+    // Tracked files outside the scope that are other names of a file in it.
+    let linked: HashSet<u64> = found
+        .iter()
+        .filter(|file| file.links > 1)
+        .map(|file| file.inode)
+        .collect();
+    if !linked.is_empty() {
+        for (path, known) in &previous.files {
+            if !in_scope(path) && linked.contains(&known.inode) {
+                match stat_tracked(root, path)? {
+                    Some(file) => still_tracked.push(file),
+                    None => removed.push(path.clone()),
+                }
+            }
+        }
+    }
     found.extend(still_tracked);
     found.retain(|file| {
         let fits = file.size <= MAX_BLOB_SIZE;
@@ -299,6 +318,7 @@ fn describe(path: Vec<u8>, metadata: &Metadata) -> Option<Found> {
             .saturating_mul(1_000_000_000)
             .saturating_add(metadata.ctime_nsec()),
         inode: metadata.ino(),
+        links: metadata.nlink(),
     })
 }
 
@@ -657,6 +677,26 @@ mod tests {
         assert_eq!(
             partial.files[b"b.txt".as_slice()],
             previous.files[b"b.txt".as_slice()]
+        );
+    }
+
+    #[test]
+    fn an_edit_through_one_hard_link_is_seen_through_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let root = repo.root().to_owned();
+        write(&root, "a.txt", "shared");
+        fs::hard_link(root.join("a.txt"), root.join("b.txt")).unwrap();
+        let previous = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
+        write(&root, "a.txt", "shared, edited");
+        let partial = scan_scope(repo.store(), &root, previous, scope(&["a.txt"])).unwrap();
+        assert_eq!(
+            partial.files[b"a.txt".as_slice()].id,
+            partial.files[b"b.txt".as_slice()].id
+        );
+        assert_eq!(
+            partial.tree_id,
+            rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT)).tree_id
         );
     }
 

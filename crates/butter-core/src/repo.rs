@@ -675,6 +675,20 @@ fn check_workspace_identity(view: &View, name: &str, root: &Path, repo_dir: &Pat
 
 /// Opens and locks `path`, creating it if needed. Calls `on_wait` if
 /// another process holds the lock, then waits for it.
+/// Opens a lock file, creating it if needed, but never through a symlink,
+/// which could make this hold some other lock.
+fn open_lock(path: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path)
+        .map_err(io_error(format!("opening {}", path.display())))
+}
+
 pub(crate) fn lock_file(path: &Path, on_wait: &mut dyn FnMut()) -> Result<File> {
     if let Some(dir) = path.parent() {
         match fs::create_dir(dir) {
@@ -683,13 +697,7 @@ pub(crate) fn lock_file(path: &Path, on_wait: &mut dyn FnMut()) -> Result<File> 
             Err(err) => return Err(io_error(format!("creating {}", dir.display()))(err)),
         }
     }
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map_err(io_error(format!("opening {}", path.display())))?;
+    let lock = open_lock(path)?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -708,13 +716,7 @@ pub(crate) fn lock_file(path: &Path, on_wait: &mut dyn FnMut()) -> Result<File> 
 /// process holds the lock.
 pub(crate) fn try_lock_file(path: &Path) -> Result<Option<File>> {
     let mut busy = false;
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map_err(io_error(format!("opening {}", path.display())))?;
+    let lock = open_lock(path)?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => busy = true,

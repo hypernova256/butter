@@ -19,6 +19,7 @@ mod protocol;
 mod server;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub use client::{Answer, Status, query, status, stop};
 pub use server::{Options, serve};
@@ -47,14 +48,42 @@ fn watch_dir(workspace_dir: &Path) -> PathBuf {
     workspace_dir.join(WATCH_DIR)
 }
 
-/// The watcher's socket: in the workspace if its path is short enough for
-/// a socket, or else named for the workspace in a private `butter`
-/// directory in the user's runtime directory. `create` makes that
+/// Where a watcher's socket is, and what must stay open to reach it there.
+struct SocketPath {
+    path: PathBuf,
+    /// On Linux, a deep workspace's watch directory, reached through
+    /// `/proc/self/fd`.
+    _dir: Option<rustix::fd::OwnedFd>,
+}
+
+/// The watcher's socket, in the workspace's private watch directory. A
+/// path too long for a socket is reached through a descriptor for the
+/// directory on Linux, or else is named for the workspace in a private
+/// `butter` directory in the user's runtime directory. `create` makes that
 /// directory, for the watcher; commands only look.
-fn socket_path(workspace_dir: &Path, create: bool) -> Option<PathBuf> {
-    let path = watch_dir(workspace_dir).join("sock");
+fn socket_path(workspace_dir: &Path, create: bool) -> Option<SocketPath> {
+    let dir = watch_dir(workspace_dir);
+    if !is_private_dir(&dir) {
+        return None;
+    }
+    let path = dir.join("sock");
     if path.as_os_str().len() <= MAX_SOCKET_PATH {
-        return Some(path);
+        return Some(SocketPath { path, _dir: None });
+    }
+    if cfg!(target_os = "linux") {
+        use rustix::fd::AsRawFd;
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            &dir,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let path = PathBuf::from(format!("/proc/self/fd/{}/sock", fd.as_raw_fd()));
+        return Some(SocketPath {
+            path,
+            _dir: Some(fd),
+        });
     }
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .or_else(|| std::env::var_os("TMPDIR"))
@@ -69,7 +98,7 @@ fn socket_path(workspace_dir: &Path, create: bool) -> Option<PathBuf> {
     let real = std::fs::canonicalize(workspace_dir).ok()?;
     let hash = blake3::hash(real.as_os_str().as_encoded_bytes()).to_hex();
     let path = dir.join(format!("{}.sock", &hash[..32]));
-    (path.as_os_str().len() <= MAX_SOCKET_PATH).then_some(path)
+    (path.as_os_str().len() <= MAX_SOCKET_PATH).then_some(SocketPath { path, _dir: None })
 }
 
 /// Whether `dir` is a directory, not a symlink, that only this user can
@@ -83,16 +112,57 @@ fn is_private_dir(dir: &Path) -> bool {
     })
 }
 
+/// Writes a small file in the private directory `dir`, never through a
+/// symlink or a file planted at its name: it writes a new file and renames
+/// it into place. Not synced to disk; these files are hints.
+pub(crate) fn write_private(dir: &Path, name: &str, contents: &[u8]) -> bool {
+    use std::io::Write;
+    let temporary = dir.join(format!(".{name}.{}", butter_store::durable::random_name()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(contents))
+        .and_then(|()| std::fs::rename(&temporary, dir.join(name)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.is_ok()
+}
+
+/// Whether the marker `name` in the workspace's watch directory was written
+/// within `within`. Never follows a symlink.
+fn marked_within(workspace_dir: &Path, name: &str, within: Duration) -> bool {
+    std::fs::symlink_metadata(watch_dir(workspace_dir).join(name))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < within)
+}
+
+fn mark(workspace_dir: &Path, name: &str, contents: &str) {
+    let dir = watch_dir(workspace_dir);
+    if crate::repo::create_private_dir_all(&dir).is_ok() && is_private_dir(&dir) {
+        write_private(&dir, name, contents.as_bytes());
+    }
+}
+
 /// Snapshots the workspace at `root` once changes pause, recording the edit
 /// as the workspace's agent's, or as the person's in a workspace without
 /// one: with no hook to say who edited, that's the likeliest editor.
 /// Returns `false` if a command is using the workspace, to try again later.
+///
+/// While a harness with hooks is active in the workspace, its hooks record
+/// edits with the right author, so this leaves them to it.
 pub fn snapshot_settled(root: &Path, global_config: Option<&Path>) -> bool {
     let mut repo = match Repo::try_open(root, global_config) {
         Ok(Some(repo)) => repo,
         Ok(None) => return false,
         Err(_) => return true,
     };
+    if marked_within(repo.workspace_dir(), HOOKED, HOOKS_ACTIVE_FOR) {
+        return true;
+    }
     let editor = likely_editor(&repo);
     let _ = snapshot_with(&mut repo, Recording::edits_by(editor));
     true
@@ -115,19 +185,28 @@ pub fn likely_editor(repo: &Repo) -> butter_store::Actor {
 /// Records that a watcher couldn't start in the workspace, so commands
 /// don't keep starting one.
 pub fn record_failure(workspace_dir: &Path, reason: &str) {
-    let dir = watch_dir(workspace_dir);
-    if crate::repo::create_private_dir_all(&dir).is_ok() {
-        let _ = std::fs::write(dir.join("failed"), reason);
-    }
+    mark(workspace_dir, "failed", reason);
 }
 
 /// Whether a watcher failed to start in the workspace within `within`.
-pub fn failed_recently(workspace_dir: &Path, within: std::time::Duration) -> bool {
-    std::fs::metadata(watch_dir(workspace_dir).join("failed"))
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age < within)
+pub fn failed_recently(workspace_dir: &Path, within: Duration) -> bool {
+    marked_within(workspace_dir, "failed", within)
+}
+
+/// The marker a harness's hooks touch, and how long after the last hook a
+/// watcher leaves recording edits to them.
+const HOOKED: &str = "hooked";
+const HOOKS_ACTIVE_FOR: Duration = Duration::from_secs(3600);
+
+/// The marker a command leaves when the watcher didn't answer in time, and
+/// how long commands then don't ask it.
+const UNRESPONSIVE: &str = "unresponsive";
+const UNRESPONSIVE_FOR: Duration = Duration::from_secs(600);
+
+/// Records that a harness's hook ran in the workspace, so its watcher
+/// leaves recording edits to the hooks for a while.
+pub fn note_hook(workspace_dir: &Path) {
+    mark(workspace_dir, HOOKED, "");
 }
 
 #[cfg(test)]

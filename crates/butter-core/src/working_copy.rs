@@ -53,6 +53,9 @@ impl Recording {
     }
 }
 
+/// How often a snapshot scans every file even with a watcher.
+const FULL_SCAN_EVERY_SECS: u64 = 300;
+
 /// Records the files on disk in the working-copy commit, and the edit in its
 /// timeline. Every command runs this first, so changes are never lost.
 pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
@@ -66,18 +69,30 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
     // Asked first, before anything here looks at or writes files: whatever
     // changes after this, including by a checkout below, is in the next
     // answer.
-    let since = load_watch_token(repo.workspace_dir());
-    let answer = crate::watch::query(repo.workspace_dir(), since.as_ref());
+    let saved = load_watch_token(repo.workspace_dir());
+    let now = crate::repo::now().millis.max(0) as u64 / 1000;
+    // Some writes, such as through a memory map, make no event; a full scan
+    // now and then finds those.
+    let full_scan_due = saved
+        .as_ref()
+        .is_none_or(|(_, full_scan)| now.saturating_sub(*full_scan) >= FULL_SCAN_EVERY_SECS);
+    let answer = crate::watch::query(repo.workspace_dir(), saved.as_ref().map(|(token, _)| token));
     let watched = answer.is_some();
     let (token, changed) = match answer {
-        Some(crate::watch::Answer::Changes { token, paths }) => (Some(token), Some(paths)),
-        Some(crate::watch::Answer::Rescan { token }) => (Some(token), None),
+        Some(crate::watch::Answer::Changes { token, paths }) if !full_scan_due => {
+            (Some(token), Some(paths))
+        }
+        Some(answer) => (Some(answer.token().clone()), None),
         None => (None, None),
+    };
+    let full_scan = match (&changed, &saved) {
+        (Some(_), Some((_, full_scan))) => *full_scan,
+        _ => now,
     };
     let snapshot = snapshot_scanning(repo, recording, changed)?;
     // Saved after the state, so a crash between leaves an older token,
     // whose answer lists more than needed, never less.
-    save_watch_token(repo.workspace_dir(), token.as_ref());
+    save_watch_token(repo.workspace_dir(), token.as_ref(), full_scan);
     Ok(Snapshot {
         watched,
         ..snapshot

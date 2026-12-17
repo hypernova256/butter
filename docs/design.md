@@ -128,14 +128,21 @@ inotify on Linux and FSEvents on macOS. It has two jobs:
   under them, instead of every file. The watcher creates a cookie file and
   waits for its event before answering, so every change made before the
   question is in the answer. When it can't vouch for an answer, because it
-  started after the token, lost events, saw an ignore file change, or saw
-  too much change to list, it asks for a full scan.
+  started after the token, saw an ignore file change, or saw too much
+  change to list, it asks for a full scan. After lost events or a watch
+  error it exits, since some directories may have lost their watches, and
+  the next command starts a new one. A snapshot also scans everything every
+  five minutes, since some writes, such as through a memory map, make no
+  event. An edit to a hard-linked file is checked under its other tracked
+  names too.
 - **Edits without a hook.** Once changes pause for two seconds, or after 30
   seconds of steady change, the watcher snapshots the workspace, so edits
   from a harness without a hook still land in the timeline. They're
   credited to the workspace's agent, or to the person in a workspace
   without one, since nothing says who made them. It skips a snapshot while
-  a command is using the workspace and tries again later.
+  a command is using the workspace and tries again later, and leaves
+  recording to a harness's hooks for an hour after one last ran, since they
+  know who edited.
 
 The first command in a workspace starts its watcher, which exits after an
 hour with no changes and no commands, or when the workspace is removed.
@@ -145,8 +152,11 @@ that could would also stop edits being recorded. Without a watcher, or when
 it fails, snapshots scan everything as before.
 
 Commands reach the watcher over a Unix socket in the workspace's private
-`.butter/watch` directory. A workspace too deep for a socket path uses a
-private `butter` directory in `$XDG_RUNTIME_DIR` or `$TMPDIR` instead.
+`.butter/watch` directory, through `/proc/self/fd` on Linux when the path is
+too long for a socket. On macOS such a workspace uses a private `butter`
+directory in `$TMPDIR`. A watcher that doesn't answer within a second isn't
+asked again for ten minutes. It watches changes, not reads, never follows
+symlinks, and never writes its files through a symlink.
 
 ### Provenance
 
@@ -670,7 +680,16 @@ descendants, which nothing depends on, since sync uses bookmarks.
 - The watcher has only run on Linux. On network filesystems, and in WSL2
   for files on the Windows side, the operating system may not report
   changes, so turn it off there. Past the inotify watch limit it can't
-  start, and commands scan everything.
+  start, and commands scan everything for an hour before trying again.
+- The watcher watches ignored directories too, such as `target` and
+  `node_modules`, which count against the inotify watch limit, and a build
+  in them keeps it awake.
+- Edits through a hard link to a file outside the workspace, and writes
+  through a memory map, wait for the next full scan, at most five minutes.
+  Checkout refuses to replace a file that differs from what butter
+  recorded, so a missed edit is never overwritten.
+- The watcher inherits any open files the command that started it didn't
+  mark close-on-exec.
 
 ## Milestones
 

@@ -52,32 +52,34 @@ fn watch_token_path(workspace_dir: &Path) -> PathBuf {
     workspace_dir.join("working_copy").join("watch_token")
 }
 
-/// The watcher's token for when the files were last scanned, if there is
-/// one. Anything unreadable counts as none, which means a full scan.
-pub fn load_watch_token(workspace_dir: &Path) -> Option<crate::watch::Token> {
+/// The watcher's token for when the files were last scanned, and when the
+/// last full scan was, in seconds since the epoch, if there is one.
+/// Anything unreadable counts as none, which means a full scan.
+pub fn load_watch_token(workspace_dir: &Path) -> Option<(crate::watch::Token, u64)> {
     let text = fs::read_to_string(watch_token_path(workspace_dir)).ok()?;
-    let (watcher, seq) = text.trim_end().split_once(' ')?;
+    let mut fields = text.trim_end().split(' ');
+    let (watcher, seq, full_scan) = (fields.next()?, fields.next()?, fields.next()?);
     let plain = !watcher.is_empty()
         && watcher.len() <= 64
         && watcher.bytes().all(|byte| byte.is_ascii_alphanumeric());
-    Some(crate::watch::Token {
+    let token = crate::watch::Token {
         watcher: plain.then(|| watcher.to_owned())?,
         seq: seq.parse().ok()?,
-    })
+    };
+    Some((token, full_scan.parse().ok()?))
 }
 
-/// Saves the watcher's token, or removes it. Not synced to disk: losing it
-/// only costs a full scan.
-pub fn save_watch_token(workspace_dir: &Path, token: Option<&crate::watch::Token>) {
+/// Saves the watcher's token and when the last full scan was, or removes
+/// them. Never written through a symlink, and not synced to disk: losing
+/// it only costs a full scan.
+pub fn save_watch_token(workspace_dir: &Path, token: Option<&crate::watch::Token>, full_scan: u64) {
     let path = watch_token_path(workspace_dir);
-    let Some(token) = token else {
-        let _ = fs::remove_file(&path);
-        return;
-    };
-    let temporary = path.with_extension("tmp");
-    let written = fs::write(&temporary, format!("{} {}\n", token.watcher, token.seq))
-        .and_then(|()| fs::rename(&temporary, &path));
-    if written.is_err() {
+    let saved = token.is_some_and(|token| {
+        let text = format!("{} {} {full_scan}\n", token.watcher, token.seq);
+        let dir = path.parent().expect("the token path has a parent");
+        crate::watch::write_private(dir, "watch_token", text.as_bytes())
+    });
+    if !saved {
         let _ = fs::remove_file(&path);
     }
 }
