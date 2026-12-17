@@ -519,6 +519,7 @@ fn finish_checkout(repo: &Repo, journal: &Journal, expect: Expect) -> Result<()>
 /// Records that the working copy now belongs to the view's working-copy
 /// commit, after an operation that changed the commit but not its tree.
 pub(crate) fn record_unchanged_tree(repo: &Repo) -> Result<()> {
+    repo.check_locked("recording the working copy")?;
     let commit_id = repo.working_copy_commit_id()?;
     let tree_id = repo.read_commit(&commit_id)?.tree;
     if set_commit_if_same_tree(repo, commit_id, tree_id)? {

@@ -909,6 +909,27 @@ mod tests {
     }
 
     #[test]
+    fn an_unlocked_workspace_refuses_to_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repo::init(dir.path(), None).unwrap();
+        repo.unlock_workspace();
+        let not_locked = |result: Result<()>| matches!(result, Err(Error::NotLocked(_)));
+        assert!(not_locked(
+            repo.transact("test", None, |_| Ok(())).map(|_| ())
+        ));
+        assert!(not_locked(
+            crate::working_copy::snapshot(&mut repo).map(|_| ())
+        ));
+        assert!(not_locked(crate::working_copy::update_files(&repo)));
+        assert!(not_locked(crate::working_copy::record_unchanged_tree(
+            &repo
+        )));
+
+        // Another command can now take the lock.
+        assert!(Repo::try_open(dir.path(), None).unwrap().is_some());
+    }
+
+    #[test]
     fn operations_persist_across_opens() {
         let dir = tempfile::tempdir().unwrap();
         let mut repo = Repo::init(dir.path(), None).unwrap();
