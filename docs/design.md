@@ -568,9 +568,12 @@ tool can't convert to Git:
   they are, with the snapshot's edit added to the timeline. After anything
   else, it finishes checking out the new files. If someone edited the files
   in between, and the operation would change them, as an undo or redo
-  does, the edits go in a commit of their own on the one they were made on,
-  and the command says so; if it wouldn't, as with `new` or `describe`,
-  they're recorded on the new commit as usual.
+  does, the edits go in a commit of their own, on the one they were made on
+  or, if the undo hid that one, on its parents, so its change isn't shown
+  twice. The next command says where they went, even if the watcher's
+  snapshot was the one to keep them, and undo and redo pass over the
+  commit. If the operation wouldn't change the files, as with `new` or
+  `describe`, the edits are recorded on the new commit as usual.
 - Killing butter at any point leaves a valid repository. The operation log
   makes every operation recoverable.
 - Tests include fuzzing, property tests for merge, squash, and split, and

@@ -792,10 +792,10 @@ fn finishes_an_interrupted_redo() {
     );
 }
 
-#[test]
-fn edits_made_after_an_interrupted_undo_are_kept_and_the_undo_finished() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+/// Snapshots "v1" and then "v2", records an undo of the second snapshot
+/// but "crashes" before updating the files, and edits them. Returns the
+/// repository, the undone tree, and the commit the edits were made on.
+fn interrupted_undo_then_edit(root: &Path) -> (Repo, ObjectId, ObjectId) {
     let mut repo = Repo::init(root, None).unwrap();
     write(root, "file", "v1");
     snapshot(&mut repo).unwrap();
@@ -805,29 +805,42 @@ fn edits_made_after_an_interrupted_undo_are_kept_and_the_undo_finished() {
         .unwrap()
         .tree;
     write(root, "file", "v2 is longer");
-    snapshot(&mut repo).unwrap();
+    let second = snapshot(&mut repo).unwrap().operation.unwrap();
     let edited_on = repo.working_copy_commit_id().unwrap();
-
-    // Record the undo, but "crash" before updating the files; then someone
-    // edits them.
-    repo.transact("undo operation x", None, |view| {
-        *view = before;
-        Ok(())
-    })
+    repo.transact(
+        "undo operation x",
+        Some(butter_store::Revert::Undo(second)),
+        |view| {
+            *view = before;
+            Ok(())
+        },
+    )
     .unwrap();
     write(root, "file", "v2, edited after the crash");
+    (repo, undone_tree, edited_on)
+}
 
-    let result = snapshot(&mut repo).unwrap();
+#[test]
+fn edits_made_after_an_interrupted_undo_are_kept_and_the_undo_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut repo, undone_tree, edited_on) = interrupted_undo_then_edit(root);
+
+    snapshot(&mut repo).unwrap();
     // The undo is finished.
     assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "v1");
-    let working_copy = repo
-        .read_commit(&repo.working_copy_commit_id().unwrap())
-        .unwrap();
+    let working_copy_id = repo.working_copy_commit_id().unwrap();
+    let working_copy = repo.read_commit(&working_copy_id).unwrap();
     assert_eq!(working_copy.tree, undone_tree);
-    // The edits are kept, on the commit they were made on.
-    let kept = result.kept_edits.expect("the edits were kept");
+    // The edits are kept, said once, in a commit that doesn't bring back
+    // the version the undo hid.
+    let kept = take_kept_edits(&repo).expect("the edits were kept");
+    assert!(take_kept_edits(&repo).is_none(), "said once");
     let kept_commit = repo.read_commit(&kept).unwrap();
-    assert_eq!(kept_commit.parents, [edited_on]);
+    assert_eq!(
+        kept_commit.parents,
+        repo.read_commit(&edited_on).unwrap().parents
+    );
     let contents = crate::tree::flatten(repo.store(), &kept_commit.tree).unwrap();
     let file = repo
         .store()
@@ -835,6 +848,12 @@ fn edits_made_after_an_interrupted_undo_are_kept_and_the_undo_finished() {
         .unwrap();
     assert_eq!(file, b"v2, edited after the crash");
     assert!(repo.view().heads.contains(&kept));
+    let same_change = crate::revision::visible_commits(&repo)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, commit)| commit.change_id == working_copy.change_id)
+        .count();
+    assert_eq!(same_change, 1, "the working copy's change is unambiguous");
     let events = timeline::events(&repo, &kept_commit.change_id).unwrap();
     assert!(matches!(
         events[..],
@@ -844,9 +863,34 @@ fn edits_made_after_an_interrupted_undo_are_kept_and_the_undo_finished() {
         }]
     ));
 
-    // Nothing more to do next time.
-    let again = snapshot(&mut repo).unwrap();
-    assert!(again.operation.is_none() && again.kept_edits.is_none());
+    // Nothing more to do next time, and undoing again goes on from the
+    // undo instead of taking back the kept edits.
+    assert!(snapshot(&mut repo).unwrap().operation.is_none());
+    crate::operation::undo(&mut repo).unwrap();
+    assert!(repo.view().heads.contains(&kept));
+}
+
+#[test]
+fn edits_kept_twice_are_kept_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut repo, _, edited_on) = interrupted_undo_then_edit(root);
+    let state = State::load(repo.workspace_dir()).unwrap();
+    let scan = scan::scan(repo.store(), repo.root(), state.clone(), false).unwrap();
+    let editor = timeline::person(&repo);
+    let first = keep_edits(
+        &mut repo,
+        edited_on,
+        state.tree_id,
+        scan.tree_id,
+        editor.clone(),
+    )
+    .unwrap();
+    let kept = take_kept_edits(&repo).unwrap();
+    // As after a crash before the state was saved.
+    let second = keep_edits(&mut repo, edited_on, state.tree_id, scan.tree_id, editor).unwrap();
+    assert!(first.is_some() && second.is_none());
+    assert_eq!(take_kept_edits(&repo), Some(kept));
 }
 
 #[test]
@@ -873,8 +917,8 @@ fn edits_made_after_an_interrupted_operation_that_kept_the_files_go_on_its_commi
     .unwrap();
     write(root, "file", "v2 is longer");
 
-    let result = snapshot(&mut repo).unwrap();
-    assert!(result.kept_edits.is_none());
+    snapshot(&mut repo).unwrap();
+    assert!(take_kept_edits(&repo).is_none());
     assert_eq!(
         fs::read_to_string(root.join("file")).unwrap(),
         "v2 is longer"

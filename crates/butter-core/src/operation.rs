@@ -94,7 +94,8 @@ impl Stacks {
         let mine = log
             .iter()
             .rev()
-            .filter(|(_, op)| op.workspace == workspace && !op.parents.is_empty());
+            .filter(|(_, op)| op.workspace == workspace && !op.parents.is_empty())
+            .filter(|(_, op)| op.description != crate::working_copy::KEEP_EDITS_OPERATION);
         for (id, operation) in mine {
             match operation.revert {
                 None => {

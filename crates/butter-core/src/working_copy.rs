@@ -29,9 +29,6 @@ pub struct Snapshot {
     /// Whether a filesystem watcher answered, so the snapshot could skip
     /// what it said didn't change.
     pub watched: bool,
-    /// A commit holding edits made to the files after an operation that
-    /// would change them stopped partway, before it changed them.
-    pub kept_edits: Option<ObjectId>,
 }
 
 /// Events to record in the working-copy change's timeline along with a
@@ -160,44 +157,99 @@ fn snapshot_watched(
         skipped: changes.skipped,
         timeline_error: record_events(repo, &events),
         watched: false,
-        kept_edits: None,
     })
 }
 
 /// Records `tree`, the files as edited after an operation stopped before
-/// updating them, as a new commit on `parent`, the commit they were made
-/// on, with the edit in its timeline. Returns the operation and the commit.
+/// updating them, as a commit of its own, with the edit in its timeline,
+/// and leaves a notice for the next command to print. Returns the
+/// operation, if one was needed.
+///
+/// The commit goes on `made_on`, the commit the edits were made on, if
+/// that's visible. An undo has usually just hidden it, and building on it
+/// would show it again beside its newer version, so then the commit goes on
+/// its parents instead. A commit already kept with the same parents and
+/// files, by an earlier try that stopped, is used again.
 fn keep_edits(
     repo: &mut Repo,
-    parent: ObjectId,
-    parent_tree: ObjectId,
+    made_on: ObjectId,
+    made_on_tree: ObjectId,
     tree: ObjectId,
     editor: Actor,
-) -> Result<(ObjectId, ObjectId)> {
-    let signature = repo.signature();
-    let commit = Commit {
-        tree,
-        parents: vec![parent],
-        change_id: butter_store::ChangeId::random(),
-        author: signature.clone(),
-        committer: signature,
-        description: String::new(),
+) -> Result<Option<ObjectId>> {
+    let visible = crate::revision::visible_commits(repo)?
+        .iter()
+        .any(|(id, _)| *id == made_on);
+    let parents = if visible {
+        vec![made_on]
+    } else {
+        repo.read_commit(&made_on)?.parents
     };
-    let commit_id = repo.store().write(&commit)?;
-    let operation = repo.transact(KEEP_EDITS_OPERATION, None, |view| {
-        view.heads.remove(&parent);
-        view.heads.insert(commit_id);
-        Ok(())
-    })?;
-    let edit = timeline::edit_event(editor, parent_tree, tree);
-    // The commit and operation are what keep the edits; a timeline problem
-    // costs only its entry.
-    let _ = timeline::record(repo, &commit.change_id, &[edit]);
-    Ok((operation, commit_id))
+    let mut existing = None;
+    for head in &repo.view().heads {
+        let commit = repo.read_commit(head)?;
+        if commit.parents == parents && commit.tree == tree {
+            existing = Some(*head);
+            break;
+        }
+    }
+    let (operation, commit_id) = match existing {
+        Some(commit_id) => (None, commit_id),
+        None => {
+            let signature = repo.signature();
+            let commit = Commit {
+                tree,
+                parents: parents.clone(),
+                change_id: butter_store::ChangeId::random(),
+                author: signature.clone(),
+                committer: signature,
+                description: String::new(),
+            };
+            let commit_id = repo.store().write(&commit)?;
+            let operation = repo.transact(KEEP_EDITS_OPERATION, None, |view| {
+                for parent in &parents {
+                    view.heads.remove(parent);
+                }
+                view.heads.insert(commit_id);
+                Ok(())
+            })?;
+            let edit = timeline::edit_event(editor, made_on_tree, tree);
+            // The commit and operation are what keep the edits; a timeline
+            // problem costs only its entry.
+            let _ = timeline::record(repo, &commit.change_id, &[edit]);
+            (Some(operation), commit_id)
+        }
+    };
+    // Before anything else can fail, so whoever runs next, a command or
+    // the watcher, the person hears of it.
+    let dir = repo.workspace_dir().join("working_copy");
+    crate::watch::write_private(&dir, KEPT_EDITS_NOTICE, commit_id.to_hex().as_bytes());
+    Ok(operation)
 }
 
 /// What the operation keeping edits made while another stopped is called.
-const KEEP_EDITS_OPERATION: &str = "keep edits made while an operation was unfinished";
+/// Undo and redo pass over it: the commit it adds keeps edits aside, and
+/// isn't a step to take back.
+pub(crate) const KEEP_EDITS_OPERATION: &str = "keep edits made while an operation was unfinished";
+
+/// The notice of kept edits, in the working-copy directory.
+const KEPT_EDITS_NOTICE: &str = "kept_edits";
+
+/// The commit edits were last kept in, if no command has said so yet, and
+/// forgets it.
+pub fn take_kept_edits(repo: &Repo) -> Option<ObjectId> {
+    let path = repo
+        .workspace_dir()
+        .join("working_copy")
+        .join(KEPT_EDITS_NOTICE);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    let text = metadata
+        .is_file()
+        .then(|| std::fs::read_to_string(&path).ok())
+        .flatten();
+    let _ = std::fs::remove_file(&path);
+    ObjectId::from_hex(text?.trim())
+}
 
 /// What every snapshot's operation is called. Recovery tells a snapshot
 /// whose working-copy state wasn't saved by it.
@@ -284,14 +336,15 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
         // would be overwritten, or else recorded on a commit meant to have
         // other files, such as an undo's: they go in a commit of their own,
         // on the one they were made on.
-        let kept = if edited {
-            Some(keep_edits(
+        // Edits that already match the operation's files need no keeping.
+        let kept = if edited && repo.read_commit(&commit_id)?.tree != scan.tree_id {
+            keep_edits(
                 repo,
                 previous_commit,
                 previous_tree,
                 scan.tree_id,
                 recording.editor.clone(),
-            )?)
+            )?
         } else {
             None
         };
@@ -309,11 +362,10 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
             .chain(recording.after_edit)
             .collect();
         return Ok(Snapshot {
-            operation: kept.map(|(operation, _)| operation),
+            operation: kept,
             skipped: scan.skipped,
             timeline_error: record_events(repo, &events),
             watched: false,
-            kept_edits: kept.map(|(_, commit)| commit),
         });
     }
 
@@ -342,7 +394,6 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
         skipped: scan.skipped,
         timeline_error: record_events(repo, &events),
         watched: false,
-        kept_edits: None,
     })
 }
 

@@ -63,7 +63,7 @@ pub fn open_repo(global: &Global) -> Result<Repo> {
     if !result.watched {
         crate::commands::watch::start_if_wanted(&repo);
     }
-    if let Some(kept) = result.kept_edits {
+    if let Some(kept) = butter_core::working_copy::take_kept_edits(&repo) {
         eprintln!(
             "warning: an earlier command stopped before updating the files, and they were \
              edited since; the edits are kept in {}, and the files now match the working copy",
