@@ -46,6 +46,16 @@ const REPO_POINTER_FILE: &str = "repo";
 const WORKSPACE_NAME_FILE: &str = "workspace";
 const WORKSPACE_LOCK_FILE: &str = "working_copy/lock";
 
+/// How opening a workspace treats its lock.
+enum Lock<'a> {
+    /// Wait for it, calling the function first if another command holds it.
+    Wait(&'a mut dyn FnMut()),
+    /// Take it if it's free, or give up.
+    Try,
+    /// Don't take it, to only read.
+    None,
+}
+
 pub struct Repo {
     /// The root of this workspace's files.
     root: PathBuf,
@@ -63,7 +73,8 @@ pub struct Repo {
     operation: Operation,
     view: View,
     /// Held until the repository is dropped. Closing the file releases it.
-    _workspace_lock: File,
+    /// `None` for a repository opened only for reading.
+    _workspace_lock: Option<File>,
 }
 
 /// The current time in the local time zone.
@@ -138,8 +149,17 @@ impl Repo {
         on_wait: &mut dyn FnMut(),
     ) -> Result<Repo> {
         let root = find_root(start)?;
-        Self::open_at(&root, global_config, Some(on_wait))
+        Self::open_at(&root, global_config, Lock::Wait(on_wait))
             .map(|repo| repo.expect("opening waits for the lock"))
+    }
+
+    /// Opens the workspace containing `start` to read the view, without
+    /// waiting for or blocking other commands. It must not record operations
+    /// or touch the working copy.
+    pub fn open_for_reading(start: &Path, global_config: Option<&Path>) -> Result<Repo> {
+        let root = find_root(start)?;
+        Self::open_at(&root, global_config, Lock::None)
+            .map(|repo| repo.expect("opening without a lock always succeeds"))
     }
 
     /// Opens the workspace whose root is exactly `root`, or returns `None`
@@ -149,11 +169,7 @@ impl Repo {
     /// Before touching anything, this checks that the repository's view
     /// lists `root` as the workspace its `.butter` names, so a `.butter` copied
     /// or planted elsewhere can't act as another repository's workspace.
-    fn open_at(
-        root: &Path,
-        global_config: Option<&Path>,
-        on_wait: Option<&mut dyn FnMut()>,
-    ) -> Result<Option<Repo>> {
+    fn open_at(root: &Path, global_config: Option<&Path>, lock: Lock<'_>) -> Result<Option<Repo>> {
         let root = root.to_owned();
         let workspace_dir = root.join(REPO_DIR);
         let (repo_dir, workspace) = match read_trimmed(&workspace_dir.join(REPO_POINTER_FILE))? {
@@ -184,12 +200,13 @@ impl Repo {
         check_workspace_identity(&view, &workspace, &root, &repo_dir)?;
 
         let lock_path = workspace_dir.join(WORKSPACE_LOCK_FILE);
-        let lock = match on_wait {
-            Some(on_wait) => lock_file(&lock_path, on_wait)?,
-            None => match try_lock_file(&lock_path)? {
-                Some(lock) => lock,
+        let lock = match lock {
+            Lock::Wait(on_wait) => Some(lock_file(&lock_path, on_wait)?),
+            Lock::Try => match try_lock_file(&lock_path)? {
+                Some(lock) => Some(lock),
                 None => return Ok(None),
             },
+            Lock::None => None,
         };
         // Another command may have run while this one waited for the lock.
         let op_id = read_op_head(&repo_dir, &root)?;
@@ -198,8 +215,10 @@ impl Repo {
         check_workspace_identity(&view, &workspace, &root, &repo_dir)?;
 
         // Cleanup is best effort: a leftover file must never stop a command.
-        let _ = store.remove_stray_files();
-        let _ = remove_checkout_leftovers(&workspace_dir);
+        if lock.is_some() {
+            let _ = store.remove_stray_files();
+            let _ = remove_checkout_leftovers(&workspace_dir);
+        }
         let main_root = repo_dir.parent().unwrap_or(&root).to_owned();
         let config = config::load(&main_root, global_config)?;
 
@@ -222,7 +241,7 @@ impl Repo {
     /// command using it to finish.
     pub fn open_other(&self, name: &str) -> Result<Repo> {
         let root = self.other_root(name)?;
-        let other = Self::open_at(&root, self.global_config.as_deref(), Some(&mut || {}))?
+        let other = Self::open_at(&root, self.global_config.as_deref(), Lock::Wait(&mut || {}))?
             .expect("opening waits for the lock");
         self.check_same_repo(&other, name)?;
         Ok(other)
@@ -232,7 +251,7 @@ impl Repo {
     /// if a command is using it.
     pub fn try_open_other(&self, name: &str) -> Result<Option<Repo>> {
         let root = self.other_root(name)?;
-        let other = Self::open_at(&root, self.global_config.as_deref(), None)?;
+        let other = Self::open_at(&root, self.global_config.as_deref(), Lock::Try)?;
         if let Some(other) = &other {
             self.check_same_repo(other, name)?;
         }
@@ -680,7 +699,7 @@ mod tests {
         // exec, it shares this process's open files, and so briefly holds the
         // lock too. Retry to ride out that window.
         let opened = (0..50).any(|_| {
-            let free = Repo::open_at(&root, None, None).unwrap().is_some();
+            let free = Repo::open_at(&root, None, Lock::Try).unwrap().is_some();
             if !free {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -757,7 +776,7 @@ mod tests {
             op_id: first.op_id,
             operation: first.operation.clone(),
             view: first.view.clone(),
-            _workspace_lock: File::open(&workspace_dir).unwrap(),
+            _workspace_lock: None,
         };
 
         let a = ObjectId::from_bytes([1; 32]);
