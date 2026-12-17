@@ -328,13 +328,23 @@ rebase", since its own changes are unchanged but what they build on isn't.
 
 ### Trust settings
 
-A person can tell butter to treat an agent's work as trusted. Trusted work
-skips the review requirement.
+A person can tell butter to treat an agent's work as trusted, so it skips
+the review requirement. `butter trust add "Docs bot"` signs a grant with the
+person's review key, in its own signature namespace so a review can never
+pass for a grant, and stores it in `~/.butter/trust`. A grant applies in
+every repository. `butter trust list` shows grants, and `butter trust
+remove` deletes them.
 
-Trust settings live in the global config or in `.butter.override.toml`.
-Anyone can read them. Butter ignores a trust setting unless a signature from
-the user's review key covers the file, so an agent that edits the file cannot
-grant itself trust.
+A grant counts only if a trusted reviewer signed it, like a review. A
+commit whose edits were all made by trusted agents shows as "trusted: Docs
+bot" in `butter log`, never as reviewed. Agent names come from timeline
+events, which any program running as the user can record, so a grant
+waives review for work under that name rather than proving who did it.
+
+Grants don't expire. Revoking one deletes its file, so an agent that kept a
+copy and puts it back is trusted again until the grant is revoked again.
+Once sync exists, the host can keep revocations where agents can't undo
+them.
 
 ### Secret scanning and redaction
 

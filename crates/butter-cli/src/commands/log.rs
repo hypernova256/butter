@@ -3,6 +3,8 @@ use std::io::Write;
 use anyhow::Result;
 use butter_core::review;
 use butter_core::revision::visible_commits;
+use butter_core::{Repo, timeline, trust};
+use butter_store::Commit;
 use butter_store::ObjectId;
 
 use crate::ui;
@@ -15,11 +17,26 @@ pub struct Args {
     limit: Option<usize>,
 }
 
+/// The trusted agents who made every edit in `commit`, if they all are.
+fn trusted_agents(
+    repo: &Repo,
+    commit: &Commit,
+    grants: &[trust::TrustedGrant],
+) -> Result<Option<Vec<String>>> {
+    if grants.is_empty() {
+        return Ok(None);
+    }
+    let events = timeline::events(repo, &commit.change_id)?;
+    Ok(trust::trusted_agents(&events, grants)
+        .map(|agents| agents.iter().map(|agent| ui::printable(agent)).collect()))
+}
+
 pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     let repo = ui::open_repo(global)?;
     let working_copy = repo.working_copy_commit_id()?;
     let commits = visible_commits(&repo)?;
     let limit = args.limit.unwrap_or(usize::MAX);
+    let grants = trust::grants(&repo, &trust::default_dir()?)?;
     let mut out = ui::stdout();
 
     for (id, commit) in commits.iter().take(limit) {
@@ -47,10 +64,12 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
                 reviewers.push(name);
             }
         }
-        let reviewed = if reviewers.is_empty() {
-            String::new()
-        } else {
+        let reviewed = if !reviewers.is_empty() {
             format!(" (reviewed by {})", reviewers.join(", "))
+        } else if let Some(agents) = trusted_agents(&repo, commit, &grants)? {
+            format!(" (trusted: {})", agents.join(", "))
+        } else {
+            String::new()
         };
         writeln!(out, "│  {empty}{}{reviewed}", ui::title(commit))?;
     }

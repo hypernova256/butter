@@ -11,6 +11,7 @@ repository.workspace = true
 blake3.workspace = true
 butter-scan.workspace = true
 butter-store.workspace = true
+getrandom.workspace = true
 ed25519-dalek = { workspace = true, optional = true }
 ignore.workspace = true
 jiff.workspace = true

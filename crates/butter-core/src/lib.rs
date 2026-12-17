@@ -10,6 +10,7 @@ pub mod revision;
 pub mod rewrite;
 pub mod timeline;
 pub mod tree;
+pub mod trust;
 pub mod verify;
 pub mod working_copy;
 pub mod workspace;

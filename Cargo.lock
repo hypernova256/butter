@@ -250,6 +250,7 @@ dependencies = [
  "butter-scan",
  "butter-store",
  "ed25519-dalek",
+ "getrandom",
  "ignore",
  "jiff",
  "rayon",
