@@ -20,9 +20,8 @@ what they produced.
    until a person reviews it.
 4. Review is part of the system. Only a person can mark work as reviewed, and
    butter can prove it.
-5. Sync, once it exists, uses an open spec over HTTPS. toasty.sh will be the
-   reference host, and any other host can implement it. Butter does not
-   include a sync engine yet.
+5. Butter pushes to and fetches from hosts using an open spec over HTTPS.
+   toasty.sh will be the reference host, and any other host can implement it.
 6. A separate tool can convert butter history to Git, so repositories can
    sync with hosts such as GitHub and GitLab.
 
@@ -324,11 +323,11 @@ pushed timelines as a second check.
 Butter never sends a finding to an outside service to check whether it is a
 live credential.
 
-## Sync protocol (future)
+## Sync protocol
 
-Butter does not include a sync engine yet. This section records how sync will
-work once it exists, so the local design leaves room for it. Sections that
-mention pushing describe behavior after sync exists.
+Sync is milestone 5, built in this repository after review, so secret
+scanning and redaction exist before anything leaves the machine. Until then,
+sections that mention pushing describe behavior once sync exists.
 
 The protocol is a spec independent of any one host. All traffic uses HTTPS.
 The spec covers:
@@ -447,8 +446,9 @@ fixed before sync brings in other people's trees.
    filesystem watcher moves to after review.
 4. **Review.** Signed attestations, trust settings, secret scanning, and
    redaction.
-
-Sync comes after these, as a separate engine.
+5. **Sync.** Pushing to and fetching from butter hosts such as toasty.sh over
+   the HTTPS protocol, with timelines fetched on demand. Converting to and
+   from Git remains a separate tool.
 
 ## Open questions
 
