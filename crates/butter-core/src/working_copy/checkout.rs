@@ -168,6 +168,7 @@ fn write_file(
         ctime_ns: ctime_ns(&stat),
         inode: inode(&stat),
         id: entry.id,
+        linked: stat.st_nlink > 1,
     };
     Ok((path.to_vec(), state))
 }

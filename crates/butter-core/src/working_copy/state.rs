@@ -22,9 +22,11 @@ use std::path::{Path, PathBuf};
 
 use butter_store::durable::{random_name, write_atomic};
 use butter_store::encoding::{DecodeError, Reader, Writer};
+use butter_store::object::validate_name;
 use butter_store::{EntryKind, ObjectId};
 
 use crate::error::{Error, Result, io_error};
+use crate::tree::MAX_PATH_LEN;
 
 const FORMAT_VERSION: u8 = 3;
 
@@ -40,9 +42,10 @@ const FORMAT_VERSION_WITHOUT_CTIME: u8 = 1;
 /// How many changed entries `state` holds before a save writes a new base.
 const MAX_CHANGES: usize = 4096;
 
-/// What a base file starts with.
-const BASE_MAGIC: &[u8; 8] = b"BTRWCB01";
-const BASE_HEADER_LEN: u64 = 24;
+/// What a base file starts with: this, the entry count, the paths' length,
+/// and a BLAKE3 hash of the rest, which loading the whole base checks.
+const BASE_MAGIC: &[u8; 8] = b"BTRWCB02";
+const BASE_HEADER_LEN: u64 = 56;
 const BASE_ENTRY_LEN: u64 = 80;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +59,9 @@ pub struct FileState {
     pub ctime_ns: i64,
     pub inode: u64,
     pub id: ObjectId,
+    /// Whether the file had other names, as hard links, when it was
+    /// recorded. Removing it then means checking those names too.
+    pub linked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,18 +113,69 @@ fn write_file_state(w: &mut Writer, file: &FileState) {
     w.i64(file.ctime_ns);
     w.u64(file.inode);
     w.object_id(&file.id);
+    w.u8(u8::from(file.linked));
 }
 
-fn read_file_state(r: &mut Reader, has_ctime: bool) -> std::result::Result<FileState, DecodeError> {
+/// Reads a file's state. Versions before 3 didn't record links, so their
+/// files count as linked until a scan looks at them.
+fn read_file_state(r: &mut Reader, version: u8) -> std::result::Result<FileState, DecodeError> {
     let kind = EntryKind::from_tag(r.u8()?).ok_or_else(|| DecodeError::new("unknown file kind"))?;
     Ok(FileState {
         kind,
         size: r.u64()?,
         mtime_ns: r.i64()?,
-        ctime_ns: if has_ctime { r.i64()? } else { 0 },
+        ctime_ns: if version >= FORMAT_VERSION_WHOLE {
+            r.i64()?
+        } else {
+            0
+        },
         inode: r.u64()?,
         id: r.object_id()?,
+        linked: if version >= FORMAT_VERSION {
+            r.u8()? != 0
+        } else {
+            true
+        },
     })
+}
+
+/// Whether `path` is one a working copy can track: `/`-separated names
+/// butter can store, none reserved, within the length limit. Paths from a
+/// damaged or planted state must not reach outside the working copy.
+fn is_valid_path(path: &[u8]) -> bool {
+    path.len() <= MAX_PATH_LEN
+        && path
+            .split(|&byte| byte == b'/')
+            .all(|name| validate_name(name).is_ok())
+}
+
+/// Reads a regular file whole, never through a symlink and never blocking
+/// on something that isn't a file, such as a FIFO planted in its place.
+fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = open_regular(path)?;
+    let len = file.metadata()?.len();
+    let mut data = Vec::new();
+    data.try_reserve_exact(usize::try_from(len).map_err(io::Error::other)?)
+        .map_err(io::Error::other)?;
+    file.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// Opens a regular file for reading, never through a symlink and never
+/// blocking.
+fn open_regular(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let file = File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("it isn't a regular file"));
+    }
+    Ok(file)
 }
 
 /// Whether `name` could be a base file's name, so a damaged `state` can't
@@ -172,9 +229,12 @@ fn decode_saved(data: &[u8]) -> std::result::Result<Saved, DecodeError> {
             let mut changes = BTreeMap::new();
             for _ in 0..count {
                 let path = r.bytes()?.to_vec();
+                if !is_valid_path(&path) {
+                    return Err(DecodeError::new("an invalid path"));
+                }
                 let change = match r.u8()? {
                     0 => None,
-                    1 => Some(read_file_state(&mut r, true)?),
+                    1 => Some(read_file_state(&mut r, version)?),
                     _ => return Err(DecodeError::new("a bad change marker")),
                 };
                 changes.insert(path, change);
@@ -188,12 +248,14 @@ fn decode_saved(data: &[u8]) -> std::result::Result<Saved, DecodeError> {
             })
         }
         FORMAT_VERSION_WHOLE | FORMAT_VERSION_WITHOUT_CTIME => {
-            let has_ctime = version == FORMAT_VERSION_WHOLE;
             let count = r.length()?;
             let mut files = BTreeMap::new();
             for _ in 0..count {
                 let path = r.bytes()?.to_vec();
-                files.insert(path, read_file_state(&mut r, has_ctime)?);
+                if !is_valid_path(&path) {
+                    return Err(DecodeError::new("an invalid path"));
+                }
+                files.insert(path, read_file_state(&mut r, version)?);
             }
             Saved::Whole(State {
                 commit_id,
@@ -214,7 +276,7 @@ fn decode_saved(data: &[u8]) -> std::result::Result<Saved, DecodeError> {
 
 fn load_saved(workspace_dir: &Path) -> Result<Saved> {
     let path = state_path(workspace_dir);
-    let data = fs::read(&path).map_err(io_error(format!("reading {}", path.display())))?;
+    let data = read_regular(&path).map_err(io_error(format!("reading {}", path.display())))?;
     decode_saved(&data).map_err(|err| damaged(&path, err))
 }
 
@@ -229,7 +291,7 @@ struct Base {
 impl Base {
     fn open(workspace_dir: &Path, name: &str) -> Result<Base> {
         let path = state_dir(workspace_dir).join(name);
-        let file = File::open(&path).map_err(io_error(format!("reading {}", path.display())))?;
+        let file = open_regular(&path).map_err(io_error(format!("reading {}", path.display())))?;
         let mut header = [0u8; BASE_HEADER_LEN as usize];
         file.read_exact_at(&mut header, 0)
             .map_err(|err| damaged(&path, err))?;
@@ -244,7 +306,10 @@ impl Base {
             .checked_mul(BASE_ENTRY_LEN)
             .and_then(|table| table.checked_add(BASE_HEADER_LEN))
             .and_then(|end| end.checked_add(paths_len));
-        if &header[..8] != BASE_MAGIC || expected != Some(len) {
+        let paths_fit = count
+            .checked_mul(MAX_PATH_LEN as u64)
+            .is_some_and(|most| paths_len <= most);
+        if &header[..8] != BASE_MAGIC || expected != Some(len) || !paths_fit {
             return Err(damaged(&path, "its header doesn't match its size"));
         }
         Ok(Base {
@@ -262,7 +327,7 @@ impl Base {
         for (path, file) in files {
             table.extend_from_slice(&(paths.len() as u64).to_le_bytes());
             table.extend_from_slice(&(path.len() as u32).to_le_bytes());
-            table.extend_from_slice(&[file.kind.tag(), 0, 0, 0]);
+            table.extend_from_slice(&[file.kind.tag(), u8::from(file.linked), 0, 0]);
             table.extend_from_slice(&file.size.to_le_bytes());
             table.extend_from_slice(&file.mtime_ns.to_le_bytes());
             table.extend_from_slice(&file.ctime_ns.to_le_bytes());
@@ -270,10 +335,14 @@ impl Base {
             table.extend_from_slice(file.id.as_bytes());
             paths.extend_from_slice(path);
         }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&table);
+        hasher.update(&paths);
         let mut data = Vec::with_capacity(BASE_HEADER_LEN as usize + table.len() + paths.len());
         data.extend_from_slice(BASE_MAGIC);
         data.extend_from_slice(&(files.len() as u64).to_le_bytes());
         data.extend_from_slice(&(paths.len() as u64).to_le_bytes());
+        data.extend_from_slice(hasher.finalize().as_bytes());
         data.extend_from_slice(&table);
         data.extend_from_slice(&paths);
         let path = state_dir(workspace_dir).join(&name);
@@ -296,9 +365,10 @@ impl Base {
         let u64_at = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().expect("8 bytes"));
         let offset = u64_at(0);
         let len = u64::from(u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes")));
-        if offset
-            .checked_add(len)
-            .is_none_or(|end| end > self.paths_len)
+        if len > MAX_PATH_LEN as u64
+            || offset
+                .checked_add(len)
+                .is_none_or(|end| end > self.paths_len)
         {
             return Err(damaged(&self.path, "an entry's path is out of range"));
         }
@@ -315,6 +385,9 @@ impl Base {
                 path
             }
         };
+        if !is_valid_path(&path) {
+            return Err(damaged(&self.path, "an entry's path is invalid"));
+        }
         let file = FileState {
             kind,
             size: u64_at(16),
@@ -322,6 +395,7 @@ impl Base {
             ctime_ns: u64_at(32) as i64,
             inode: u64_at(40),
             id: ObjectId::from_bytes(raw[48..80].try_into().expect("32 bytes")),
+            linked: raw[13] & 1 != 0,
         };
         Ok((path, file))
     }
@@ -340,13 +414,47 @@ impl Base {
         Ok(low)
     }
 
-    /// Every entry, read whole. Checks they're sorted with no duplicates.
+    /// The entries whose inode is in `inodes`. Reads the whole table, but
+    /// decodes only those.
+    fn with_inodes(&self, inodes: &HashSet<u64>) -> Result<Vec<(Vec<u8>, FileState)>> {
+        let table_len = self.count * BASE_ENTRY_LEN;
+        let mut table = Vec::new();
+        usize::try_from(table_len)
+            .ok()
+            .and_then(|len| table.try_reserve_exact(len).ok())
+            .ok_or_else(|| damaged(&self.path, "it's too large to read"))?;
+        table.resize(table_len as usize, 0);
+        self.file
+            .read_exact_at(&mut table, BASE_HEADER_LEN)
+            .map_err(|err| damaged(&self.path, err))?;
+        let (entries, _) = table.as_chunks::<{ BASE_ENTRY_LEN as usize }>();
+        entries
+            .iter()
+            .filter(|raw| {
+                inodes.contains(&u64::from_le_bytes(
+                    raw[40..48].try_into().expect("8 bytes"),
+                ))
+            })
+            .map(|raw| self.decode_entry(raw, None))
+            .collect()
+    }
+
+    /// Every entry, read whole. Checks the base matches its hash, and the
+    /// entries are sorted with no duplicates.
     fn all(&self) -> Result<Vec<(Vec<u8>, FileState)>> {
         let len = BASE_HEADER_LEN + self.count * BASE_ENTRY_LEN + self.paths_len;
-        let mut data = vec![0; len as usize];
+        let mut data = Vec::new();
+        usize::try_from(len)
+            .ok()
+            .and_then(|len| data.try_reserve_exact(len).ok())
+            .ok_or_else(|| damaged(&self.path, "it's too large to read"))?;
+        data.resize(len as usize, 0);
         self.file
             .read_exact_at(&mut data, 0)
             .map_err(|err| damaged(&self.path, err))?;
+        if blake3::hash(&data[BASE_HEADER_LEN as usize..]).as_bytes()[..] != data[24..56] {
+            return Err(damaged(&self.path, "its contents don't match its hash"));
+        }
         let table_end = (BASE_HEADER_LEN + self.count * BASE_ENTRY_LEN) as usize;
         if data.len() < table_end {
             return Err(damaged(&self.path, "it's shorter than its table"));
@@ -579,13 +687,16 @@ impl StateIndex {
                 index += 1;
             }
         }
-        for (changed, change) in &self.changes {
-            if changed.as_slice() == path || changed.starts_with(&prefix) {
-                match change {
-                    Some(file) => found.insert(changed.clone(), file.clone()),
-                    None => found.remove(changed),
-                };
-            }
+        let below = self
+            .changes
+            .range(prefix.clone()..)
+            .take_while(|(changed, _)| changed.starts_with(&prefix));
+        let at = self.changes.get_key_value(path);
+        for (changed, change) in at.into_iter().chain(below) {
+            match change {
+                Some(file) => found.insert(changed.clone(), file.clone()),
+                None => found.remove(changed),
+            };
         }
         Ok(found)
     }
@@ -605,11 +716,9 @@ impl StateIndex {
     pub fn with_inodes(&self, inodes: &HashSet<u64>) -> Result<BTreeMap<Vec<u8>, FileState>> {
         let mut found: BTreeMap<Vec<u8>, FileState> = match &self.base {
             Some(base) => base
-                .all()?
+                .with_inodes(inodes)?
                 .into_iter()
-                .filter(|(path, file)| {
-                    inodes.contains(&file.inode) && !self.changes.contains_key(path)
-                })
+                .filter(|(path, _)| !self.changes.contains_key(path))
                 .collect(),
             None => BTreeMap::new(),
         };
@@ -713,6 +822,7 @@ mod tests {
                 ctime_ns: 7,
                 inode: 9,
                 id: ObjectId::from_bytes([3; 32]),
+                linked: false,
             },
         );
         state.save(dir.path()).unwrap();
@@ -748,6 +858,7 @@ mod tests {
             ctime_ns: 3,
             inode,
             id: ObjectId::from_bytes([id; 32]),
+            linked: false,
         }
     }
 
@@ -845,11 +956,21 @@ mod tests {
         whole.i64(0);
         whole.length(1);
         whole.bytes(b"a");
-        write_file_state(&mut whole, &file(0, 0));
+        let old = file(0, 0);
+        whole.u8(old.kind.tag());
+        whole.u64(old.size);
+        whole.i64(old.mtime_ns);
+        whole.i64(old.ctime_ns);
+        whole.u64(old.inode);
+        whole.object_id(&old.id);
         fs::create_dir(state_dir(dir.path())).unwrap();
         fs::write(state_path(dir.path()), whole.into_bytes()).unwrap();
         assert!(StateIndex::open(dir.path()).unwrap().is_none());
-        assert_eq!(State::load(dir.path()).unwrap(), state_with(&["a"]));
+        // Version 2 didn't record links, so files count as linked until a
+        // scan looks.
+        let mut expected = state_with(&["a"]);
+        expected.files.get_mut(b"a".as_slice()).unwrap().linked = true;
+        assert_eq!(State::load(dir.path()).unwrap(), expected);
     }
 
     #[test]
@@ -874,5 +995,91 @@ mod tests {
             StateIndex::open(dir.path()),
             Err(Error::Damaged(_))
         ));
+    }
+
+    /// The only base file, and its bytes.
+    fn base_of(dir: &Path) -> (PathBuf, Vec<u8>) {
+        let base = fs::read_dir(state_dir(dir))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("base-")
+            })
+            .unwrap();
+        let data = fs::read(&base).unwrap();
+        (base, data)
+    }
+
+    #[test]
+    fn a_base_that_doesnt_match_its_hash_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        state_with(&["a", "b"]).save(dir.path()).unwrap();
+        let (base, mut data) = base_of(dir.path());
+        // A size in the second entry, which lookups don't check.
+        let at = (BASE_HEADER_LEN + BASE_ENTRY_LEN + 16) as usize;
+        data[at] ^= 1;
+        fs::write(&base, data).unwrap();
+        assert!(matches!(State::load(dir.path()), Err(Error::Damaged(_))));
+    }
+
+    #[test]
+    fn a_base_with_a_path_outside_the_working_copy_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        state_with(&["a/b"]).save(dir.path()).unwrap();
+        let (base, mut data) = base_of(dir.path());
+        let paths = (BASE_HEADER_LEN + BASE_ENTRY_LEN) as usize;
+        data[paths..paths + 3].copy_from_slice(b"../");
+        let hash = blake3::hash(&data[BASE_HEADER_LEN as usize..]);
+        data[24..56].copy_from_slice(hash.as_bytes());
+        fs::write(&base, data).unwrap();
+        assert!(matches!(State::load(dir.path()), Err(Error::Damaged(_))));
+        let index = StateIndex::open(dir.path()).unwrap().unwrap();
+        assert!(matches!(index.get(b"x"), Err(Error::Damaged(_))));
+    }
+
+    #[test]
+    fn a_base_claiming_huge_paths_is_damaged_without_reading_them() {
+        let dir = tempfile::tempdir().unwrap();
+        state_with(&["a"]).save(dir.path()).unwrap();
+        let (base, mut data) = base_of(dir.path());
+        let huge: u64 = 1 << 42;
+        data[16..24].copy_from_slice(&huge.to_le_bytes());
+        fs::write(&base, &data).unwrap();
+        // Sized to match, without using the space.
+        let len = BASE_HEADER_LEN + BASE_ENTRY_LEN + huge;
+        File::options()
+            .write(true)
+            .open(&base)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        assert!(matches!(
+            StateIndex::open(dir.path()),
+            Err(Error::Damaged(_))
+        ));
+        assert!(matches!(State::load(dir.path()), Err(Error::Damaged(_))));
+    }
+
+    #[test]
+    fn a_state_that_isnt_a_regular_file_fails_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        state_with(&["a"]).save(dir.path()).unwrap();
+        let path = state_path(dir.path());
+        fs::remove_file(&path).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert!(State::load(dir.path()).is_err());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+        assert!(State::load(dir.path()).is_err());
     }
 }

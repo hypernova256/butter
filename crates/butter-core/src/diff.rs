@@ -185,6 +185,7 @@ mod tests {
                     ctime_ns: 0,
                     inode: 0,
                     id: store.write_blob(contents.as_bytes()).unwrap(),
+                    linked: false,
                 };
                 (path.as_bytes().to_vec(), state)
             })

@@ -192,6 +192,7 @@ fn checkout_refuses_to_write_through_symlinks() {
         ctime_ns: 0,
         inode: 0,
         id: blob,
+        linked: false,
     };
     let tree = write_tree(repo.store(), &BTreeMap::from([(b"d/file".to_vec(), file)])).unwrap();
     symlink(&outside, root.join("d")).unwrap();
@@ -327,6 +328,7 @@ fn tree_of(repo: &Repo, entries: &[(&str, EntryKind, &str)]) -> butter_store::Ob
                 ctime_ns: 0,
                 inode: 0,
                 id: repo.store().write_blob(contents.as_bytes()).unwrap(),
+                linked: false,
             };
             (path.as_bytes().to_vec(), state)
         })

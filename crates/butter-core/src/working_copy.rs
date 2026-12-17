@@ -90,13 +90,18 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
         (Some(_), Some((_, full_scan))) => *full_scan,
         _ => now,
     };
-    let snapshot = match changed.and_then(scan::Scope::new) {
-        Some(scope) => match watched_index(repo)? {
-            Some(index) => snapshot_watched(repo, recording, index, scope)?,
-            None => snapshot_scanning(repo, recording)?,
-        },
-        None => snapshot_scanning(repo, recording)?,
+    let index = match changed.and_then(scan::Scope::new) {
+        Some(scope) => watched_index(repo)?.map(|index| (index, scope)),
+        None => None,
     };
+    let scanned_all = index.is_none();
+    let snapshot = match index {
+        Some((index, scope)) => snapshot_watched(repo, recording, index, scope)?,
+        // With a watcher, a full scan also rebuilds the tree from the
+        // files, in case partial updates ever let them drift apart.
+        None => snapshot_scanning(repo, recording, watched)?,
+    };
+    let full_scan = if scanned_all { now } else { full_scan };
     // Saved after the state, so a crash between leaves an older token,
     // whose answer lists more than needed, never less.
     save_watch_token(repo.workspace_dir(), token.as_ref(), full_scan);
@@ -127,7 +132,14 @@ fn snapshot_watched(
     index: StateIndex,
     scope: scan::Scope,
 ) -> Result<Snapshot> {
-    let changes = scan::scan_scope(repo.store(), repo.root(), &index, scope)?;
+    // Past a few hundred paths, reading the state whole is faster than
+    // looking each one up.
+    let changes = if scope.len() > MANY_PATHS {
+        let whole = State::load(repo.workspace_dir())?;
+        scan::scan_scope(repo.store(), repo.root(), &whole, scope)?
+    } else {
+        scan::scan_scope(repo.store(), repo.root(), &index, scope)?
+    };
     let commit_id = index.commit_id;
     let (operation, new_commit_id, events) =
         record_tree(repo, commit_id, changes.tree_id, recording)?;
@@ -148,8 +160,11 @@ fn snapshot_watched(
     })
 }
 
-/// Snapshots by scanning every file.
-fn snapshot_scanning(repo: &mut Repo, recording: Recording) -> Result<Snapshot> {
+/// How many changed paths a watched snapshot looks up one by one.
+const MANY_PATHS: usize = 256;
+
+/// Snapshots by scanning every file. `rebuild` rebuilds the tree from them.
+fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Result<Snapshot> {
     if let Some(journal) = Journal::load(repo.workspace_dir())? {
         // The files are partway between two trees. Finish moving them, so
         // the half-updated files are never recorded as edits.
@@ -158,7 +173,7 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
     let state = State::load(repo.workspace_dir())?;
     let previous_commit = state.commit_id;
     let previous_tree = state.tree_id;
-    let scan = scan::scan(repo.store(), repo.root(), state)?;
+    let scan = scan::scan(repo.store(), repo.root(), state, rebuild)?;
 
     let commit_id = repo.working_copy_commit_id()?;
     if previous_commit != commit_id && scan.tree_id == previous_tree {

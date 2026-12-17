@@ -96,6 +96,11 @@ impl Scope {
         Some(scope)
     }
 
+    /// How many paths changed.
+    pub fn len(&self) -> usize {
+        self.changed.len()
+    }
+
     /// Whether `path` changed, or is under a path that did.
     fn covers(&self, path: &[u8]) -> bool {
         if self.changed.contains(path) {
@@ -123,7 +128,9 @@ impl Scope {
 ///
 /// Only changed files are read, and the trees are only rebuilt if something
 /// changed, so a scan of an unchanged working copy costs one `lstat` per file.
-pub fn scan(store: &Store, root: &Path, previous: State) -> Result<Scan> {
+/// `rebuild` rebuilds them anyway, from every file, in case the saved tree
+/// drifted from the saved files.
+pub fn scan(store: &Store, root: &Path, previous: State, rebuild: bool) -> Result<Scan> {
     let time_ns = now_ns();
     let (mut found, mut skipped) = walk(root, None)?;
 
@@ -145,11 +152,9 @@ pub fn scan(store: &Store, root: &Path, previous: State) -> Result<Scan> {
     leave_out_large(root, &mut found, &mut skipped);
 
     let racy_after = previous.snapshot_time_ns.saturating_sub(RACY_WINDOW_NS);
-    let candidates: Vec<Found> = found
-        .into_iter()
-        .filter(|file| !is_unchanged(previous.files.get(&file.path), file, racy_after))
-        .collect();
-    let updates = store_files(store, root, candidates)?;
+    let (candidates, relinked) = to_read(found, &previous.files, racy_after);
+    let mut updates = store_files(store, root, candidates)?;
+    updates.extend(relinked);
 
     let changed = !updates.is_empty() || !removed.is_empty();
     let mut tree_changed = !removed.is_empty();
@@ -172,16 +177,17 @@ pub fn scan(store: &Store, root: &Path, previous: State) -> Result<Scan> {
         }
     }
 
-    let tree_id = if tree_changed {
+    let tree_id = if tree_changed || rebuild {
         write_tree(store, &files)?
     } else {
         previous.tree_id
     };
     Ok(Scan {
+        // A rebuilt tree that differs corrects the saved one.
+        changed: changed || tree_id != previous.tree_id,
         tree_id,
         files,
         time_ns,
-        changed,
         skipped,
     })
 }
@@ -239,6 +245,7 @@ pub fn scan_scope(
         removed
             .iter()
             .filter_map(|path| known.get(path))
+            .filter(|file| file.linked)
             .map(|file| file.inode),
     );
     for path in &scope.changed {
@@ -268,15 +275,15 @@ pub fn scan_scope(
     leave_out_large(root, &mut found, &mut skipped);
 
     let racy_after = previous.snapshot_time_ns().saturating_sub(RACY_WINDOW_NS);
-    let candidates: Vec<Found> = found
-        .into_iter()
-        .filter(|file| !is_unchanged(known.get(&file.path), file, racy_after))
-        .collect();
+    let (candidates, relinked) = to_read(found, &known, racy_after);
     let mut files: BTreeMap<Vec<u8>, Option<FileState>> = BTreeMap::new();
     for path in removed {
         files.insert(path, None);
     }
-    for (path, update) in store_files(store, root, candidates)? {
+    for (path, update) in store_files(store, root, candidates)?
+        .into_iter()
+        .chain(relinked)
+    {
         if update.is_some() || known.contains_key(&path) {
             files.insert(path, update);
         }
@@ -337,17 +344,43 @@ fn is_unchanged(known: Option<&FileState>, file: &Found, racy_after: i64) -> boo
     })
 }
 
+/// A file's new state, or `None` once it's gone.
+type Update = (Vec<u8>, Option<FileState>);
+
+/// Splits `found` into the files to read again, and updated entries for
+/// files that didn't change but whose hard links did, which needn't be
+/// read.
+fn to_read(
+    found: Vec<Found>,
+    known: &BTreeMap<Vec<u8>, FileState>,
+    racy_after: i64,
+) -> (Vec<Found>, Vec<Update>) {
+    let mut candidates = Vec::new();
+    let mut relinked = Vec::new();
+    for file in found {
+        match known.get(&file.path) {
+            Some(known) if is_unchanged(Some(known), &file, racy_after) => {
+                if known.linked != (file.links > 1) {
+                    let state = FileState {
+                        linked: file.links > 1,
+                        ..known.clone()
+                    };
+                    relinked.push((file.path, Some(state)));
+                }
+            }
+            _ => candidates.push(file),
+        }
+    }
+    (candidates, relinked)
+}
+
 /// Fewer files than this are read on one thread; starting a thread pool
 /// costs more than it saves.
 const PARALLEL_FROM: usize = 64;
 
 /// Stores the contents of `files`. Returns each one's new state, or `None`
 /// for one deleted since the walk found it.
-fn store_files(
-    store: &Store,
-    root: &Path,
-    files: Vec<Found>,
-) -> Result<Vec<(Vec<u8>, Option<FileState>)>> {
+fn store_files(store: &Store, root: &Path, files: Vec<Found>) -> Result<Vec<Update>> {
     let store_one = |file: Found| {
         let full_path = root.join(OsStr::from_bytes(&file.path));
         let Some(id) = store_contents(store, &full_path, file.kind)? else {
@@ -360,6 +393,7 @@ fn store_files(
             ctime_ns: file.ctime_ns,
             inode: file.inode,
             id,
+            linked: file.links > 1,
         };
         Ok((file.path, Some(state)))
     };
@@ -554,11 +588,16 @@ fn walk(root: &Path, scope: Option<Arc<Scope>>) -> Result<(Vec<Found>, Vec<Skipp
             false
         });
 
-    // A few changed paths are walked on this thread: starting the parallel
-    // walker's threads costs more than the walk.
-    let few = scope
-        .as_ref()
-        .is_some_and(|scope| scope.changed.len() < PARALLEL_FROM);
+    // A few changed files are walked on this thread: starting the parallel
+    // walker's threads costs more than the walk. A changed directory, such
+    // as one renamed, can hold any number.
+    let few = scope.as_ref().is_some_and(|scope| {
+        scope.changed.len() < PARALLEL_FROM
+            && scope.changed.iter().all(|path| {
+                !fs::symlink_metadata(root.join(OsStr::from_bytes(path)))
+                    .is_ok_and(|metadata| metadata.is_dir())
+            })
+    });
     if few {
         let mut collector = Collector {
             root,
@@ -836,7 +875,7 @@ mod tests {
 
     /// The state a full scan from `previous` leaves.
     fn rescan(repo: &Repo, previous: State) -> State {
-        let scan = scan(repo.store(), repo.root(), previous).unwrap();
+        let scan = scan(repo.store(), repo.root(), previous, false).unwrap();
         State {
             commit_id: ObjectId::ROOT,
             tree_id: scan.tree_id,
@@ -897,7 +936,7 @@ mod tests {
         symlink("keep.txt", root.join("link")).unwrap();
         write(root, "tracked/ignored.log", "tracked, and edited");
 
-        let full = scan(repo.store(), root, previous.clone()).unwrap();
+        let full = scan(repo.store(), root, previous.clone(), false).unwrap();
         let partial = partial_scan(
             repo.store(),
             root,
@@ -1018,6 +1057,7 @@ mod tests {
             ctime_ns: 0,
             inode: 0,
             id: blob(text),
+            linked: false,
         };
         let mut files: BTreeMap<Vec<u8>, FileState> = [
             ("a", Plain, "a"),

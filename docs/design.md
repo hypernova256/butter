@@ -565,8 +565,9 @@ Draft budgets, on a warm cache:
 
 Without a filesystem watcher, a snapshot has to `lstat` every file:
 `butter status` with no changes takes about 55 ms on 100,000 files (ext4,
-NVMe, 32 cores). With the watcher it takes about 3 ms, and about 9 ms when
-a file changed since the last command, which also records an operation.
+NVMe, 32 cores). With the watcher it takes about 3 ms, and 8 to 9 ms when
+a file was edited, created, deleted, or renamed since the last command,
+which also records an operation.
 
 That needs the working-copy state, which records each tracked file's
 metadata, to be read only where something changed. It's kept as a base, a
@@ -574,7 +575,10 @@ sorted table of fixed-width entries that a lookup binary-searches with a few
 reads, and a small file holding the commit, the tree, and the entries
 changed since the base. A watched snapshot reads the entries under the
 changed paths, rewrites only the trees on the way to them, and saves only
-the small file. After 4,096 changed entries, a save writes a new base.
+the small file. After 4,096 changed entries, a save writes a new base. The
+base carries a hash of its contents, checked whenever it's read whole, and
+a full scan with a watcher rebuilds the tree from every file, in case
+partial updates ever drift from them.
 
 Creating a workspace doesn't use copy-on-write clones yet. It writes every
 file from the store and syncs it to disk, which takes about 1.8 seconds for
@@ -699,6 +703,12 @@ descendants, which nothing depends on, since sync uses bookmarks.
   recorded, so a missed edit is never overwritten.
 - The watcher inherits any open files the command that started it didn't
   mark close-on-exec.
+- An edit to a hard-linked file reads the whole table of the working-copy
+  state to find its other names, about 13 ms on 100,000 files.
+- If butter stops between recording a snapshot's commit and saving the
+  working-copy state, and the files are then changed back exactly, the next
+  command takes them for an unfinished checkout and redoes the edit. The
+  edited contents are still in the store.
 
 ## Milestones
 
