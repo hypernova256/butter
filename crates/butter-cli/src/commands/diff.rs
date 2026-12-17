@@ -1,0 +1,113 @@
+use std::io::{self, Write};
+
+use anyhow::Result;
+use butter_core::Repo;
+use butter_core::diff::{Change, diff_trees};
+use butter_core::revision::resolve;
+use butter_core::tree::FileEntry;
+use butter_store::EntryKind;
+use similar::TextDiff;
+
+use crate::ui;
+
+/// Show the changes a commit makes compared with its parent.
+#[derive(clap::Args)]
+pub struct Args {
+    /// The commit to show.
+    #[arg(short, long, default_value = "@")]
+    revision: String,
+
+    /// List the changed files instead of their contents.
+    #[arg(long)]
+    summary: bool,
+}
+
+/// Bytes scanned for a NUL to decide whether a file is binary, as Git does.
+const BINARY_CHECK_LEN: usize = 8000;
+
+pub fn run(args: Args) -> Result<()> {
+    let repo = ui::open_repo()?;
+    let id = resolve(&repo, &args.revision)?;
+    let commit = repo.read_commit(&id)?;
+    let parent_tree = match commit.parents.first() {
+        Some(parent) => repo.read_commit(parent)?.tree,
+        None => commit.tree,
+    };
+    let changes = diff_trees(repo.store(), &parent_tree, &commit.tree)?;
+
+    let mut out = io::stdout().lock();
+    for change in &changes {
+        let path = String::from_utf8_lossy(&change.path);
+        if args.summary {
+            writeln!(out, "{} {path}", change.status_letter())?;
+        } else {
+            write_file_diff(&mut out, &repo, change, &path)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_file_diff(out: &mut impl Write, repo: &Repo, change: &Change, path: &str) -> Result<()> {
+    let read = |entry: &Option<FileEntry>| -> Result<Vec<u8>> {
+        match entry {
+            Some(entry) => Ok(repo.store().read_blob(&entry.id)?),
+            None => Ok(Vec::new()),
+        }
+    };
+    let before = read(&change.before)?;
+    let after = read(&change.after)?;
+
+    writeln!(out, "diff {path}")?;
+    let kinds = (
+        change.before.map(|entry| entry.kind),
+        change.after.map(|entry| entry.kind),
+    );
+    match kinds {
+        (None, Some(kind)) => writeln!(out, "new {}", kind_name(kind))?,
+        (Some(kind), None) => writeln!(out, "deleted {}", kind_name(kind))?,
+        (Some(old), Some(new)) if old != new => {
+            writeln!(out, "changed from {} to {}", kind_name(old), kind_name(new))?;
+        }
+        _ => {}
+    }
+    if before == after {
+        return Ok(());
+    }
+
+    if is_binary(&before) || is_binary(&after) {
+        writeln!(out, "Binary file {path} differs")?;
+        return Ok(());
+    }
+    let before = String::from_utf8_lossy(&before);
+    let after = String::from_utf8_lossy(&after);
+    let old_name = match change.before {
+        Some(_) => format!("a/{path}"),
+        None => "/dev/null".to_owned(),
+    };
+    let new_name = match change.after {
+        Some(_) => format!("b/{path}"),
+        None => "/dev/null".to_owned(),
+    };
+    let diff = TextDiff::from_lines(before.as_ref(), after.as_ref());
+    write!(
+        out,
+        "{}",
+        diff.unified_diff()
+            .context_radius(3)
+            .header(&old_name, &new_name)
+    )?;
+    Ok(())
+}
+
+fn kind_name(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::File => "file",
+        EntryKind::Executable => "executable file",
+        EntryKind::Symlink => "symlink",
+        EntryKind::Tree => "directory",
+    }
+}
+
+fn is_binary(contents: &[u8]) -> bool {
+    contents[..contents.len().min(BINARY_CHECK_LEN)].contains(&0)
+}
