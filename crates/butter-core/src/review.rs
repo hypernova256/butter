@@ -386,6 +386,17 @@ pub(crate) fn verify_signature(
 #[serde(default)]
 struct SystemConfig {
     review: SystemReviewConfig,
+    secrets: SystemSecretsConfig,
+}
+
+/// Secret rules turned off, and allowlists, for every repository on the
+/// machine. Hiding findings is a standing unredaction, so when the system
+/// config exists, only it can.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SystemSecretsConfig {
+    pub disabled: Vec<String>,
+    pub allowlists: Vec<butter_scan::Allowlist>,
 }
 
 #[derive(Default, Deserialize)]
@@ -395,6 +406,16 @@ struct SystemReviewConfig {
     /// The signing helper that asks for the person's system password, such
     /// as `butter-review-signer` run through pkexec on Linux.
     helper: Option<PathBuf>,
+    /// Where pkexec is, so it's never looked up through `PATH`, which an
+    /// agent could change.
+    pkexec: Option<PathBuf>,
+}
+
+/// The system's password-protected signing helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemSigner {
+    pub helper: PathBuf,
+    pub pkexec: PathBuf,
 }
 
 /// Where trusted reviewers come from on this machine.
@@ -464,19 +485,42 @@ pub fn trusted_reviewers(repo: &Repo) -> Result<(Vec<Reviewer>, TrustRoot)> {
 
 /// The system-password signing helper the system config names, if the
 /// system config is trusted.
-pub fn system_signer() -> Option<PathBuf> {
+pub fn system_signer() -> Option<SystemSigner> {
     if trust_root() != TrustRoot::System {
         return None;
     }
-    read_system_config(Path::new(SYSTEM_CONFIG)).ok()?.helper
+    let config = read_system_config(Path::new(SYSTEM_CONFIG)).ok()?;
+    Some(SystemSigner {
+        helper: config.helper?,
+        pkexec: config
+            .pkexec
+            .unwrap_or_else(|| PathBuf::from("/usr/bin/pkexec")),
+    })
 }
 
 fn read_system_config(path: &Path) -> std::result::Result<SystemReviewConfig, String> {
+    Ok(read_system_file(path)?.review)
+}
+
+fn read_system_file(path: &Path) -> std::result::Result<SystemConfig, String> {
     let text =
         fs::read_to_string(path).map_err(|err| format!("can't read {}: {err}", path.display()))?;
-    let config: SystemConfig =
-        toml::from_str(&text).map_err(|err| format!("{} isn't valid: {err}", path.display()))?;
-    Ok(config.review)
+    toml::from_str(&text).map_err(|err| format!("{} isn't valid: {err}", path.display()))
+}
+
+/// Where turning secret rules off and allowlists come from: the system
+/// config when it's trusted, nothing when it exists but isn't, and
+/// otherwise `None`, meaning the global config.
+pub fn system_secrets() -> Option<SystemSecretsConfig> {
+    match trust_root() {
+        TrustRoot::User => None,
+        TrustRoot::System => Some(
+            read_system_file(Path::new(SYSTEM_CONFIG))
+                .map(|config| config.secrets)
+                .unwrap_or_default(),
+        ),
+        TrustRoot::Insecure(_) => Some(SystemSecretsConfig::default()),
+    }
 }
 
 /// Reviewers whose entries are valid. A bad entry is skipped rather than

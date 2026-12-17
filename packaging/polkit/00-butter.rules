@@ -1,0 +1,9 @@
+// butter's signing actions always need the person's own password, in an
+// active local session, whatever later rules allow, such as a rule letting
+// administrators do anything. Rules run in file name order and the first
+// result wins, so this file must sort first.
+polkit.addRule(function (action, subject) {
+  if (action.id.indexOf("dev.butter.") === 0) {
+    return subject.active && subject.local ? polkit.Result.AUTH_SELF : polkit.Result.NO;
+  }
+});

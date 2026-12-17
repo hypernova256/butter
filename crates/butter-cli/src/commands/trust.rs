@@ -44,7 +44,8 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
                 signer.prompt(),
                 ui::printable(&agent)
             );
-            let signature = signer.sign(trust::NAMESPACE, grant.encode().as_bytes())?;
+            let signature =
+                signer.sign(trust::NAMESPACE, &[&grant.agent], grant.encode().as_bytes())?;
             trust::record(&repo, &dir, &grant, &signature)?;
             println!("Trusted {}", ui::printable(&agent));
         }

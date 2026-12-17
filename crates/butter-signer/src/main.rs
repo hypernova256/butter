@@ -1,19 +1,24 @@
 //! `butter-review-signer`: signs butter reviews and trust grants with a key
 //! only root can read, for people without a security key.
 //!
-//! Butter runs it through `pkexec`, and its polkit action asks for the
+//! Butter runs it through `pkexec`, and its polkit actions ask for the
 //! person's own password every time (`auth_self`, never kept). Each user's
-//! key is in `/var/lib/butter/review-keys/<uid>`, readable only by root, so
+//! key is in `/var/lib/butter-review-keys/<uid>`, readable only by root, so
 //! an agent running as the user can't sign without the password.
 //!
 //! Usage, as root through pkexec:
 //!
-//! - `butter-review-signer public-key` prints the caller's public key,
-//!   making the key first if needed.
-//! - `butter-review-signer sign <namespace>` signs standard input.
+//! - `public-key` prints the caller's public key, making the key if needed.
+//! - `sign-review <change>`, `sign-trust <agent>`,
+//!   `sign-redaction <change> <event>`, and
+//!   `sign-unredaction <change> <event>` sign the statement on standard
+//!   input.
 //!
-//! It signs only butter's own statements, so it can't be used to sign
-//! anything else, such as an SSH login or a Git commit.
+//! Each kind of statement has its own polkit action, and the arguments name
+//! what's signed, so the password prompt shows them and the statement must
+//! match them. A password typed to review one change can't sign a trust
+//! grant or a review of another. It signs only butter's own statements, so
+//! it can't sign anything else, such as an SSH login or a Git commit.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -24,15 +29,57 @@ use rustix::fs::{Mode, OFlags};
 use ssh_key::private::{Ed25519Keypair, PrivateKey};
 use ssh_key::{HashAlg, LineEnding, SshSig};
 
-const STATE_DIR: &str = "/var/lib/butter/review-keys";
+const STATE_DIR: &str = "/var/lib/butter-review-keys";
 
 /// The longest statement it signs. Real ones are a few hundred bytes.
 const MAX_MESSAGE_LEN: u64 = 4096;
 
-/// The namespaces it signs in, and how each statement must start.
-const STATEMENTS: [(&str, &str); 2] = [
-    ("butter-review", "butter review v1\n"),
-    ("butter-trust", "butter trust v1\n"),
+/// A kind of statement it signs.
+struct Statement {
+    /// The subcommand that signs it.
+    command: &'static str,
+    namespace: &'static str,
+    header: &'static str,
+    /// Its `key value` lines, in order.
+    keys: &'static [&'static str],
+    /// The keys whose values must equal the subcommand's arguments, in
+    /// order, so the prompt shows what's signed.
+    summary: &'static [&'static str],
+}
+
+const STATEMENTS: [Statement; 4] = [
+    Statement {
+        command: "sign-review",
+        namespace: "butter-review",
+        header: "butter review v1",
+        keys: &[
+            "change", "changes", "base", "commit", "reviewer", "email", "time",
+        ],
+        summary: &["change"],
+    },
+    Statement {
+        command: "sign-trust",
+        namespace: "butter-trust",
+        header: "butter trust v1",
+        keys: &["id", "agent", "issuer", "email", "time"],
+        summary: &["agent"],
+    },
+    Statement {
+        command: "sign-redaction",
+        namespace: "butter-redact",
+        header: "butter redaction v1",
+        keys: &["change", "event", "reviewer", "time"],
+        summary: &["change", "event"],
+    },
+    Statement {
+        command: "sign-unredaction",
+        namespace: "butter-unredact",
+        header: "butter unredaction v1",
+        keys: &[
+            "change", "event", "rule", "start", "end", "reviewer", "time",
+        ],
+        summary: &["change", "event"],
+    },
 ];
 
 fn main() -> ExitCode {
@@ -57,56 +104,83 @@ fn run() -> Result<(), String> {
         .ok_or("run me through pkexec")?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir = Path::new(STATE_DIR);
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["public-key"] => {
-            let key = load_or_create(dir, uid)?;
-            let public = key
-                .public_key()
-                .to_openssh()
-                .map_err(|err| err.to_string())?;
-            println!("{public}");
-            Ok(())
-        }
-        ["sign", namespace] => {
-            let mut message = Vec::new();
-            io::stdin()
-                .take(MAX_MESSAGE_LEN + 1)
-                .read_to_end(&mut message)
-                .map_err(|err| format!("reading the statement: {err}"))?;
-            check_statement(namespace, &message)?;
-            let key = load(dir, uid)?
-                .ok_or("you have no review key yet; run `butter review --setup` first")?;
-            let signature = SshSig::sign(&key, namespace, HashAlg::Sha512, &message)
-                .and_then(|sig| sig.to_pem(LineEnding::LF))
-                .map_err(|err| format!("signing: {err}"))?;
-            io::stdout()
-                .write_all(signature.as_bytes())
-                .map_err(|err| err.to_string())
-        }
-        _ => Err("usage: butter-review-signer public-key | sign <namespace>".to_owned()),
+    let Some((command, summary)) = args.split_first() else {
+        return Err(usage());
+    };
+    if command == "public-key" && summary.is_empty() {
+        let key = load_or_create(dir, uid)?;
+        let public = key
+            .public_key()
+            .to_openssh()
+            .map_err(|err| err.to_string())?;
+        println!("{public}");
+        return Ok(());
     }
+    let statement = STATEMENTS
+        .iter()
+        .find(|statement| statement.command == command)
+        .ok_or_else(usage)?;
+    let mut message = Vec::new();
+    io::stdin()
+        .take(MAX_MESSAGE_LEN + 1)
+        .read_to_end(&mut message)
+        .map_err(|err| format!("reading the statement: {err}"))?;
+    check_statement(statement, summary, &message)?;
+    let key =
+        load(dir, uid)?.ok_or("you have no review key yet; run `butter review --setup` first")?;
+    let signature = SshSig::sign(&key, statement.namespace, HashAlg::Sha512, &message)
+        .and_then(|sig| sig.to_pem(LineEnding::LF))
+        .map_err(|err| format!("signing: {err}"))?;
+    io::stdout()
+        .write_all(signature.as_bytes())
+        .map_err(|err| err.to_string())
 }
 
-/// Accepts only butter's own statements, in their namespaces.
-fn check_statement(namespace: &str, message: &[u8]) -> Result<(), String> {
-    let (_, header) = STATEMENTS
+fn usage() -> String {
+    let commands: Vec<String> = STATEMENTS
         .iter()
-        .find(|(known, _)| *known == namespace)
-        .ok_or_else(|| format!("won't sign in namespace {namespace:?}"))?;
-    let text = std::str::from_utf8(message).map_err(|_| "the statement isn't text")?;
-    let valid = message.len() as u64 <= MAX_MESSAGE_LEN
-        && text.starts_with(header)
-        && text.ends_with('\n')
-        && !text.contains(['\0', '\r']);
-    if valid {
-        Ok(())
-    } else {
-        Err("that isn't a butter statement".to_owned())
+        .map(|statement| format!("{} {}", statement.command, statement.summary.join(" ")))
+        .collect();
+    format!(
+        "usage: butter-review-signer public-key | {}",
+        commands.join(" | ")
+    )
+}
+
+/// Accepts only a complete statement of the expected kind, whose summary
+/// fields are exactly `summary`.
+fn check_statement(
+    statement: &Statement,
+    summary: &[String],
+    message: &[u8],
+) -> Result<(), String> {
+    let invalid = || "that isn't the butter statement the prompt named".to_owned();
+    if message.len() as u64 > MAX_MESSAGE_LEN || summary.len() != statement.summary.len() {
+        return Err(invalid());
+    }
+    let text = std::str::from_utf8(message).map_err(|_| invalid())?;
+    if text.contains(['\0', '\r']) {
+        return Err(invalid());
+    }
+    let mut lines = text.strip_suffix('\n').ok_or_else(invalid)?.split('\n');
+    if lines.next() != Some(statement.header) {
+        return Err(invalid());
+    }
+    for key in statement.keys {
+        let line = lines.next().ok_or_else(invalid)?;
+        let value = line
+            .strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .ok_or_else(invalid)?;
+        if let Some(at) = statement.summary.iter().position(|wanted| wanted == key)
+            && summary[at] != value
+        {
+            return Err(invalid());
+        }
+    }
+    match lines.next() {
+        None => Ok(()),
+        Some(_) => Err(invalid()),
     }
 }
 
@@ -141,7 +215,9 @@ fn load(dir: &Path, uid: u32) -> Result<Option<PrivateKey>, String> {
     Ok(Some(PrivateKey::from(Ed25519Keypair::from_seed(&seed))))
 }
 
-/// Reads a user's key, making one first if they have none.
+/// Reads a user's key, making one first if they have none. The key is
+/// written to a temporary file and moved into place without replacing
+/// anything, so a crash never leaves a partial key.
 fn load_or_create(dir: &Path, uid: u32) -> Result<PrivateKey, String> {
     if let Some(key) = load(dir, uid)? {
         return Ok(key);
@@ -150,17 +226,39 @@ fn load_or_create(dir: &Path, uid: u32) -> Result<PrivateKey, String> {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).map_err(|err| format!("getting random bytes: {err}"))?;
     let path = key_path(dir, uid);
+    let temp = dir.join(format!(".{uid}.tmp"));
+    let _ = fs::remove_file(&temp);
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(&path, flags, Mode::RUSR | Mode::WUSR)
-        .map_err(|err| format!("creating {}: {err}", path.display()))?;
+    let fd = rustix::fs::open(&temp, flags, Mode::RUSR | Mode::WUSR)
+        .map_err(|err| format!("creating {}: {err}", temp.display()))?;
     let mut file = File::from(fd);
     file.write_all(&seed)
         .and_then(|()| file.sync_all())
-        .map_err(|err| format!("writing {}: {err}", path.display()))?;
-    Ok(PrivateKey::from(Ed25519Keypair::from_seed(&seed)))
+        .map_err(|err| format!("writing {}: {err}", temp.display()))?;
+    let placed = rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &temp,
+        rustix::fs::CWD,
+        &path,
+        rustix::fs::RenameFlags::NOREPLACE,
+    );
+    match placed {
+        Ok(()) => {
+            File::open(dir)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|err| err.to_string())?;
+            Ok(PrivateKey::from(Ed25519Keypair::from_seed(&seed)))
+        }
+        // Another run made it first; use that one.
+        Err(rustix::io::Errno::EXIST) => {
+            let _ = fs::remove_file(&temp);
+            load(dir, uid)?.ok_or_else(|| "the key disappeared".to_owned())
+        }
+        Err(err) => Err(format!("placing {}: {err}", path.display())),
+    }
 }
 
-/// Makes `dir` and its parent, readable only by root.
+/// Makes `dir`, readable only by root.
 fn create_private_dir(dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
@@ -180,18 +278,44 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn check(command: &str, summary: &[&str], text: &str) -> bool {
+        let statement = STATEMENTS.iter().find(|s| s.command == command).unwrap();
+        let summary: Vec<String> = summary.iter().map(|value| value.to_string()).collect();
+        check_statement(statement, &summary, text.as_bytes()).is_ok()
+    }
+
     #[test]
-    fn signs_only_butter_statements() {
-        assert!(check_statement("butter-review", b"butter review v1\nchange x\n").is_ok());
-        assert!(check_statement("butter-trust", b"butter trust v1\nid x\n").is_ok());
-        // The right text in the wrong namespace, or any other namespace.
-        assert!(check_statement("butter-trust", b"butter review v1\n").is_err());
-        assert!(check_statement("git", b"butter review v1\n").is_err());
-        assert!(check_statement("file", b"butter review v1\n").is_err());
-        assert!(check_statement("butter-review", b"tree abc\n").is_err());
-        assert!(check_statement("butter-review", b"butter review v1\nx\0\n").is_err());
-        let long = format!("butter review v1\n{}\n", "x".repeat(5000));
-        assert!(check_statement("butter-review", long.as_bytes()).is_err());
+    fn signs_only_the_statement_the_prompt_names() {
+        let review = "butter review v1\nchange kmzt\nchanges ab\nbase cd\ncommit ef\n\
+                      reviewer M\nemail m@x\ntime 1\n";
+        assert!(check("sign-review", &["kmzt"], review));
+        // Another change than the prompt showed.
+        assert!(!check("sign-review", &["zzzz"], review));
+        // A review offered as a trust grant, or a grant for another agent.
+        assert!(!check("sign-trust", &["kmzt"], review));
+        let grant = "butter trust v1\nid 0\nagent Docs bot\nissuer M\nemail m@x\ntime 1\n";
+        assert!(check("sign-trust", &["Docs bot"], grant));
+        assert!(!check("sign-trust", &["Other"], grant));
+        // Extra, missing, or reordered lines.
+        assert!(!check(
+            "sign-trust",
+            &["Docs bot"],
+            &format!("{grant}extra\n")
+        ));
+        assert!(!check(
+            "sign-review",
+            &["kmzt"],
+            &review.replace("base cd\n", "")
+        ));
+        assert!(!check(
+            "sign-review",
+            &["kmzt"],
+            &review.replace("\nchange kmzt", "\nchange kmzt\r")
+        ));
+        let redaction = "butter redaction v1\nchange kmzt\nevent 3\nreviewer M\ntime 1\n";
+        assert!(check("sign-redaction", &["kmzt", "3"], redaction));
+        assert!(!check("sign-redaction", &["kmzt", "4"], redaction));
+        assert!(!check("sign-review", &[], review));
     }
 
     #[test]

@@ -65,7 +65,11 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     drop(repo);
 
     eprintln!("{} the review of exactly these changes.", signer.prompt());
-    let signature = signer.sign(NAMESPACE, payload.encode().as_bytes())?;
+    let signature = signer.sign(
+        NAMESPACE,
+        &[&payload.change.to_letters()],
+        payload.encode().as_bytes(),
+    )?;
 
     let repo = ui::open_repo_for_reading(global)?;
     let review = review::record(&repo, &payload, &signature)?;
@@ -86,7 +90,7 @@ pub enum Signer {
     },
     /// A key only root can read, through a helper that runs after the
     /// operating system asks for your password.
-    SystemPassword { helper: PathBuf },
+    SystemPassword(review::SystemSigner),
 }
 
 impl Signer {
@@ -104,10 +108,10 @@ impl Signer {
             TrustRoot::Insecure(why) => bail!("no reviewer is trusted: {why}"),
         }
         let Some(key_file) = review::key_file(repo) else {
-            if let Some(helper) = review::system_signer() {
+            if let Some(system) = review::system_signer() {
                 // The helper's key can't be read without the password, so
                 // whether it's trusted is checked after signing.
-                return Ok(Signer::SystemPassword { helper });
+                return Ok(Signer::SystemPassword(system));
             }
             bail!(
                 "set up a way to sign first: add `[review]` with \
@@ -150,14 +154,24 @@ impl Signer {
         }
     }
 
-    /// Signs `message` in `namespace`.
-    pub fn sign(&self, namespace: &str, message: &[u8]) -> Result<String> {
+    /// Signs `message` in `namespace`. `summary` names what's signed, such
+    /// as the change, so a password prompt can show it.
+    pub fn sign(&self, namespace: &str, summary: &[&str], message: &[u8]) -> Result<String> {
         match self {
             Signer::SecurityKey { key_file, provider } => {
                 sign(key_file, provider.as_deref(), namespace, message)
             }
-            Signer::SystemPassword { helper } => {
-                let output = run_helper(helper, &["sign", namespace], message)?;
+            Signer::SystemPassword(system) => {
+                let command = match namespace {
+                    "butter-review" => "sign-review",
+                    "butter-trust" => "sign-trust",
+                    "butter-redact" => "sign-redaction",
+                    "butter-unredact" => "sign-unredaction",
+                    other => bail!("the system signer doesn't sign {other:?} statements"),
+                };
+                let mut args = vec![command];
+                args.extend_from_slice(summary);
+                let output = run_helper(system, &args, message)?;
                 String::from_utf8(output).context("the signer's output isn't text")
             }
         }
@@ -165,9 +179,12 @@ impl Signer {
 }
 
 /// Runs the system signer through pkexec, which asks for your password.
-fn run_helper(helper: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
-    let mut child = Command::new("pkexec")
-        .arg(helper)
+fn run_helper(system: &review::SystemSigner, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    let mut child = Command::new(&system.pkexec)
+        // Never fall back to a password prompt on a terminal an agent can
+        // read; only the desktop's authentication agent asks.
+        .arg("--disable-internal-agent")
+        .arg(&system.helper)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -190,7 +207,7 @@ fn run_helper(helper: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
 /// Prints the reviewer entry for your system-password key, making the key
 /// if needed.
 fn setup() -> Result<()> {
-    let Some(helper) = review::system_signer() else {
+    let Some(system) = review::system_signer() else {
         bail!(
             "butter's system signer isn't installed; {} must name it with \
              `[review] helper` and be owned by root",
@@ -198,12 +215,13 @@ fn setup() -> Result<()> {
         );
     };
     eprintln!("Enter your password to make or read your review key.");
-    let public = run_helper(&helper, &["public-key"], b"")?;
+    let public = run_helper(&system, &["public-key"], b"")?;
     let public = String::from_utf8(public).context("the signer's output isn't text")?;
     let name = std::env::var("USER").unwrap_or_default();
     println!(
         "Add this to {} as root:\n\n[[review.reviewers]]\nname = {name:?}\nkey = {:?}\n\
-         signer = \"system-password\"\ngrants = true",
+         signer = \"system-password\"\n\n\
+         Add `grants = true` too if you'll trust agents with `butter trust add`.",
         review::SYSTEM_CONFIG,
         public.trim()
     );

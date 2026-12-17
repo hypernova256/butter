@@ -37,6 +37,8 @@ rustPlatform.buildRustPackage {
       $out/share/polkit-1/actions/dev.butter.review-sign.policy
     substituteInPlace $out/share/polkit-1/actions/dev.butter.review-sign.policy \
       --replace-fail @helper@ $out/bin/butter-review-signer
+    install -Dm444 packaging/polkit/00-butter.rules \
+      $out/share/polkit-1/rules.d/00-butter.rules
   '';
 
   meta = {

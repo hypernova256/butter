@@ -66,13 +66,30 @@ in
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
     security.polkit.enable = lib.mkIf cfg.systemSigner true;
+    # Sorts before NixOS's own rules, so no other rule can skip the password.
+    environment.etc."polkit-1/rules.d/00-butter.rules" = lib.mkIf cfg.systemSigner {
+      source = "${cfg.package}/share/polkit-1/rules.d/00-butter.rules";
+    };
     environment.etc."butter/butter.toml".source = toml.generate "butter.toml" {
       review = {
         inherit reviewers;
       }
       // lib.optionalAttrs cfg.systemSigner {
         helper = "${cfg.package}/bin/butter-review-signer";
+        pkexec = "/run/wrappers/bin/pkexec";
       };
     };
+    warnings = lib.optionals cfg.systemSigner (
+      lib.optional (!config.security.sudo.wheelNeedsPassword) ''
+        programs.butter.systemSigner: security.sudo.wheelNeedsPassword is off, so
+        an agent running as an administrator can become root without a password
+        and sign butter reviews as anyone.
+      ''
+      ++ lib.optional (config.nix.settings.trusted-users or [ ] != [ "root" ]) ''
+        programs.butter.systemSigner: nix.settings.trusted-users lists users
+        besides root. Trusted Nix users can become root without a password, so
+        an agent running as one could sign butter reviews.
+      ''
+    );
   };
 }
