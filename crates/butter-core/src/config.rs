@@ -19,9 +19,10 @@ use serde::Deserialize;
 pub const PROJECT_CONFIG_FILE: &str = ".butter.toml";
 pub const OVERRIDE_CONFIG_FILE: &str = ".butter.override.toml";
 
-/// Tables a shared project config can't set, so a project can't change who
-/// you are or what you trust.
-const PERSONAL_TABLES: [&str; 2] = ["user", "trust"];
+/// Tables a shared project config may set. Everything else, such as `[user]`
+/// and trust settings, is personal, so a project can't change who you are or
+/// what you trust. New tables are personal until they're added here.
+const SHARED_TABLES: [&str; 0] = [];
 
 /// Tables only the global config can set. Experimental features are opt-in
 /// per person, not per directory or project.
@@ -78,7 +79,7 @@ pub fn load(repo_root: &Path, global_path: Option<&Path>) -> Result<Config, Conf
     }
     let mut parent_dirs: Vec<&Path> = repo_root.ancestors().skip(1).collect();
     parent_dirs.reverse();
-    for dir in parent_dirs {
+    for dir in parent_dirs.into_iter().filter(|dir| is_personal_dir(dir)) {
         merge_file(
             &mut merged,
             &dir.join(PROJECT_CONFIG_FILE),
@@ -99,6 +100,25 @@ pub fn load(repo_root: &Path, global_path: Option<&Path>) -> Result<Config, Conf
     toml::Value::Table(merged)
         .try_into()
         .map_err(|err| ConfigError::Invalid(Box::new(err)))
+}
+
+/// Whether a `.butter.toml` above the repository counts as yours. It must
+/// belong to you, so another user can't plant one in a shared directory such
+/// as `/tmp`, and its directory must not be a repository, whose
+/// `.butter.toml` is shared rather than personal.
+fn is_personal_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let is_repository = [".butter", ".git", ".jj"]
+        .iter()
+        .any(|metadata| dir.join(metadata).exists());
+    if is_repository {
+        return false;
+    }
+    match fs::symlink_metadata(dir.join(PROJECT_CONFIG_FILE)) {
+        Ok(metadata) => metadata.uid() == rustix::process::getuid().as_raw(),
+        Err(_) => true,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -129,9 +149,7 @@ fn merge_file(merged: &mut toml::Table, path: &Path, source: Source) -> Result<(
         }
     }
     if source == Source::Shared {
-        for key in PERSONAL_TABLES {
-            table.remove(key);
-        }
+        table.retain(|key, _| SHARED_TABLES.contains(&key));
     }
     merge_tables(merged, table);
     Ok(())
@@ -217,6 +235,20 @@ mod tests {
 
         write(&global, enable);
         assert!(load(&repo, Some(&global)).unwrap().experimental.agent_index);
+    }
+
+    #[test]
+    fn ignores_config_in_enclosing_repositories() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer");
+        let repo = outer.join("vendor/inner");
+        fs::create_dir_all(outer.join(".git")).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        write(
+            &outer.join(PROJECT_CONFIG_FILE),
+            "[user]\nname = \"Outer project\"",
+        );
+        assert_eq!(load(&repo, None).unwrap().user.name, None);
     }
 
     #[test]

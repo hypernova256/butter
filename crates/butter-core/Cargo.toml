@@ -12,7 +12,7 @@ butter-store.workspace = true
 ignore.workspace = true
 jiff.workspace = true
 rayon.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
