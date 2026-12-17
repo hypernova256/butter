@@ -59,6 +59,61 @@ struct Found {
     inode: u64,
 }
 
+/// The paths a partial scan looks at: ones a watcher saw change, each with
+/// everything under it, and the directories leading to them.
+pub struct Scope {
+    changed: HashSet<Vec<u8>>,
+    ancestors: HashSet<Vec<u8>>,
+}
+
+impl Scope {
+    /// The scope for `changed`, paths relative to the root with `/` between
+    /// components. Returns `None` when only a full scan will do: when the
+    /// root itself or an ignore file changed, since that can change what's
+    /// tracked anywhere below it.
+    pub fn new(changed: impl IntoIterator<Item = Vec<u8>>) -> Option<Scope> {
+        let mut scope = Scope {
+            changed: HashSet::new(),
+            ancestors: HashSet::new(),
+        };
+        for path in changed {
+            let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(&[]);
+            if path.is_empty() || name == IGNORE_FILE.as_bytes() || name == b".gitignore" {
+                return None;
+            }
+            let mut end = path.len();
+            while let Some(slash) = path[..end].iter().rposition(|&byte| byte == b'/') {
+                if !scope.ancestors.insert(path[..slash].to_vec()) {
+                    break;
+                }
+                end = slash;
+            }
+            scope.changed.insert(path);
+        }
+        Some(scope)
+    }
+
+    /// Whether `path` changed, or is under a path that did.
+    fn covers(&self, path: &[u8]) -> bool {
+        if self.changed.contains(path) {
+            return true;
+        }
+        let mut end = path.len();
+        while let Some(slash) = path[..end].iter().rposition(|&byte| byte == b'/') {
+            if self.changed.contains(&path[..slash]) {
+                return true;
+            }
+            end = slash;
+        }
+        false
+    }
+
+    /// Whether a walk must enter or report `path`.
+    fn reaches(&self, path: &[u8]) -> bool {
+        self.ancestors.contains(path) || self.covers(path)
+    }
+}
+
 /// Scans the working copy at `root`, storing any file that changed since
 /// `previous` was saved. Files tracked in `previous` stay tracked even if an
 /// ignore rule now matches them.
@@ -66,16 +121,27 @@ struct Found {
 /// Only changed files are read, and the trees are only rebuilt if something
 /// changed, so a scan of an unchanged working copy costs one `lstat` per file.
 pub fn scan(store: &Store, root: &Path, previous: State) -> Result<Scan> {
+    scan_in(store, root, previous, None)
+}
+
+/// Like [`scan`], but looks only at the paths in `scope`, trusting that
+/// nothing else changed since `previous` was saved, as a watcher reported.
+pub fn scan_scope(store: &Store, root: &Path, previous: State, scope: Scope) -> Result<Scan> {
+    scan_in(store, root, previous, Some(Arc::new(scope)))
+}
+
+fn scan_in(store: &Store, root: &Path, previous: State, scope: Option<Arc<Scope>>) -> Result<Scan> {
     let time_ns = now_ns();
-    let (mut found, mut skipped) = walk(root)?;
+    let (mut found, mut skipped) = walk(root, scope.clone())?;
 
     let seen: HashSet<&[u8]> = found.iter().map(|file| file.path.as_slice()).collect();
     let mut still_tracked = Vec::new();
     let mut removed = Vec::new();
+    let in_scope = |path: &[u8]| scope.as_ref().is_none_or(|scope| scope.covers(path));
     for path in previous
         .files
         .keys()
-        .filter(|path| !seen.contains(path.as_slice()))
+        .filter(|path| in_scope(path) && !seen.contains(path.as_slice()))
     {
         match stat_tracked(root, path)? {
             Some(file) => still_tracked.push(file),
@@ -285,7 +351,8 @@ fn open_regular_file(path: &Path) -> io::Result<Option<fs::File>> {
     Ok(file.metadata()?.is_file().then_some(file))
 }
 
-fn walk(root: &Path) -> Result<(Vec<Found>, Vec<Skipped>)> {
+/// Walks the working copy, or only the parts of it `scope` reaches.
+fn walk(root: &Path, scope: Option<Arc<Scope>>) -> Result<(Vec<Found>, Vec<Skipped>)> {
     let found = Mutex::new(Vec::new());
     // The entry filter must be 'static, so it shares this through an Arc.
     let skipped = Arc::new(Mutex::new(Vec::new()));
@@ -293,6 +360,8 @@ fn walk(root: &Path) -> Result<(Vec<Found>, Vec<Skipped>)> {
 
     let skipped_by_filter = Arc::clone(&skipped);
     let root_len = root.as_os_str().len();
+    let filter_scope = scope.clone();
+    let filter_root = root.to_owned();
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .ignore(false)
@@ -306,6 +375,15 @@ fn walk(root: &Path) -> Result<(Vec<Found>, Vec<Skipped>)> {
             let name = entry.file_name();
             if entry.depth() == 0 {
                 return true;
+            }
+            if let Some(scope) = &filter_scope {
+                let relative = entry
+                    .path()
+                    .strip_prefix(&filter_root)
+                    .unwrap_or(entry.path());
+                if !scope.reaches(relative.as_os_str().as_bytes()) {
+                    return false;
+                }
             }
             if is_reserved_name(name.as_bytes()) {
                 return false;
@@ -335,6 +413,7 @@ fn walk(root: &Path) -> Result<(Vec<Found>, Vec<Skipped>)> {
 
     walker.visit(&mut CollectorBuilder {
         root,
+        scope: scope.as_deref(),
         found: &found,
         first_error: &first_error,
     });
@@ -358,6 +437,9 @@ fn walk(root: &Path) -> Result<(Vec<Found>, Vec<Skipped>)> {
 /// thread finishes, so threads don't contend on a lock for every file.
 struct Collector<'a> {
     root: &'a Path,
+    /// Only files this covers are collected; the rest of what the walk
+    /// enters are the directories leading to them.
+    scope: Option<&'a Scope>,
     local: Vec<Found>,
     found: &'a Mutex<Vec<Found>>,
     first_error: &'a Mutex<Option<String>>,
@@ -382,6 +464,16 @@ impl ParallelVisitor for Collector<'_> {
         if entry.depth() == 0 {
             return WalkState::Continue;
         }
+        let relative = entry
+            .path()
+            .strip_prefix(self.root)
+            .expect("walked paths are inside the root");
+        if self
+            .scope
+            .is_some_and(|scope| !scope.covers(relative.as_os_str().as_bytes()))
+        {
+            return WalkState::Continue;
+        }
         let metadata = match entry.metadata() {
             Ok(metadata) => metadata,
             Err(err) => {
@@ -391,10 +483,6 @@ impl ParallelVisitor for Collector<'_> {
                 return self.fail(format!("reading {}", entry.path().display()));
             }
         };
-        let relative = entry
-            .path()
-            .strip_prefix(self.root)
-            .expect("walked paths are inside the root");
         if let Some(file) = describe(relative.as_os_str().as_bytes().to_vec(), &metadata) {
             self.local.push(file);
         }
@@ -413,6 +501,7 @@ impl Drop for Collector<'_> {
 
 struct CollectorBuilder<'a> {
     root: &'a Path,
+    scope: Option<&'a Scope>,
     found: &'a Mutex<Vec<Found>>,
     first_error: &'a Mutex<Option<String>>,
 }
@@ -421,6 +510,7 @@ impl<'s> ParallelVisitorBuilder<'s> for CollectorBuilder<'s> {
     fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
         Box::new(Collector {
             root: self.root,
+            scope: self.scope,
             local: Vec::new(),
             found: self.found,
             first_error: self.first_error,
@@ -466,4 +556,118 @@ fn write_dir(store: &Store, dir: Dir) -> Result<ObjectId> {
     }
     let tree = Tree::new(entries).map_err(|err| Error::Damaged(err.to_string()))?;
     Ok(store.write(&tree)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::repo::Repo;
+
+    fn write(root: &Path, path: &str, contents: &str) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    /// The state a full scan from `previous` leaves.
+    fn rescan(repo: &Repo, previous: State) -> State {
+        let scan = scan(repo.store(), repo.root(), previous).unwrap();
+        State {
+            commit_id: ObjectId::ROOT,
+            tree_id: scan.tree_id,
+            snapshot_time_ns: scan.time_ns,
+            files: scan.files,
+        }
+    }
+
+    fn scope(paths: &[&str]) -> Scope {
+        Scope::new(paths.iter().map(|path| path.as_bytes().to_vec())).unwrap()
+    }
+
+    /// A partial scan of exactly the changed paths finds what a full scan
+    /// finds.
+    #[test]
+    fn a_scan_of_the_changed_paths_matches_a_full_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let root = dir.path();
+        write(root, "keep.txt", "keep");
+        write(root, "edit.txt", "before");
+        write(root, "gone.txt", "gone");
+        write(root, "old/a.txt", "a");
+        write(root, "old/deep/b.txt", "b");
+        write(root, "tracked/ignored.log", "tracked before the rule");
+        // The log file was tracked before the rule that ignores it.
+        let previous = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
+        write(root, ".gitignore", "*.log\n");
+        let previous = rescan(&repo, previous);
+
+        write(root, "edit.txt", "after, and longer");
+        fs::remove_file(root.join("gone.txt")).unwrap();
+        fs::rename(root.join("old"), root.join("new")).unwrap();
+        write(root, "fresh/dir/c.txt", "c");
+        write(root, "fresh/skip.log", "ignored");
+        symlink("keep.txt", root.join("link")).unwrap();
+        write(root, "tracked/ignored.log", "tracked, and edited");
+
+        let full = scan(repo.store(), root, previous.clone()).unwrap();
+        let partial = scan_scope(
+            repo.store(),
+            root,
+            previous,
+            scope(&[
+                "edit.txt",
+                "gone.txt",
+                "old",
+                "new",
+                "fresh",
+                "link",
+                "tracked/ignored.log",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(partial.files, full.files);
+        assert_eq!(partial.tree_id, full.tree_id);
+        assert!(partial.files.contains_key(b"new/deep/b.txt".as_slice()));
+        assert!(!partial.files.contains_key(b"fresh/skip.log".as_slice()));
+        assert!(
+            partial
+                .files
+                .contains_key(b"tracked/ignored.log".as_slice())
+        );
+    }
+
+    #[test]
+    fn a_partial_scan_trusts_that_nothing_else_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let root = dir.path();
+        write(root, "a.txt", "a");
+        write(root, "b.txt", "b");
+        let previous = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
+        write(root, "a.txt", "a, edited");
+        write(root, "b.txt", "b, edited");
+        let partial = scan_scope(repo.store(), root, previous.clone(), scope(&["a.txt"])).unwrap();
+        assert_ne!(
+            partial.files[b"a.txt".as_slice()],
+            previous.files[b"a.txt".as_slice()]
+        );
+        assert_eq!(
+            partial.files[b"b.txt".as_slice()],
+            previous.files[b"b.txt".as_slice()]
+        );
+    }
+
+    #[test]
+    fn ignore_files_and_the_root_need_a_full_scan() {
+        let paths = |paths: &[&str]| {
+            Scope::new(paths.iter().map(|path| path.as_bytes().to_vec())).is_none()
+        };
+        assert!(paths(&["src/.gitignore"]));
+        assert!(paths(&[".butterignore"]));
+        assert!(paths(&[""]));
+        assert!(!paths(&["src/main.rs", "src/gitignore"]));
+    }
 }
