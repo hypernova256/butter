@@ -1,0 +1,233 @@
+//! Configuration loading.
+//!
+//! Butter reads these files in order, and later files override earlier ones:
+//!
+//! 1. The global config, `$XDG_CONFIG_HOME/butter/butter.toml` or
+//!    `~/.config/butter/butter.toml`.
+//! 2. `.butter.toml` in each directory above the repository, farthest first.
+//! 3. `.butter.toml` at the repository root. It's tracked and shared, so
+//!    butter ignores personal settings in it.
+//! 4. `.butter.override.toml` at the repository root, which is personal and
+//!    never tracked.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+pub const PROJECT_CONFIG_FILE: &str = ".butter.toml";
+pub const OVERRIDE_CONFIG_FILE: &str = ".butter.override.toml";
+
+/// Tables a shared project config can't set, so a project can't change who
+/// you are or what you trust.
+const PERSONAL_TABLES: [&str; 2] = ["user", "trust"];
+
+/// Tables only the global config can set. Experimental features are opt-in
+/// per person, not per directory or project.
+const GLOBAL_TABLES: [&str; 1] = ["experimental"];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub user: UserConfig,
+    pub experimental: ExperimentalConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct UserConfig {
+    pub name: Option<String>,
+    pub email: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ExperimentalConfig {
+    pub agent_index: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("reading {path}: {source}")]
+    Read { path: PathBuf, source: io::Error },
+    #[error("{path} is not valid TOML: {source}")]
+    Parse {
+        path: PathBuf,
+        source: Box<toml::de::Error>,
+    },
+    #[error("invalid configuration: {0}")]
+    Invalid(Box<toml::de::Error>),
+}
+
+/// The global config file's path, if the home directory is known.
+pub fn global_config_path() -> Option<PathBuf> {
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))?;
+    Some(config_home.join("butter").join("butter.toml"))
+}
+
+/// Loads the config that applies to the repository at `repo_root`.
+pub fn load(repo_root: &Path, global_path: Option<&Path>) -> Result<Config, ConfigError> {
+    let mut merged = toml::Table::new();
+
+    if let Some(path) = global_path {
+        merge_file(&mut merged, path, Source::Global)?;
+    }
+    let mut parent_dirs: Vec<&Path> = repo_root.ancestors().skip(1).collect();
+    parent_dirs.reverse();
+    for dir in parent_dirs {
+        merge_file(
+            &mut merged,
+            &dir.join(PROJECT_CONFIG_FILE),
+            Source::Personal,
+        )?;
+    }
+    merge_file(
+        &mut merged,
+        &repo_root.join(PROJECT_CONFIG_FILE),
+        Source::Shared,
+    )?;
+    merge_file(
+        &mut merged,
+        &repo_root.join(OVERRIDE_CONFIG_FILE),
+        Source::Personal,
+    )?;
+
+    toml::Value::Table(merged)
+        .try_into()
+        .map_err(|err| ConfigError::Invalid(Box::new(err)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Global,
+    Personal,
+    Shared,
+}
+
+fn merge_file(merged: &mut toml::Table, path: &Path, source: Source) -> Result<(), ConfigError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(ConfigError::Read {
+                path: path.to_owned(),
+                source,
+            });
+        }
+    };
+    let mut table: toml::Table = text.parse().map_err(|source| ConfigError::Parse {
+        path: path.to_owned(),
+        source: Box::new(source),
+    })?;
+    if source != Source::Global {
+        for key in GLOBAL_TABLES {
+            table.remove(key);
+        }
+    }
+    if source == Source::Shared {
+        for key in PERSONAL_TABLES {
+            table.remove(key);
+        }
+    }
+    merge_tables(merged, table);
+    Ok(())
+}
+
+/// Merges `overlay` into `base`. Nested tables merge key by key; any other
+/// value replaces the one in `base`.
+fn merge_tables(base: &mut toml::Table, overlay: toml::Table) {
+    for (key, value) in overlay {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(existing)), toml::Value::Table(nested)) => {
+                merge_tables(existing, nested);
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn later_files_override_earlier_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("config/butter.toml");
+        let repo = dir.path().join("dev/project");
+        fs::create_dir_all(&repo).unwrap();
+
+        write(
+            &global,
+            "[user]\nname = \"Global\"\nemail = \"global@example.com\"",
+        );
+        write(
+            &dir.path().join(PROJECT_CONFIG_FILE),
+            "[user]\nemail = \"outer@example.com\"",
+        );
+        write(
+            &dir.path().join("dev").join(PROJECT_CONFIG_FILE),
+            "[user]\nemail = \"personal@example.com\"",
+        );
+
+        let config = load(&repo, Some(&global)).unwrap();
+        assert_eq!(config.user.name.as_deref(), Some("Global"));
+        assert_eq!(config.user.email.as_deref(), Some("personal@example.com"));
+
+        write(
+            &repo.join(OVERRIDE_CONFIG_FILE),
+            "[user]\nname = \"Override\"",
+        );
+        let config = load(&repo, Some(&global)).unwrap();
+        assert_eq!(config.user.name.as_deref(), Some("Override"));
+    }
+
+    #[test]
+    fn shared_project_config_cannot_set_personal_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        write(
+            &repo.join(PROJECT_CONFIG_FILE),
+            "[user]\nname = \"Impostor\"",
+        );
+        let config = load(&repo, None).unwrap();
+        assert_eq!(config.user.name, None);
+    }
+
+    #[test]
+    fn only_the_global_config_enables_experimental_features() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("butter.toml");
+        let repo = dir.path().join("repo");
+        let enable = "[experimental]\nagent_index = true";
+        write(&repo.join(PROJECT_CONFIG_FILE), enable);
+        write(&repo.join(OVERRIDE_CONFIG_FILE), enable);
+        assert!(!load(&repo, Some(&global)).unwrap().experimental.agent_index);
+
+        write(&global, enable);
+        assert!(load(&repo, Some(&global)).unwrap().experimental.agent_index);
+    }
+
+    #[test]
+    fn reports_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        write(&repo.join(OVERRIDE_CONFIG_FILE), "[user\n");
+        let err = load(&repo, None).unwrap_err();
+        assert!(err.to_string().contains(OVERRIDE_CONFIG_FILE), "{err}");
+
+        write(&repo.join(OVERRIDE_CONFIG_FILE), "[user]\nname = 5");
+        assert!(matches!(load(&repo, None), Err(ConfigError::Invalid(_))));
+    }
+}
