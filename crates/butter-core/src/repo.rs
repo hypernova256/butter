@@ -1,21 +1,32 @@
 //! Opening repositories and recording operations.
 //!
-//! A repository's metadata lives in `.butter/` at the root of its working
-//! copy:
+//! The repository's shared data lives in `.butter/` at the root of the
+//! default workspace:
 //!
 //! - `store/` holds every object, including operations and views.
 //! - `op_head` names the latest operation. Replacing this file atomically is
 //!   what commits an operation, so a crash leaves the repository at either the
 //!   previous operation or the new one.
-//! - `lock` is held by the process using the repository, so operations never
-//!   run concurrently.
-//! - `working_copy/` records what the files on disk were last snapshotted as.
+//! - `op_lock` is held while an operation is recorded, which takes moments.
+//! - `repo_id` is a random ID that names the repository's workspaces folder.
+//!
+//! Each workspace also has a `.butter/` of its own, holding:
+//!
+//! - `working_copy/`: what the files on disk were last recorded as, and
+//!   `working_copy/lock`, held by the command using the workspace.
+//! - `checkout_tmp/`: new files waiting to be renamed into place.
+//! - `repo` and `workspace`, in every workspace but the default one: the path
+//!   of the shared `.butter/` and the workspace's name.
+//!
+//! Commands in different workspaces run at the same time. Each one holds its
+//! own workspace's lock, and takes the operation lock only to apply its change
+//! on top of the latest view.
 
-use std::fs::{self, File, TryLockError};
-use std::io;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use butter_store::durable::{empty_dir, write_atomic};
+use butter_store::durable::{empty_dir, random_name, sync_dir, write_atomic};
 use butter_store::{
     ChangeId, Commit, ObjectId, Operation, Revert, Signature, Store, Timestamp, Tree, View,
     Workspace,
@@ -27,18 +38,27 @@ use crate::error::{Error, Result, io_error};
 pub const REPO_DIR: &str = ".butter";
 pub const DEFAULT_WORKSPACE: &str = "default";
 const OP_HEAD_FILE: &str = "op_head";
-const LOCK_FILE: &str = "lock";
+const OP_LOCK_FILE: &str = "op_lock";
+const REPO_ID_FILE: &str = "repo_id";
+const REPO_POINTER_FILE: &str = "repo";
+const WORKSPACE_NAME_FILE: &str = "workspace";
+const WORKSPACE_LOCK_FILE: &str = "working_copy/lock";
 
 pub struct Repo {
+    /// The root of this workspace's files.
     root: PathBuf,
-    dir: PathBuf,
+    workspace: String,
+    /// This workspace's `.butter`.
+    workspace_dir: PathBuf,
+    /// The shared `.butter`, in the default workspace.
+    repo_dir: PathBuf,
     store: Store,
     config: Config,
     op_id: ObjectId,
     operation: Operation,
     view: View,
     /// Held until the repository is dropped. Closing the file releases it.
-    _lock: File,
+    _workspace_lock: File,
 }
 
 /// The current time in the local time zone.
@@ -60,6 +80,7 @@ impl Repo {
         let config = config::load(root, global_config)?;
         fs::create_dir(&dir).map_err(io_error(format!("creating {}", dir.display())))?;
         let store = Store::init(&dir.join("store"))?;
+        create_repo_id(&dir)?;
 
         let empty_tree = store.write(&Tree::default())?;
         let signature = signature(&config, now());
@@ -104,8 +125,8 @@ impl Repo {
         Repo::open(root, global_config, &mut || {})
     }
 
-    /// Opens the repository containing `start`. Calls `on_wait` if another
-    /// process holds the repository lock, then waits for it.
+    /// Opens the workspace containing `start`. Calls `on_wait` if another
+    /// command is using the workspace, then waits for it.
     pub fn open(
         start: &Path,
         global_config: Option<&Path>,
@@ -116,54 +137,59 @@ impl Repo {
             .find(|dir| dir.join(REPO_DIR).is_dir())
             .ok_or_else(|| Error::NotARepository(start.to_owned()))?
             .to_owned();
-        let dir = root.join(REPO_DIR);
-
-        let lock_path = dir.join(LOCK_FILE);
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(io_error(format!("opening {}", lock_path.display())))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                on_wait();
-                lock.lock()
-                    .map_err(io_error(format!("locking {}", lock_path.display())))?;
+        let workspace_dir = root.join(REPO_DIR);
+        let (repo_dir, workspace) = match read_trimmed(&workspace_dir.join(REPO_POINTER_FILE))? {
+            None => (workspace_dir.clone(), DEFAULT_WORKSPACE.to_owned()),
+            Some(repo_dir) => {
+                let name =
+                    read_trimmed(&workspace_dir.join(WORKSPACE_NAME_FILE))?.ok_or_else(|| {
+                        Error::Damaged(format!("{} names no workspace", workspace_dir.display()))
+                    })?;
+                (PathBuf::from(repo_dir), name)
             }
-            Err(TryLockError::Error(err)) => {
-                return Err(io_error(format!("locking {}", lock_path.display()))(err));
-            }
-        }
+        };
 
-        let op_id = read_op_head(&dir, &root)?;
-        let store = Store::open(&dir.join("store"));
+        let lock = lock_file(&workspace_dir.join(WORKSPACE_LOCK_FILE), on_wait)?;
+        let op_id = read_op_head(&repo_dir, &root)?;
+        let store = Store::open(&repo_dir.join("store"));
         store.remove_stray_files()?;
-        remove_checkout_leftovers(&dir)?;
+        remove_checkout_leftovers(&workspace_dir)?;
         let operation: Operation = store.read(&op_id)?;
         let view: View = store.read(&operation.view)?;
-        let config = config::load(&root, global_config)?;
+        let main_root = repo_dir.parent().unwrap_or(&root).to_owned();
+        let config = config::load(&main_root, global_config)?;
 
         Ok(Repo {
             root,
-            dir,
+            workspace,
+            workspace_dir,
+            repo_dir,
             store,
             config,
             op_id,
             operation,
             view,
-            _lock: lock,
+            _workspace_lock: lock,
         })
     }
 
+    /// The root of this workspace's files.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    pub(crate) fn dir(&self) -> &Path {
-        &self.dir
+    pub fn workspace_name(&self) -> &str {
+        &self.workspace
+    }
+
+    /// This workspace's `.butter` directory.
+    pub(crate) fn workspace_dir(&self) -> &Path {
+        &self.workspace_dir
+    }
+
+    /// The shared `.butter` directory, in the default workspace.
+    pub fn repo_dir(&self) -> &Path {
+        &self.repo_dir
     }
 
     pub fn store(&self) -> &Store {
@@ -186,13 +212,26 @@ impl Repo {
         &self.view
     }
 
-    /// The commit checked out in the default workspace.
+    /// The commit checked out in this workspace.
     pub fn working_copy_commit_id(&self) -> Result<ObjectId> {
+        self.workspace_commit(&self.workspace)
+    }
+
+    /// The commit checked out in the named workspace.
+    pub fn workspace_commit(&self, name: &str) -> Result<ObjectId> {
         self.view
             .workspaces
-            .get(DEFAULT_WORKSPACE)
+            .get(name)
             .map(|workspace| workspace.commit)
-            .ok_or_else(|| Error::Damaged("the default workspace has no commit".to_owned()))
+            .ok_or_else(|| Error::UnknownWorkspace(name.to_owned()))
+    }
+
+    /// The repository's random ID, created if this repository predates it.
+    pub fn repo_id(&self) -> Result<String> {
+        match read_trimmed(&self.repo_dir.join(REPO_ID_FILE))? {
+            Some(id) if is_repo_id(&id) => Ok(id),
+            _ => create_repo_id(&self.repo_dir),
+        }
     }
 
     /// A signature for the configured user at the current time.
@@ -228,26 +267,45 @@ impl Repo {
         }
     }
 
-    /// Records `view` as the new state of the repository.
-    pub fn commit_operation(
+    /// Loads the latest operation, which commands in other workspaces may
+    /// have recorded since this repository was opened.
+    pub fn reload(&mut self) -> Result<()> {
+        let op_id = read_op_head(&self.repo_dir, &self.root)?;
+        if op_id != self.op_id {
+            self.operation = self.store.read(&op_id)?;
+            self.view = self.store.read(&self.operation.view)?;
+            self.op_id = op_id;
+        }
+        Ok(())
+    }
+
+    /// Records an operation. `edit` changes the latest view, which may be
+    /// newer than the one this command started with, so it must describe the
+    /// change rather than replace the view wholesale.
+    pub fn transact(
         &mut self,
-        view: View,
         description: impl Into<String>,
         revert: Option<Revert>,
+        edit: impl FnOnce(&mut View) -> Result<()>,
     ) -> Result<ObjectId> {
+        let _lock = lock_file(&self.repo_dir.join(OP_LOCK_FILE), &mut || {})?;
+        self.reload()?;
+        let mut view = self.view.clone();
+        edit(&mut view)?;
+
         let operation = Operation {
             parents: vec![self.op_id],
             view: self.store.write(&view)?,
             time: now(),
             user: operation_user(&self.config),
             host: hostname(),
-            workspace: DEFAULT_WORKSPACE.to_owned(),
+            workspace: self.workspace.clone(),
             description: description.into(),
             revert,
         };
         let op_id = self.store.write(&operation)?;
         self.store.flush()?;
-        write_op_head(&self.dir, &op_id)?;
+        write_op_head(&self.repo_dir, &op_id)?;
 
         self.op_id = op_id;
         self.operation = operation;
@@ -288,6 +346,82 @@ fn hostname() -> String {
         .into_owned()
 }
 
+/// Opens and locks `path`, creating it if needed. Calls `on_wait` if
+/// another process holds the lock, then waits for it.
+fn lock_file(path: &Path, on_wait: &mut dyn FnMut()) -> Result<File> {
+    if let Some(dir) = path.parent() {
+        match fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(io_error(format!("creating {}", dir.display()))(err)),
+        }
+    }
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(io_error(format!("opening {}", path.display())))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            on_wait();
+            lock.lock()
+                .map_err(io_error(format!("locking {}", path.display())))?;
+        }
+        Err(TryLockError::Error(err)) => {
+            return Err(io_error(format!("locking {}", path.display()))(err));
+        }
+    }
+    Ok(lock)
+}
+
+/// Reads a small text file without its trailing newline, or `None` if it
+/// doesn't exist.
+fn read_trimmed(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text.trim_end_matches('\n').to_owned())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(io_error(format!("reading {}", path.display()))(err)),
+    }
+}
+
+fn is_repo_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Writes a new random repository ID, or returns the one another process
+/// wrote first.
+fn create_repo_id(repo_dir: &Path) -> Result<String> {
+    let path = repo_dir.join(REPO_ID_FILE);
+    let id = format!("{}{}", random_name(), random_name());
+    let tmp = repo_dir.join(format!(".{REPO_ID_FILE}.tmp-{}", random_name()));
+    let context = || format!("writing {}", path.display());
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(io_error(context()))?;
+    file.write_all(format!("{id}\n").as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(io_error(context()))?;
+    // Linking fails if the file exists, so the first writer's ID wins.
+    let linked = fs::hard_link(&tmp, &path);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => {
+            sync_dir(repo_dir).map_err(io_error(context()))?;
+            Ok(id)
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => match read_trimmed(&path)? {
+            Some(existing) if is_repo_id(&existing) => Ok(existing),
+            _ => Err(Error::Damaged(format!("{} is invalid", path.display()))),
+        },
+        Err(err) => Err(io_error(context())(err)),
+    }
+}
+
 /// Deletes files a crashed checkout left in its temporary directory.
 fn remove_checkout_leftovers(dir: &Path) -> Result<()> {
     let tmp = dir.join(crate::working_copy::CHECKOUT_TMP_DIR);
@@ -325,6 +459,9 @@ mod tests {
     fn init_then_open() {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repo::init(dir.path(), None).unwrap();
+        let repo_id = repo.repo_id().unwrap();
+        assert!(is_repo_id(&repo_id));
+        assert_eq!(repo.repo_id().unwrap(), repo_id);
         let commit_id = repo.working_copy_commit_id().unwrap();
         let op_id = repo.op_id();
         drop(repo);
@@ -374,14 +511,59 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut repo = Repo::init(dir.path(), None).unwrap();
         let first_op = repo.op_id();
-        let mut view = repo.view().clone();
-        view.heads.insert(ObjectId::from_bytes([7; 32]));
-        let op_id = repo.commit_operation(view.clone(), "test", None).unwrap();
+        let extra = ObjectId::from_bytes([7; 32]);
+        let op_id = repo
+            .transact("test", None, |view| {
+                view.heads.insert(extra);
+                Ok(())
+            })
+            .unwrap();
+        let view = repo.view().clone();
         drop(repo);
 
         let repo = Repo::open(dir.path(), None, &mut || {}).unwrap();
         assert_eq!(repo.op_id(), op_id);
         assert_eq!(repo.view(), &view);
+        assert!(repo.view().heads.contains(&extra));
         assert_eq!(repo.operation().parents, vec![first_op]);
+    }
+
+    #[test]
+    fn transactions_apply_on_top_of_newer_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = Repo::init(dir.path(), None).unwrap();
+        // A second handle, as another workspace's command would have.
+        let workspace_dir = dir.path().join(REPO_DIR);
+        let mut second = Repo {
+            root: first.root.clone(),
+            workspace: "other".to_owned(),
+            workspace_dir: workspace_dir.clone(),
+            repo_dir: workspace_dir.clone(),
+            store: Store::open(&workspace_dir.join("store")),
+            config: Config::default(),
+            op_id: first.op_id,
+            operation: first.operation.clone(),
+            view: first.view.clone(),
+            _workspace_lock: File::open(&workspace_dir).unwrap(),
+        };
+
+        let a = ObjectId::from_bytes([1; 32]);
+        let b = ObjectId::from_bytes([2; 32]);
+        let first_op = first
+            .transact("a", None, |view| {
+                view.heads.insert(a);
+                Ok(())
+            })
+            .unwrap();
+        second
+            .transact("b", None, |view| {
+                view.heads.insert(b);
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(second.view().heads.contains(&a) && second.view().heads.contains(&b));
+        assert_eq!(second.operation().parents, vec![first_op]);
+        assert_eq!(second.operation().workspace, "other");
     }
 }

@@ -24,6 +24,12 @@ pub enum Error {
     AmbiguousRevision { revision: String, count: usize },
     #[error("{0}")]
     InvalidRevision(String),
+    #[error("workspace {0:?} changed while this command ran; run it again")]
+    WorkspaceChanged(String),
+    #[error("commit is the working copy of workspace {0:?}; only that workspace can change it")]
+    OtherWorkspace(String),
+    #[error("there's no workspace named {0:?}")]
+    UnknownWorkspace(String),
     #[error("the root commit can't be changed")]
     RootCommit,
     #[error("there is no earlier operation to undo")]

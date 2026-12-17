@@ -13,7 +13,7 @@ pub use state::{FileState, State};
 
 use self::checkout::Expect;
 use self::journal::Journal;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::repo::Repo;
 
 pub struct Snapshot {
@@ -26,12 +26,12 @@ pub struct Snapshot {
 /// Records the files on disk in the working-copy commit. Every command runs
 /// this first, so changes are never lost.
 pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
-    if let Some(journal) = Journal::load(repo.dir())? {
+    if let Some(journal) = Journal::load(repo.workspace_dir())? {
         // The files are partway between two trees. Finish moving them, so
         // the half-updated files are never recorded as edits.
         finish_checkout(repo, &journal, Expect::EitherTree)?;
     }
-    let state = State::load(repo.dir())?;
+    let state = State::load(repo.workspace_dir())?;
     let previous_commit = state.commit_id;
     let previous_tree = state.tree_id;
     let scan = scan::scan(repo.store(), repo.root(), state)?;
@@ -46,7 +46,7 @@ pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
             snapshot_time_ns: scan.time_ns,
             files: scan.files,
         }
-        .save(repo.dir())?;
+        .save(repo.workspace_dir())?;
         update_files(repo)?;
         return Ok(Snapshot {
             operation: None,
@@ -64,9 +64,10 @@ pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
             ..commit
         };
         new_commit_id = repo.store().write(&rewritten)?;
-        let mut view = repo.view().clone();
-        replace_commit(&mut view, commit_id, new_commit_id);
-        operation = Some(repo.commit_operation(view, "snapshot working copy", None)?);
+        let workspace = repo.workspace_name().to_owned();
+        operation = Some(repo.transact("snapshot working copy", None, |view| {
+            move_workspace(view, &workspace, commit_id, new_commit_id)
+        })?);
     }
 
     if scan.changed || new_commit_id != previous_commit {
@@ -76,7 +77,7 @@ pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
             snapshot_time_ns: scan.time_ns,
             files: scan.files,
         }
-        .save(repo.dir())?;
+        .save(repo.workspace_dir())?;
     }
 
     Ok(Snapshot {
@@ -89,30 +90,30 @@ pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
 /// this after an operation that moves the working copy to another tree, once
 /// the operation is recorded, so a crash can't lose track of the files.
 pub fn update_files(repo: &Repo) -> Result<()> {
-    let mut state = State::load(repo.dir())?;
+    let mut state = State::load(repo.workspace_dir())?;
     let commit_id = repo.working_copy_commit_id()?;
     let tree_id = repo.read_commit(&commit_id)?.tree;
     if state.tree_id == tree_id {
         state.commit_id = commit_id;
-        return state.save(repo.dir());
+        return state.save(repo.workspace_dir());
     }
     let journal = Journal {
         from_tree: state.tree_id,
         to_tree: tree_id,
         commit_id,
     };
-    journal.save(repo.dir())?;
+    journal.save(repo.workspace_dir())?;
     finish_checkout(repo, &journal, Expect::Tracked)
 }
 
 /// Checks out the journal's target tree, saves the new state, and removes
 /// the journal.
 fn finish_checkout(repo: &Repo, journal: &Journal, expect: Expect) -> Result<()> {
-    let state = State::load(repo.dir())?;
+    let state = State::load(repo.workspace_dir())?;
     let files = checkout::checkout(
         repo.store(),
         repo.root(),
-        repo.dir(),
+        repo.workspace_dir(),
         &journal.from_tree,
         &journal.to_tree,
         &state.files,
@@ -124,30 +125,39 @@ fn finish_checkout(repo: &Repo, journal: &Journal, expect: Expect) -> Result<()>
         snapshot_time_ns: state.snapshot_time_ns,
         files,
     }
-    .save(repo.dir())?;
-    Journal::remove(repo.dir())
+    .save(repo.workspace_dir())?;
+    Journal::remove(repo.workspace_dir())
 }
 
 /// Records that the working copy now belongs to the view's working-copy
 /// commit, after an operation that changed the commit but not its tree.
 pub(crate) fn record_unchanged_tree(repo: &Repo) -> Result<()> {
-    let mut state = State::load(repo.dir())?;
+    let mut state = State::load(repo.workspace_dir())?;
     let commit_id = repo.working_copy_commit_id()?;
     debug_assert_eq!(repo.read_commit(&commit_id)?.tree, state.tree_id);
     state.commit_id = commit_id;
-    state.save(repo.dir())
+    state.save(repo.workspace_dir())
 }
 
-/// Points everything in `view` that referred to `old` at `new` instead.
-pub(crate) fn replace_commit(view: &mut View, old: ObjectId, new: ObjectId) {
-    if view.heads.remove(&old) {
-        view.heads.insert(new);
+/// Moves a workspace from commit `old` to `new`, which replaces `old` as a
+/// head. Fails if another command moved the workspace in the meantime.
+pub(crate) fn move_workspace(
+    view: &mut View,
+    workspace: &str,
+    old: ObjectId,
+    new: ObjectId,
+) -> Result<()> {
+    let entry = view
+        .workspaces
+        .get_mut(workspace)
+        .ok_or_else(|| Error::UnknownWorkspace(workspace.to_owned()))?;
+    if entry.commit != old {
+        return Err(Error::WorkspaceChanged(workspace.to_owned()));
     }
-    for workspace in view.workspaces.values_mut() {
-        if workspace.commit == old {
-            workspace.commit = new;
-        }
-    }
+    entry.commit = new;
+    view.heads.remove(&old);
+    view.heads.insert(new);
+    Ok(())
 }
 
 #[cfg(test)]

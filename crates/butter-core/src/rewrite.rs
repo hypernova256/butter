@@ -1,13 +1,13 @@
 //! Creating and rewriting commits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use butter_store::{ChangeId, Commit, ObjectId};
 
 use crate::error::{Error, Result};
 use crate::repo::Repo;
 use crate::revision::visible_commits;
-use crate::working_copy::{self, replace_commit};
+use crate::working_copy::{self, move_workspace};
 
 /// Starts a new, empty working-copy commit on top of the current one.
 pub fn new_commit(repo: &mut Repo, description: String) -> Result<ObjectId> {
@@ -24,24 +24,23 @@ pub fn new_commit(repo: &mut Repo, description: String) -> Result<ObjectId> {
     };
     let commit_id = repo.store().write(&commit)?;
 
-    let mut view = repo.view().clone();
-    view.heads.remove(&parent_id);
-    view.heads.insert(commit_id);
-    for workspace in view.workspaces.values_mut() {
-        if workspace.commit == parent_id {
-            workspace.commit = commit_id;
-        }
-    }
-    repo.commit_operation(view, "new empty commit", None)?;
+    let workspace = repo.workspace_name().to_owned();
+    repo.transact("new empty commit", None, |view| {
+        move_workspace(view, &workspace, parent_id, commit_id)
+    })?;
     working_copy::record_unchanged_tree(repo)?;
     Ok(commit_id)
 }
 
-/// Changes a commit's description. Its descendants are rewritten onto the
-/// new version with their trees unchanged.
+/// Changes a commit's description. Descendants are rewritten onto the new
+/// version with their trees unchanged, except those other workspaces are
+/// built on: they stay on the old version until their workspace moves them.
 pub fn describe(repo: &mut Repo, id: ObjectId, description: String) -> Result<ObjectId> {
     if id == ObjectId::ROOT {
         return Err(Error::RootCommit);
+    }
+    if let Some(owner) = other_workspace_at(repo, id) {
+        return Err(Error::OtherWorkspace(owner));
     }
     let commit = repo.read_commit(&id)?;
     if commit.description == description {
@@ -56,27 +55,61 @@ pub fn describe(repo: &mut Repo, id: ObjectId, description: String) -> Result<Ob
     let new_id = repo.store().write(&rewritten)?;
 
     let mut replaced = HashMap::from([(id, new_id)]);
-    rewrite_descendants(repo, &mut replaced)?;
+    let tips = rewrite_descendants(repo, &mut replaced)?;
 
-    let mut view = repo.view().clone();
-    for (old, new) in &replaced {
-        replace_commit(&mut view, *old, *new);
-    }
+    let workspace = repo.workspace_name().to_owned();
     let short_change: String = change.to_letters().chars().take(8).collect();
-    repo.commit_operation(view, format!("describe commit {short_change}"), None)?;
+    repo.transact(format!("describe commit {short_change}"), None, |view| {
+        for (old, new) in &replaced {
+            view.heads.remove(old);
+            if let Some(entry) = view.workspaces.get_mut(&workspace)
+                && entry.commit == *old
+            {
+                entry.commit = *new;
+            }
+        }
+        view.heads.extend(tips.iter().map(|tip| replaced[tip]));
+        Ok(())
+    })?;
     working_copy::record_unchanged_tree(repo)?;
     Ok(new_id)
 }
 
-/// Rewrites every visible descendant of the commits in `replaced` to point at
-/// their new versions, adding each rewrite to `replaced`. This keeps each
+/// The workspace other than this one whose working copy is `id`, if any.
+fn other_workspace_at(repo: &Repo, id: ObjectId) -> Option<String> {
+    repo.view()
+        .workspaces
+        .iter()
+        .find(|(name, workspace)| workspace.commit == id && *name != repo.workspace_name())
+        .map(|(name, _)| name.clone())
+}
+
+/// Rewrites the visible descendants of the commits in `replaced` to point at
+/// their new versions, adding each rewrite to `replaced`, and returns the
+/// rewritten commits that have no rewritten children. This keeps each
 /// descendant's tree, so it's only correct when the replaced commits' trees
 /// didn't change.
-fn rewrite_descendants(repo: &Repo, replaced: &mut HashMap<ObjectId, ObjectId>) -> Result<()> {
+///
+/// Commits another workspace is built on aren't rewritten. That workspace
+/// keeps building on the old versions until it moves itself.
+fn rewrite_descendants(
+    repo: &Repo,
+    replaced: &mut HashMap<ObjectId, ObjectId>,
+) -> Result<Vec<ObjectId>> {
+    let others: Vec<ObjectId> = repo
+        .view()
+        .workspaces
+        .iter()
+        .filter(|(name, _)| *name != repo.workspace_name())
+        .map(|(_, workspace)| workspace.commit)
+        .collect();
     let commits = visible_commits(repo)?;
+    let protected = ancestors(&commits, &others);
+
     // Parents come after children in `commits`, so walk it backwards.
     for (id, commit) in commits.into_iter().rev() {
-        if replaced.contains_key(&id) || !commit.parents.iter().any(|p| replaced.contains_key(p)) {
+        let has_rewritten_parent = commit.parents.iter().any(|p| replaced.contains_key(p));
+        if replaced.contains_key(&id) || !has_rewritten_parent || protected.contains(&id) {
             continue;
         }
         let parents = commit
@@ -91,7 +124,36 @@ fn rewrite_descendants(repo: &Repo, replaced: &mut HashMap<ObjectId, ObjectId>) 
         };
         replaced.insert(id, repo.store().write(&rebased)?);
     }
-    Ok(())
+
+    let mut has_rewritten_child = HashSet::new();
+    for new in replaced.values() {
+        for parent in repo.read_commit(new)?.parents {
+            has_rewritten_child.insert(parent);
+        }
+    }
+    Ok(replaced
+        .iter()
+        .filter(|(_, new)| !has_rewritten_child.contains(*new))
+        .map(|(old, _)| *old)
+        .collect())
+}
+
+/// `starts` and all their ancestors among `commits`.
+fn ancestors(commits: &[(ObjectId, Commit)], starts: &[ObjectId]) -> HashSet<ObjectId> {
+    let parents: HashMap<ObjectId, &[ObjectId]> = commits
+        .iter()
+        .map(|(id, commit)| (*id, commit.parents.as_slice()))
+        .collect();
+    let mut found = HashSet::new();
+    let mut pending = starts.to_vec();
+    while let Some(id) = pending.pop() {
+        if found.insert(id)
+            && let Some(parents) = parents.get(&id)
+        {
+            pending.extend(parents.iter().copied());
+        }
+    }
+    found
 }
 
 #[cfg(test)]

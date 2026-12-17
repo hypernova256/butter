@@ -36,10 +36,13 @@ pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
     let view: View = repo.store().read(&parent.view)?;
 
     let short_id: String = target_id.to_hex().chars().take(8).collect();
-    repo.commit_operation(
-        view,
+    repo.transact(
         format!("undo operation {short_id}"),
         Some(Revert::Undo(target_id)),
+        |current| {
+            *current = view;
+            Ok(())
+        },
     )?;
     working_copy::update_files(repo)?;
     Ok(target_id)

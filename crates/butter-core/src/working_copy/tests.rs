@@ -259,7 +259,11 @@ fn finishes_an_interrupted_undo() {
     snapshot(&mut repo).unwrap();
 
     // Record the undo, but "crash" before updating the files.
-    repo.commit_operation(before, "undo", None).unwrap();
+    repo.transact("undo", None, |view| {
+        *view = before;
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(
         fs::read_to_string(root.join("file")).unwrap(),
         "v2 is longer"
@@ -331,11 +335,11 @@ fn tree_of(repo: &Repo, entries: &[(&str, EntryKind, &str)]) -> butter_store::Ob
 /// Snapshots, then checks out `to` the way undo would.
 fn checkout_to(repo: &mut Repo, to: butter_store::ObjectId) -> crate::Result<()> {
     super::snapshot(repo)?;
-    let state = State::load(repo.dir())?;
+    let state = State::load(repo.workspace_dir())?;
     checkout::checkout(
         repo.store(),
         repo.root(),
-        repo.dir(),
+        repo.workspace_dir(),
         &state.tree_id,
         &to,
         &state.files,
@@ -418,7 +422,7 @@ fn the_next_command_finishes_an_interrupted_checkout() {
     write(root, "a", "old a");
     write(root, "b", "old b");
     super::snapshot(&mut repo).unwrap();
-    let from = State::load(repo.dir()).unwrap().tree_id;
+    let from = State::load(repo.workspace_dir()).unwrap().tree_id;
     let to = tree_of(
         &repo,
         &[
@@ -435,15 +439,16 @@ fn the_next_command_finishes_an_interrupted_checkout() {
         ..repo.read_commit(&commit_id).unwrap()
     };
     let new_commit = repo.store().write(&commit).unwrap();
-    let mut view = repo.view().clone();
-    replace_commit(&mut view, commit_id, new_commit);
-    repo.commit_operation(view, "move", None).unwrap();
+    repo.transact("move", None, |view| {
+        move_workspace(view, "default", commit_id, new_commit)
+    })
+    .unwrap();
     Journal {
         from_tree: from,
         to_tree: to,
         commit_id: new_commit,
     }
-    .save(repo.dir())
+    .save(repo.workspace_dir())
     .unwrap();
     write(root, "a", "new a");
     fs::remove_file(root.join("b")).unwrap();
@@ -461,7 +466,7 @@ fn the_next_command_finishes_an_interrupted_checkout() {
     );
     assert_eq!(fs::read_to_string(root.join("c")).unwrap(), "new c");
     assert!(!root.join("b").exists());
-    assert!(Journal::load(repo.dir()).unwrap().is_none());
+    assert!(Journal::load(repo.workspace_dir()).unwrap().is_none());
 }
 
 #[test]
