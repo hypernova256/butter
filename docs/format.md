@@ -249,14 +249,18 @@ namespace `butter-remove`, joined as for reviews below:
 
 ```text
 butter removal v1
+repository <the repository's ID, from .butter/repo_id>
 object <blob ID, 64 lowercase hex digits>
 reviewer <name>
 time <milliseconds since the Unix epoch>
 ```
 
 A removal only explains why a blob is missing: a blob that's present is
-always used. It counts only if signed by a trusted reviewer, and a blob
-missing without one is damage. Removals are local and never pushed.
+always used. It counts only if signed by a trusted reviewer for this
+repository and this blob, and only while no visible commit holds the blob:
+a blob a visible commit needs is damage when it's missing, whatever any
+record says, and so is a blob missing without a record that counts.
+Removals are local and never pushed.
 
 ## Review attestations
 

@@ -477,16 +477,18 @@ and ignored. Event numbers come from `butter timeline`.
 Edit events refer to whole trees, so a file an agent made and deleted, or
 changed again, before anything was committed stays in the object store.
 Those files are never pushed, and nobody reviews them with the commit.
-`butter timeline` scans the files a change's edits added or changed that
-its commit doesn't have, and warns about any with what may be a secret, and
-`butter push` does the same for the events it uploads. Push keeps a
+`butter timeline` scans the files a change's edits added or changed whose
+contents its commit doesn't have, and warns about any with what may be a
+secret, and `butter push` does the same for the events it uploads. Push keeps a
 reviewed timeline it would otherwise drop while such a file is left, since
 only the timeline can name it. `butter remove-file <event> <path>` deletes
 the file's contents, as a reviewer, and keeps a signed record of who did,
 so the timeline shows `[removed by <reviewer>]` and `butter verify` knows
-the gap is meant. Contents a visible commit holds can't be removed. Undo and
-redo refuse to go back to files whose contents are gone. Removal is local
-only: hosts never receive these files, so they have nothing to remove.
+the gap is meant. The reviewer sees the contents' size and what the scanner
+found before signing. Contents a visible commit holds can't be removed, and
+a record never excuses them going missing. Undo and redo refuse to go back
+to files whose contents are gone. Removal is local only: a push sends only
+what visible commits hold, so hosts never receive these contents.
 
 #### Scanner
 
@@ -680,9 +682,16 @@ descendants, which nothing depends on, since sync uses bookmarks.
 - `butter remove-file` deletes a file's contents but not its name, which
   stays in the timeline's trees. Contents a pushed or otherwise visible
   commit holds can't be removed, here or on a host; that needs rewriting
-  history. Checking takes a walk of every visible commit's files.
-- `butter timeline` scans leftover files again each time, up to 1 MiB each,
-  without caching what it found. Files left by a timeline that push dropped
+  history. Checking takes a walk of every visible commit's files, done
+  again under the operation lock, stalling other workspaces' commands, if
+  an operation happened between planning and removing.
+- Before signing a removal, the reviewer isn't told whether other changes'
+  timelines refer to the same contents, which the removal takes from them
+  too. The path shown comes from the journal, which anyone who can write
+  it can change; what's signed is the contents' ID, and the size and
+  findings shown are read from those contents.
+- `butter timeline` and `butter push` scan leftover files again each time,
+  up to 1 MiB each, without caching what they found. Files left by a timeline that push dropped
   before any of them had a finding stay in the store with nothing referring
   to them, until butter has garbage collection.
 - Text is scanned whole before it's cut to fit, the cut never goes through
