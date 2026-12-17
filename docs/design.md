@@ -646,7 +646,10 @@ Each command holds its own workspace's lock for its whole run, and a
 repository-wide lock only while it records an operation. Commands that only
 read, such as `log`, `diff`, and `status`, let go of the workspace's lock
 once they've snapshotted it, so a `butter log` waiting on a pager doesn't
-make hooks wait and drop their events. An operation is
+make hooks wait and drop their events. Commands that talk to a host, `fetch`, `push`,
+and `remote`, do the same, and take the lock back only for the moment they
+record an operation. They may wait for it while holding a remote's lock, so
+no command waits for a remote's lock while holding a workspace's. An operation is
 applied as a change on top of the latest view, so commands in different
 workspaces run at the same time.
 
@@ -714,10 +717,6 @@ descendants, which nothing depends on, since sync uses bookmarks.
   it's recorded; an agent's name, model, and session aren't scanned.
 - Deleting a journal removes the file, but SSDs, copy-on-write filesystems,
   and backups can keep the old data. Butter can't promise secure erasure.
-- `butter fetch`, `push`, and `remote clean` hold the workspace's lock
-  across network calls, since fetch and push record an operation at the
-  end. A slow host makes hooks in that workspace wait, and drop their event
-  after 5 seconds.
 - Hook events follow the agent's current directory, so an agent that changes
   into another repository records its events there.
 - The OpenCode plugin and Pi extension follow those harnesses' documented
