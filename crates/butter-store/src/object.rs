@@ -343,6 +343,11 @@ impl StoredObject for Commit {
         };
         r.finish()?;
         validate_parents(&commit.parents)?;
+        if commit.tree == ObjectId::ROOT || commit.change_id == ChangeId::ROOT {
+            return Err(DecodeError::new(
+                "a commit's tree and change ID can't be all zeros",
+            ));
+        }
         Ok(commit)
     }
 }
