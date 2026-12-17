@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use butter_scan::Scanner;
 use butter_store::durable::{random_name, sync_dir};
-use butter_store::{Actor, Agent, ChangeId, Event, EventKind, Finding};
+use butter_store::{Actor, Agent, ChangeId, Event, EventKind, Finding, ObjectId};
 
 use crate::error::{Result, io_error};
 use crate::repo::{Repo, now};
@@ -46,11 +46,11 @@ const TRUNCATED: &str = "… (truncated)";
 /// A cut never splits a secret: if one crosses the cut, the text is cut
 /// before it, so a secret is either kept whole, where the scanner finds and
 /// redacts it, or left out.
-pub fn truncate(text: String, max: usize) -> String {
+pub fn truncate(scanner: &Scanner, text: String, max: usize) -> String {
     if text.len() <= max {
         return text;
     }
-    let secrets: Vec<String> = Scanner::default_rules()
+    let secrets: Vec<String> = scanner
         .scan(&text)
         .into_iter()
         .map(|finding| text[finding.start..finding.end].to_owned())
@@ -92,8 +92,8 @@ pub fn truncate_avoiding(mut text: String, max: usize, secrets: &[String]) -> St
 
 /// The secrets in a tool's JSON input, as they appear in its decoded string
 /// values, so cutting those strings can avoid them.
-pub fn secrets_in_json(input: &str) -> Vec<String> {
-    Scanner::default_rules()
+pub fn secrets_in_json(scanner: &Scanner, input: &str) -> Vec<String> {
+    scanner
         .scan_json(input)
         .into_iter()
         .map(|finding| {
@@ -104,8 +104,7 @@ pub fn secrets_in_json(input: &str) -> Vec<String> {
 }
 
 /// The secrets in an event's text, as findings.
-fn scan(kind: &EventKind) -> Vec<Finding> {
-    let scanner = Scanner::default_rules();
+fn scan(scanner: &Scanner, kind: &EventKind) -> Vec<Finding> {
     let found = match kind {
         EventKind::ToolCall { input, .. } => scanner.scan_json(input),
         _ => kind
@@ -129,9 +128,9 @@ fn scan(kind: &EventKind) -> Vec<Finding> {
 /// are combined with a scan using the current rules, since stored findings
 /// can be missing from older events or removed by anyone who can write the
 /// journal.
-pub fn redact(event: &Event) -> (Event, Vec<String>) {
+pub fn redact(scanner: &Scanner, event: &Event) -> (Event, Vec<String>) {
     let mut findings = event.findings.clone();
-    findings.extend(scan(&event.kind));
+    findings.extend(scan(scanner, &event.kind));
     let mut rules: Vec<String> = Vec::new();
     for finding in &findings {
         if !rules.contains(&finding.rule) {
@@ -141,29 +140,40 @@ pub fn redact(event: &Event) -> (Event, Vec<String>) {
     (event.redacted_with(&findings), rules)
 }
 
+/// An edit happening now, from one tree to another. Edits have no text, so
+/// nothing is scanned.
+pub fn edit_event(actor: Actor, before: ObjectId, after: ObjectId) -> Event {
+    Event {
+        time: now(),
+        actor,
+        kind: EventKind::Edit { before, after },
+        findings: Vec::new(),
+    }
+}
+
 /// An event happening now. Text is truncated to its limit and scanned for
 /// secrets.
-pub fn event(actor: Actor, kind: EventKind) -> Event {
+pub fn event(scanner: &Scanner, actor: Actor, kind: EventKind) -> Event {
     let kind = match kind {
         EventKind::Prompt { text } => EventKind::Prompt {
-            text: truncate(text, MAX_TEXT_LEN),
+            text: truncate(scanner, text, MAX_TEXT_LEN),
         },
         EventKind::Reply { text } => EventKind::Reply {
-            text: truncate(text, MAX_TEXT_LEN),
+            text: truncate(scanner, text, MAX_TEXT_LEN),
         },
         EventKind::Summary { text } => EventKind::Summary {
-            text: truncate(text, MAX_TEXT_LEN),
+            text: truncate(scanner, text, MAX_TEXT_LEN),
         },
         EventKind::ToolCall { tool, input } => EventKind::ToolCall {
-            tool: truncate(tool, MAX_TEXT_LEN),
-            input: truncate(input, MAX_TOOL_INPUT_LEN),
+            tool: truncate(scanner, tool, MAX_TEXT_LEN),
+            input: truncate(scanner, input, MAX_TOOL_INPUT_LEN),
         },
         EventKind::Marker { label } => EventKind::Marker {
-            label: truncate(label, MAX_TEXT_LEN),
+            label: truncate(scanner, label, MAX_TEXT_LEN),
         },
         other => other,
     };
-    let findings = scan(&kind);
+    let findings = scan(scanner, &kind);
     Event {
         time: now(),
         actor,
@@ -391,7 +401,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(&text[finding.start as usize..finding.end as usize], TOKEN);
-        let (shown, rules) = redact(&event);
+        let (shown, rules) = redact(Scanner::default_rules(), &event);
         assert_eq!(
             shown.kind.text(),
             Some("use [auto-redacted: github-pat] for the API")
@@ -402,13 +412,16 @@ mod tests {
         // Showing rescans, so removing stored findings doesn't reveal it.
         let mut stripped = event.clone();
         stripped.findings.clear();
-        assert_eq!(redact(&stripped).0.kind.text(), shown.kind.text());
+        assert_eq!(
+            redact(Scanner::default_rules(), &stripped).0.kind.text(),
+            shown.kind.text()
+        );
     }
 
     #[test]
     fn truncating_never_splits_a_secret() {
         let text = format!("{}{TOKEN} and more", "x ".repeat(40));
-        let cut = truncate(text, 100);
+        let cut = truncate(Scanner::default_rules(), text, 100);
         assert!(!cut.contains("ghp_"), "{cut}");
         assert!(cut.ends_with(TRUNCATED), "{cut}");
     }
@@ -420,7 +433,7 @@ mod tests {
             "-----BEGIN OPENSSH PRIVATE KEY-----\n{body}-----END OPENSSH PRIVATE KEY-----\n"
         );
         let text = format!("my key:\n{key}thanks");
-        let cut = truncate(text, 2048);
+        let cut = truncate(Scanner::default_rules(), text, 2048);
         assert!(!cut.contains("QUJD"), "{cut}");
     }
 
@@ -439,15 +452,19 @@ mod tests {
 
     #[test]
     fn truncates_on_character_boundaries() {
-        assert_eq!(truncate("short".to_owned(), 100), "short");
+        assert_eq!(
+            truncate(Scanner::default_rules(), "short".to_owned(), 100),
+            "short"
+        );
         let long = "é".repeat(100);
-        let cut = truncate(long, 50);
+        let cut = truncate(Scanner::default_rules(), long, 50);
         assert!(cut.len() <= 50, "{}", cut.len());
         assert!(cut.ends_with(TRUNCATED));
     }
 
     fn summary(text: &str) -> Event {
         event(
+            Scanner::default_rules(),
             Actor::Agent(Agent {
                 name: "Builder".to_owned(),
                 ..Agent::default()

@@ -74,6 +74,9 @@ pub struct Repo {
     op_id: ObjectId,
     operation: Operation,
     view: View,
+    /// The secret scanner for this repository's rules, made when first
+    /// needed, and messages about rules it left out.
+    scanner: std::sync::OnceLock<(butter_scan::Scanner, Vec<String>)>,
     /// Held until the repository is dropped. Closing the file releases it.
     /// `None` for a repository opened only for reading.
     _workspace_lock: Option<File>,
@@ -271,6 +274,7 @@ impl Repo {
             op_id,
             operation,
             view,
+            scanner: std::sync::OnceLock::new(),
             _workspace_lock: lock,
         }))
     }
@@ -341,6 +345,32 @@ impl Repo {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// The secret scanner: butter's default rules with this repository's
+    /// configured changes.
+    pub fn scanner(&self) -> &butter_scan::Scanner {
+        &self.scanner_and_warnings().0
+    }
+
+    /// Why configured secret rules were left out, if any were.
+    pub fn scanner_warnings(&self) -> &[String] {
+        &self.scanner_and_warnings().1
+    }
+
+    fn scanner_and_warnings(&self) -> &(butter_scan::Scanner, Vec<String>) {
+        self.scanner.get_or_init(|| {
+            let secrets = &self.config.secrets;
+            let custom = butter_scan::Customization {
+                rules: secrets.rules.clone(),
+                disabled: secrets.disabled.clone(),
+                allowlists: secrets.allowlists.clone(),
+            };
+            let (rules, warnings) = butter_scan::RuleSet::default_rules().customize(custom);
+            let scanner =
+                butter_scan::Scanner::new(rules).expect("customized rules are checked to compile");
+            (scanner, warnings)
+        })
     }
 
     pub fn config(&self) -> &Config {
@@ -877,6 +907,7 @@ mod tests {
             op_id: first.op_id,
             operation: first.operation.clone(),
             view: first.view.clone(),
+            scanner: std::sync::OnceLock::new(),
             _workspace_lock: None,
         };
 

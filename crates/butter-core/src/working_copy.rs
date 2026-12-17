@@ -5,7 +5,7 @@ mod journal;
 mod scan;
 mod state;
 
-use butter_store::{Actor, Commit, Event, EventKind, ObjectId, View};
+use butter_store::{Actor, Commit, Event, ObjectId, View};
 
 pub(crate) use checkout::CHECKOUT_TMP_DIR;
 pub use scan::{Skipped, write_tree};
@@ -97,13 +97,7 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
     let mut new_commit_id = commit_id;
     let mut operation = None;
     let events: Vec<Event> = if scan.tree_id != commit.tree {
-        let edit = timeline::event(
-            recording.editor,
-            EventKind::Edit {
-                before: commit.tree,
-                after: scan.tree_id,
-            },
-        );
+        let edit = timeline::edit_event(recording.editor, commit.tree, scan.tree_id);
         let rewritten = Commit {
             tree: scan.tree_id,
             committer: repo.signature(),

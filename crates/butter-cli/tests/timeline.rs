@@ -409,3 +409,24 @@ fn secrets_in_shell_commands_and_cut_input_are_never_shown() {
         assert!(!shown.contains(&api_key[..12]), "{shown}");
     }
 }
+
+#[test]
+fn project_rules_add_redactions_but_cant_remove_them() {
+    let repo = TestRepo::new();
+    repo.write(
+        ".butter.toml",
+        "[[secrets.rules]]\nid = \"acme-token\"\nregex = 'acme_[a-z0-9]{12}'\nkeywords = [\"acme_\"]\n\n\
+         [secrets]\ndisabled = [\"github-pat\"]\n",
+    );
+    let token = ["ghp_8xZq2Lm4Rt7Vw1Ny5K", "b9Pc3Hd6Fj0Sg2Ue4A"].concat();
+    claude(
+        &repo,
+        json!({
+            "cwd": repo.root.to_str().unwrap(), "hook_event_name": "UserPromptSubmit",
+            "prompt": format!("use acme_a1b2c3d4e5f6 and {token}")
+        }),
+    );
+    let human = repo.butter(&["timeline"]);
+    assert!(human.contains("[auto-redacted: acme-token]"), "{human}");
+    assert!(human.contains("[auto-redacted: github-pat]"), "{human}");
+}

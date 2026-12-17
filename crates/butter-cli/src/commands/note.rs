@@ -30,7 +30,7 @@ fn record(global: &ui::Global, kind: EventKind) -> Result<()> {
     let mut repo = ui::open_repo(global)?;
     let me = person(&repo);
     let mut recording = Recording::edits_by(me.clone());
-    recording.after_edit.push(event(me, kind));
+    recording.after_edit.push(event(repo.scanner(), me, kind));
     snapshot_with(&mut repo, recording)?;
     Ok(())
 }

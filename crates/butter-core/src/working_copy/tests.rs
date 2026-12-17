@@ -535,6 +535,7 @@ fn snapshots_record_edits_and_events_in_the_timeline() {
     });
     write(root, "a.txt", "by the agent");
     let tool = crate::timeline::event(
+        butter_scan::Scanner::default_rules(),
         agent.clone(),
         EventKind::ToolCall {
             tool: "Edit".to_owned(),

@@ -33,8 +33,11 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     // local timeline.
     let shown: Vec<(Event, Vec<String>)> = events(&repo, &commit.change_id)?
         .iter()
-        .map(redact)
+        .map(|event| redact(repo.scanner(), event))
         .collect();
+    for warning in repo.scanner_warnings() {
+        eprintln!("warning: {warning}");
+    }
     let mut out = ui::stdout();
 
     if args.json {

@@ -7,6 +7,7 @@ use butter_core::Repo;
 use butter_core::config::global_config_path;
 use butter_core::timeline::{event, person};
 use butter_core::working_copy::{Recording, snapshot_with};
+use butter_scan::Scanner;
 use butter_store::{Actor, Agent, EventKind};
 use clap::{Subcommand, ValueEnum};
 use serde_json::Value;
@@ -166,7 +167,7 @@ fn record(global: &ui::Global, format: Format) -> Result<()> {
 /// are kept, and for every tool, values under keys that hold contents are
 /// replaced with their size. The result always fits the timeline's limit for
 /// tool input and is always valid JSON.
-fn tool_input(tool: &str, input: Option<Value>) -> String {
+fn tool_input(scanner: &Scanner, tool: &str, input: Option<Value>) -> String {
     let Some(mut input) = input else {
         return String::new();
     };
@@ -181,16 +182,16 @@ fn tool_input(tool: &str, input: Option<Value>) -> String {
     } else {
         strip_content_keys(&mut input);
     }
-    fit(input)
+    fit(scanner, input)
 }
 
 /// Shrinks `input` until its JSON fits the timeline's limit for tool input:
 /// first by cutting strings shorter, then by dropping trailing array items.
-fn fit(mut input: Value) -> String {
+fn fit(scanner: &Scanner, mut input: Value) -> String {
     // Some secrets are recognized only with their key, such as
     // `"API_KEY": "..."`, so find them in the whole input before any string
     // is cut, and never cut through one.
-    let secrets = butter_core::timeline::secrets_in_json(&input.to_string());
+    let secrets = butter_core::timeline::secrets_in_json(scanner, &input.to_string());
     let limit = butter_core::timeline::MAX_TOOL_INPUT_LEN;
     for max_string in [MAX_INPUT_STRING_LEN, 512, 128, 32] {
         cut_strings(&mut input, max_string, &secrets);
@@ -325,12 +326,16 @@ fn agent(repo: &Repo, harness: &str, name: String, model: String, session: Strin
         .unwrap_or_default();
     let pick = |given: String, known: String| {
         let value = if given.is_empty() { known } else { given };
-        butter_core::timeline::truncate(value, MAX_AGENT_FIELD_LEN)
+        butter_core::timeline::truncate(repo.scanner(), value, MAX_AGENT_FIELD_LEN)
     };
     Actor::Agent(Agent {
         name: pick(name, known.name),
         model: pick(model, known.model),
-        harness: butter_core::timeline::truncate(harness.to_owned(), MAX_AGENT_FIELD_LEN),
+        harness: butter_core::timeline::truncate(
+            repo.scanner(),
+            harness.to_owned(),
+            MAX_AGENT_FIELD_LEN,
+        ),
         session: pick(session, known.session),
     })
 }
@@ -338,6 +343,7 @@ fn agent(repo: &Repo, harness: &str, name: String, model: String, session: Strin
 /// Maps a Claude Code or Codex hook event. Events butter doesn't record
 /// return `None`.
 fn claude_style(repo: &Repo, harness: &str, input: Input) -> Option<Recording> {
+    let scanner = repo.scanner();
     let agent = agent(
         repo,
         harness,
@@ -353,18 +359,20 @@ fn claude_style(repo: &Repo, harness: &str, input: Input) -> Option<Recording> {
             recording.editor = me.clone();
             recording.after_edit = vec![
                 event(
+                    scanner,
                     agent,
                     EventKind::Marker {
                         label: "turn".to_owned(),
                     },
                 ),
-                event(me, EventKind::Prompt { text: input.prompt }),
+                event(scanner, me, EventKind::Prompt { text: input.prompt }),
             ];
         }
         "PostToolUse" | "PostToolUseFailure" => {
             // Tool output isn't recorded, only what the agent asked for.
-            let tool_input = tool_input(&input.tool_name, input.tool_input);
+            let tool_input = tool_input(scanner, &input.tool_name, input.tool_input);
             recording.before_edit = vec![event(
+                scanner,
                 agent,
                 EventKind::ToolCall {
                     tool: input.tool_name,
@@ -375,7 +383,8 @@ fn claude_style(repo: &Repo, harness: &str, input: Input) -> Option<Recording> {
         "Stop" | "SubagentStop" => {
             let reply = input.last_assistant_message;
             if !reply.is_empty() {
-                recording.after_edit = vec![event(agent, EventKind::Reply { text: reply })];
+                recording.after_edit =
+                    vec![event(scanner, agent, EventKind::Reply { text: reply })];
             }
         }
         _ => return None,
@@ -392,6 +401,7 @@ fn claude_style(repo: &Repo, harness: &str, input: Input) -> Option<Recording> {
 ///  "cwd": "..."}
 /// ```
 fn butter_event(repo: &Repo, input: Input) -> Result<Option<Recording>> {
+    let scanner = repo.scanner();
     let harness = if input.harness.is_empty() {
         "unknown".to_owned()
     } else {
@@ -405,17 +415,19 @@ fn butter_event(repo: &Repo, input: Input) -> Result<Option<Recording>> {
             recording.editor = me.clone();
             recording.after_edit = vec![
                 event(
+                    scanner,
                     agent,
                     EventKind::Marker {
                         label: "turn".to_owned(),
                     },
                 ),
-                event(me, EventKind::Prompt { text: input.text }),
+                event(scanner, me, EventKind::Prompt { text: input.text }),
             ];
         }
         "tool" => {
-            let tool_input = tool_input(&input.tool, input.input);
+            let tool_input = tool_input(scanner, &input.tool, input.input);
             recording.before_edit = vec![event(
+                scanner,
                 agent,
                 EventKind::ToolCall {
                     tool: input.tool,
@@ -424,13 +436,22 @@ fn butter_event(repo: &Repo, input: Input) -> Result<Option<Recording>> {
             )];
         }
         "reply" => {
-            recording.after_edit = vec![event(agent, EventKind::Reply { text: input.text })];
+            recording.after_edit =
+                vec![event(scanner, agent, EventKind::Reply { text: input.text })];
         }
         "summary" => {
-            recording.after_edit = vec![event(agent, EventKind::Summary { text: input.text })];
+            recording.after_edit = vec![event(
+                scanner,
+                agent,
+                EventKind::Summary { text: input.text },
+            )];
         }
         "marker" => {
-            recording.after_edit = vec![event(agent, EventKind::Marker { label: input.text })];
+            recording.after_edit = vec![event(
+                scanner,
+                agent,
+                EventKind::Marker { label: input.text },
+            )];
         }
         other => anyhow::bail!("unknown event {other:?}"),
     }

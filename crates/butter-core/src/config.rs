@@ -22,7 +22,7 @@ pub const OVERRIDE_CONFIG_FILE: &str = ".butter.override.toml";
 /// Tables a shared project config may set. Everything else, such as `[user]`
 /// and trust settings, is personal, so a project can't change who you are or
 /// what you trust. New tables are personal until they're added here.
-const SHARED_TABLES: [&str; 0] = [];
+const SHARED_TABLES: [&str; 1] = ["secrets"];
 
 /// Tables only the global config can set. Experimental features are opt-in
 /// per person, not per directory or project.
@@ -30,12 +30,26 @@ const SHARED_TABLES: [&str; 0] = [];
 /// one an agent made.
 const GLOBAL_TABLES: [&str; 2] = ["experimental", "review"];
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub user: UserConfig,
     pub experimental: ExperimentalConfig,
     pub review: ReviewConfig,
+    pub secrets: SecretsConfig,
+}
+
+/// Secret scanning rules, in the gitleaks format. Every config file can add
+/// `rules`, and they add up. Only the global config can turn rules off or
+/// add allowlists, since a project or an agent hiding a finding is worse
+/// than one adding a rule that redacts too much.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SecretsConfig {
+    pub rules: Vec<butter_scan::Rule>,
+    /// IDs of default rules to turn off.
+    pub disabled: Vec<String>,
+    pub allowlists: Vec<butter_scan::Allowlist>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -180,11 +194,32 @@ fn merge_file(merged: &mut toml::Table, path: &Path, source: Source) -> Result<(
         for key in GLOBAL_TABLES {
             table.remove(key);
         }
+        if let Some(toml::Value::Table(secrets)) = table.get_mut("secrets") {
+            secrets.retain(|key, _| key == "rules");
+        }
     }
     if source == Source::Shared {
         table.retain(|key, _| SHARED_TABLES.contains(&key));
     }
+    // Secret rules from every file add up instead of replacing each other.
+    let rules = match table.get_mut("secrets") {
+        Some(toml::Value::Table(secrets)) => secrets.remove("rules"),
+        _ => None,
+    };
     merge_tables(merged, table);
+    if let Some(toml::Value::Array(rules)) = rules {
+        let secrets = merged
+            .entry("secrets")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(secrets) = secrets {
+            let all = secrets
+                .entry("rules")
+                .or_insert_with(|| toml::Value::Array(Vec::new()));
+            if let toml::Value::Array(all) = all {
+                all.extend(rules);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -282,6 +317,33 @@ mod tests {
             "[user]\nname = \"Outer project\"",
         );
         assert_eq!(load(&repo, None).unwrap().user.name, None);
+    }
+
+    #[test]
+    fn projects_can_add_secret_rules_but_not_hide_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("butter.toml");
+        let repo = dir.path().join("repo");
+        let rule = |id: &str| format!("[[secrets.rules]]\nid = \"{id}\"\nregex = \"x\"\n");
+        write(
+            &global,
+            &format!("{}[secrets]\ndisabled = [\"a\"]\n", rule("global")),
+        );
+        let hide = "[secrets]\ndisabled = [\"b\"]\n[[secrets.allowlists]]\nstopwords = [\"x\"]\n";
+        write(
+            &repo.join(PROJECT_CONFIG_FILE),
+            &format!("{}{hide}", rule("project")),
+        );
+        write(
+            &repo.join(OVERRIDE_CONFIG_FILE),
+            &format!("{}{hide}", rule("personal")),
+        );
+
+        let secrets = load(&repo, Some(&global)).unwrap().secrets;
+        let ids: Vec<&str> = secrets.rules.iter().map(|rule| rule.id.as_str()).collect();
+        assert_eq!(ids, ["global", "project", "personal"]);
+        assert_eq!(secrets.disabled, ["a"]);
+        assert!(secrets.allowlists.is_empty());
     }
 
     #[test]
