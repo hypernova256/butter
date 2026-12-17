@@ -167,33 +167,41 @@ const SNAPSHOT_OPERATION: &str = "snapshot working copy";
 /// The most operations recovery looks back through.
 const MAX_OPERATIONS_BACK: usize = 10_000;
 
-/// Whether the workspace was moved from `saved` to the working-copy commit
-/// `commit_id` by a snapshot of its files, which stopped before saving the
-/// working-copy state.
+/// Whether the last operation to move the workspace to the working-copy
+/// commit `commit_id` was a snapshot of the workspace, which stopped before
+/// saving the working-copy state. Its files matched the snapshot then, and
+/// nothing has asked for them to change since.
 ///
 /// Without this, the next snapshot couldn't tell that from an operation
 /// that moved the workspace and stopped before checking out the new files:
 /// if the files had since been changed back to exactly the saved tree, it
-/// would check out the snapshot's files over them.
-fn snapshot_left_unsaved(repo: &Repo, saved: ObjectId, commit_id: ObjectId) -> Result<bool> {
+/// would check out the snapshot's files over them. An operation it can't
+/// read counts as not a snapshot, which finishes a checkout as before.
+fn snapshot_left_unsaved(repo: &Repo, commit_id: ObjectId) -> bool {
     let workspace = repo.workspace_name();
     let mut operation = repo.operation().clone();
     for _ in 0..MAX_OPERATIONS_BACK {
         let Some(parent_id) = operation.parents.first() else {
-            return Ok(false);
+            return false;
         };
-        let parent: Operation = repo.store().read(parent_id)?;
-        let before: View = repo.store().read(&parent.view)?;
-        let before = before.workspaces.get(workspace).map(|entry| entry.commit);
-        if before != Some(commit_id) {
-            // `operation` is the one that moved the workspace here.
-            return Ok(operation.description == SNAPSHOT_OPERATION
-                && operation.workspace == workspace
-                && before == Some(saved));
+        let Ok(parent) = repo.store().read::<Operation>(parent_id) else {
+            return false;
+        };
+        // The same view can't have moved the workspace.
+        if parent.view != operation.view {
+            let Ok(before) = repo.store().read::<View>(&parent.view) else {
+                return false;
+            };
+            let before = before.workspaces.get(workspace).map(|entry| entry.commit);
+            if before != Some(commit_id) {
+                // `operation` is the one that moved the workspace here.
+                return operation.description == SNAPSHOT_OPERATION
+                    && operation.workspace == workspace;
+            }
         }
         operation = parent;
     }
-    Ok(false)
+    false
 }
 
 /// How many changed paths a watched snapshot looks up one by one.
@@ -208,10 +216,20 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
     }
     let mut state = State::load(repo.workspace_dir())?;
     let commit_id = repo.working_copy_commit_id()?;
-    if state.commit_id != commit_id && snapshot_left_unsaved(repo, state.commit_id, commit_id)? {
+    let mut lost_edit = None;
+    if state.commit_id != commit_id && snapshot_left_unsaved(repo, commit_id) {
         // The working-copy commit is a snapshot of these files whose state
         // wasn't saved. The files on disk are what someone made, not a
-        // checkout to finish: scan them as belonging to that commit.
+        // checkout to finish: scan them as belonging to that commit. The
+        // snapshot stopped before recording its edit, so record it now.
+        let snapshot_tree = repo.read_commit(&commit_id)?.tree;
+        if snapshot_tree != state.tree_id {
+            lost_edit = Some(timeline::edit_event(
+                recording.editor.clone(),
+                state.tree_id,
+                snapshot_tree,
+            ));
+        }
         state.commit_id = commit_id;
     }
     let previous_commit = state.commit_id;
@@ -242,7 +260,11 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
         });
     }
 
-    let (operation, new_commit_id, events) = record_tree(repo, commit_id, scan.tree_id, recording)?;
+    let (operation, new_commit_id, mut events) =
+        record_tree(repo, commit_id, scan.tree_id, recording)?;
+    if let Some(edit) = lost_edit {
+        events.insert(0, edit);
+    }
     // An older form is saved in the current one, so the next snapshot can
     // read just what a watcher says changed.
     let upgrade = !state::is_current_form(repo.workspace_dir());

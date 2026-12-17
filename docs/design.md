@@ -563,9 +563,11 @@ tool can't convert to Git:
   half-updated files as edits.
 - An operation that moves the workspace is recorded before the files and
   the working-copy state catch up. If butter stops in between, the next
-  command looks at the operation that moved the workspace: after a
+  command looks at the last operation that moved the workspace. After a
   snapshot, the files on disk are what someone made, and are scanned as
-  they are; after anything else, it finishes checking out the new files.
+  they are, with the snapshot's edit added to the timeline. After anything
+  else, if the files are still as they were, it finishes checking out the
+  new ones.
 - Killing butter at any point leaves a valid repository. The operation log
   makes every operation recoverable.
 - Tests include fuzzing, property tests for merge, squash, and split, and
@@ -726,6 +728,11 @@ descendants, which nothing depends on, since sync uses bookmarks.
   recorded, so a missed edit is never overwritten.
 - The watcher inherits any open files the command that started it didn't
   mark close-on-exec.
+- If an undo, redo, `new`, `describe`, or workspace add stops before
+  updating the files, and someone edits a file before the next command,
+  that command records the files as they are on the new commit: after an
+  undo, that takes back what the undo changed in the files, and credits it
+  to the person. Nothing on disk is lost.
 - An edit to a hard-linked file reads the whole table of the working-copy
   state to find its other names, about 13 ms on 100,000 files. An edit
   through a link made and removed between two commands, such as

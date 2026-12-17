@@ -695,4 +695,99 @@ fn a_snapshot_that_stopped_before_saving_the_state_is_taken_up_again() {
         State::load(repo.workspace_dir()).unwrap().commit_id,
         recorded
     );
+    // The edit the stopped snapshot never recorded.
+    let change = repo.read_commit(&recorded).unwrap().change_id;
+    let events = timeline::events(&repo, &change).unwrap();
+    let edits = events
+        .iter()
+        .filter(|event| matches!(event.kind, butter_store::EventKind::Edit { .. }))
+        .count();
+    assert_eq!(edits, 2, "the first snapshot's edit and the recovered one");
+}
+
+/// Writes `contents` to the file, then snapshots without saving the state.
+fn edit_then_crash(repo: &mut Repo, contents: &str) {
+    write(repo.root(), "file", contents);
+    snapshot_without_saving_the_state(repo);
+}
+
+#[test]
+fn an_exact_revert_after_two_snapshots_that_stopped_before_saving_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, "file", "v1");
+    snapshot(&mut repo).unwrap();
+    edit_then_crash(&mut repo, "v2 is longer");
+    edit_then_crash(&mut repo, "v3 is longer still");
+    write(root, "file", "v1");
+
+    snapshot(&mut repo).unwrap();
+    assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "v1");
+}
+
+#[test]
+fn an_exact_revert_after_new_and_a_snapshot_both_stopped_before_saving_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, "file", "v1");
+    snapshot(&mut repo).unwrap();
+
+    // `new`, stopped before recording that the files belong to its commit.
+    let old = repo.working_copy_commit_id().unwrap();
+    let old_commit = repo.read_commit(&old).unwrap();
+    let new = repo
+        .store()
+        .write(&Commit {
+            parents: vec![old],
+            change_id: butter_store::ChangeId::random(),
+            description: String::new(),
+            ..old_commit
+        })
+        .unwrap();
+    repo.transact("new", None, |view| {
+        view.heads.insert(old);
+        move_workspace(view, "default", old, new)
+    })
+    .unwrap();
+    edit_then_crash(&mut repo, "v2 is longer");
+    write(root, "file", "v1");
+
+    snapshot(&mut repo).unwrap();
+    assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "v1");
+}
+
+#[test]
+fn finishes_an_interrupted_redo() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, "file", "v1");
+    snapshot(&mut repo).unwrap();
+    let before = repo.view().clone();
+    write(root, "file", "v2 is longer");
+    snapshot(&mut repo).unwrap();
+    let after = repo.view().clone();
+
+    repo.transact("undo operation x", None, |view| {
+        *view = before;
+        Ok(())
+    })
+    .unwrap();
+    super::snapshot(&mut repo).unwrap();
+    assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "v1");
+
+    // Redo the snapshot, but "crash" before updating the files.
+    repo.transact("redo operation x", None, |view| {
+        *view = after;
+        Ok(())
+    })
+    .unwrap();
+    let result = super::snapshot(&mut repo).unwrap();
+    assert!(result.operation.is_none());
+    assert_eq!(
+        fs::read_to_string(root.join("file")).unwrap(),
+        "v2 is longer"
+    );
 }
