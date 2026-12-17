@@ -41,8 +41,12 @@ pub enum Error {
     UnknownWorkspace(String),
     #[error("the root commit can't be changed")]
     RootCommit,
-    #[error("there is no earlier operation to undo")]
+    #[error("there is no earlier operation to undo in this workspace")]
     NothingToUndo,
+    #[error("there is no undo to redo in this workspace")]
+    NothingToRedo,
+    #[error("can't reverse {0}")]
+    CantRevert(String),
     #[error("{0}")]
     Checkout(String),
     #[error(
