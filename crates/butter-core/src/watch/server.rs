@@ -38,6 +38,14 @@ const MAX_REMEMBERED: usize = 1_000_000;
 /// How often the watcher checks whether to record edits, stop, or exit.
 const TICK: Duration = Duration::from_millis(100);
 
+/// How long a round trip through the watcher's event loop may take before
+/// an answer says to scan everything.
+const ROUND_TRIP_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Giving up this soon after starting means the watcher can't work here,
+/// so commands shouldn't start another for a while.
+const STARTUP: Duration = Duration::from_secs(60);
+
 /// The failure marker's text when the system's watch limit was reached.
 pub(super) const WATCH_LIMIT: &str = "the system's limit on watched directories was reached";
 
@@ -68,6 +76,10 @@ struct Log {
     changed: HashMap<Vec<u8>, u64>,
     /// Cookies whose events arrived.
     cookies: HashSet<u64>,
+    /// Paths the watcher can't watch, such as unreadable directories. Every
+    /// answer lists them, so a scan always looks at them.
+    unwatchable: HashSet<Vec<u8>>,
+    started: Instant,
     last_activity: Instant,
     last_change: Instant,
     /// When changes started that `on_settled` hasn't seen.
@@ -92,6 +104,12 @@ impl Log {
     /// no watch now, so only a new watcher can vouch for changes again.
     fn give_up(&mut self, lasting_failure: Option<String>) {
         self.broken = true;
+        // Failing right away will fail again, so say why and wait before
+        // the next try.
+        let lasting_failure = lasting_failure.or_else(|| {
+            (self.started.elapsed() < STARTUP)
+                .then(|| "the watcher lost track of changes as it started".to_owned())
+        });
         self.lasting_failure = self.lasting_failure.take().or(lasting_failure);
         self.stop = true;
     }
@@ -105,7 +123,7 @@ struct Shared {
     wake: Condvar,
     next_cookie: AtomicU64,
     /// The watcher, once made, for a round trip through its event loop.
-    watcher: OnceLock<Mutex<RecommendedWatcher>>,
+    watcher: OnceLock<Arc<Mutex<RecommendedWatcher>>>,
 }
 
 impl Shared {
@@ -125,9 +143,26 @@ impl Shared {
         let mut log = self.log();
         match event {
             Err(err) => {
-                let limit = matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
-                    || matches!(&err.kind, notify::ErrorKind::Io(io) if io.raw_os_error() == Some(28));
-                log.give_up(limit.then(|| WATCH_LIMIT.to_owned()));
+                let denied = matches!(
+                    &err.kind,
+                    notify::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied
+                );
+                let unwatchable: Vec<Vec<u8>> = err
+                    .paths
+                    .iter()
+                    .filter_map(|path| path.strip_prefix(&self.root).ok())
+                    .map(|relative| relative.as_os_str().as_bytes().to_vec())
+                    .filter(|relative| !relative.is_empty())
+                    .collect();
+                if denied && !unwatchable.is_empty() {
+                    // Not watching one unreadable directory needn't stop the
+                    // rest: every answer lists it instead.
+                    log.unwatchable.extend(unwatchable);
+                } else {
+                    let limit = matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
+                        || matches!(&err.kind, notify::ErrorKind::Io(io) if io.raw_os_error() == Some(28));
+                    log.give_up(limit.then(|| WATCH_LIMIT.to_owned()));
+                }
             }
             Ok(event) => {
                 if event.need_rescan() {
@@ -191,32 +226,44 @@ impl Shared {
         }
         let deadline = Instant::now() + COOKIE_TIMEOUT;
         let mut log = self.log();
-        loop {
-            if log.cookies.remove(&cookie) {
-                break;
+        let arrived = loop {
+            if log.cookies.contains(&cookie) {
+                break true;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() || log.broken {
-                return false;
+                break false;
             }
             log = self
                 .wake
                 .wait_timeout(log, left)
                 .unwrap_or_else(|err| err.into_inner())
                 .0;
-        }
+        };
+        // Earlier cookies are done with, including ones that came too late.
+        log.cookies.retain(|seen| *seen > cookie);
         drop(log);
-        // The cookie's event can arrive before the watcher adds watches for
-        // directories created in the same batch. A round trip through its
-        // event loop waits for that.
-        match self.watcher.get() {
-            Some(watcher) => watcher
+        arrived && self.round_trip()
+    }
+
+    /// Waits, briefly, for the watcher's event loop to get through what it
+    /// was doing. A cookie's event can arrive before the loop adds watches
+    /// for directories created in the same batch.
+    fn round_trip(&self) -> bool {
+        let Some(watcher) = self.watcher.get() else {
+            return false;
+        };
+        let watcher = Arc::clone(watcher);
+        let (done, wait) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let answered = watcher
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
                 .watched_paths()
-                .is_ok(),
-            None => false,
-        }
+                .is_ok();
+            let _ = done.send(answered);
+        });
+        wait.recv_timeout(ROUND_TRIP_TIMEOUT).unwrap_or(false)
     }
 
     /// What changed since `since`.
@@ -237,7 +284,7 @@ impl Shared {
             }
             _ => return Response::Rescan { token },
         };
-        let mut paths = Vec::new();
+        let mut paths: Vec<Vec<u8>> = log.unwatchable.iter().cloned().collect();
         let mut bytes = 0;
         for (path, seq) in &log.changed {
             if *seq > since {
@@ -308,6 +355,8 @@ pub fn serve(options: Options) -> Result<()> {
             valid_from: 0,
             changed: HashMap::new(),
             cookies: HashSet::new(),
+            unwatchable: HashSet::new(),
+            started: now,
             last_activity: now,
             last_change: now,
             unsettled_since: None,
@@ -341,7 +390,7 @@ pub fn serve(options: Options) -> Result<()> {
         };
         return Err(Error::Watch(reason));
     }
-    let _ = shared.watcher.set(Mutex::new(watcher));
+    let _ = shared.watcher.set(Arc::new(Mutex::new(watcher)));
 
     // Listening only once everything is watched, so no command waits on a
     // watcher still setting up.
@@ -355,9 +404,12 @@ pub fn serve(options: Options) -> Result<()> {
     let _ = fs::remove_file(&socket.path);
     let listener = UnixListener::bind(&socket.path)
         .map_err(io_error(format!("listening on {}", socket.path.display())))?;
-    let socket_inode = fs::symlink_metadata(&socket.path)
-        .map(|metadata| metadata.ino())
-        .ok();
+    let socket_inode = socket_identity(&socket.path);
+    // Up and answering: whatever kept an earlier watcher from working is
+    // past.
+    for marker in ["failed", super::UNRESPONSIVE] {
+        let _ = fs::remove_file(dir.join(marker));
+    }
 
     let answering = Arc::clone(&shared);
     let accepter = thread::spawn(move || accept(&listener, &answering));
@@ -365,12 +417,7 @@ pub fn serve(options: Options) -> Result<()> {
     shared.log().stop = true;
     let _ = accepter.join();
     // Only its own socket: one in its place belongs to a newer watcher.
-    if socket_inode.is_some()
-        && fs::symlink_metadata(&socket.path)
-            .map(|metadata| metadata.ino())
-            .ok()
-            == socket_inode
-    {
+    if socket_inode.is_some() && socket_identity(&socket.path) == socket_inode {
         let _ = fs::remove_file(&socket.path);
     }
     if let Some(reason) = shared.log().lasting_failure.clone() {
@@ -407,7 +454,7 @@ fn run(
     shared: &Shared,
     root: &Path,
     socket: &SocketPath,
-    socket_inode: Option<u64>,
+    socket_inode: Option<(u64, u64, i64)>,
     mut options: Options,
 ) -> Result<()> {
     let identity = workspace_identity(root);
@@ -433,10 +480,9 @@ fn run(
         };
         // A workspace removed or replaced has nothing left to watch, and a
         // watcher whose socket is gone can't be asked anything.
-        let socket_now = fs::symlink_metadata(&socket.path)
-            .map(|metadata| metadata.ino())
-            .ok();
-        if identity.is_none() || workspace_identity(root) != identity || socket_now != socket_inode
+        if identity.is_none()
+            || workspace_identity(root) != identity
+            || socket_identity(&socket.path) != socket_inode
         {
             return Ok(());
         }
@@ -450,6 +496,17 @@ fn run(
             log.last_change = Instant::now();
         }
     }
+}
+
+/// A socket file's device, inode, and change time: inode numbers alone get
+/// reused.
+fn socket_identity(path: &Path) -> Option<(u64, u64, i64)> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    let changed = metadata
+        .ctime()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(metadata.ctime_nsec());
+    Some((metadata.dev(), metadata.ino(), changed))
 }
 
 /// The device and inode of a workspace's `.butter` directory.

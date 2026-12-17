@@ -151,23 +151,45 @@ fn scan_in(store: &Store, root: &Path, previous: State, scope: Option<Arc<Scope>
             None => removed.push(path.clone()),
         }
     }
-    drop(seen);
-    // Tracked files outside the scope that are other names of a file in it.
-    let linked: HashSet<u64> = found
-        .iter()
-        .filter(|file| file.links > 1)
-        .map(|file| file.inode)
-        .collect();
-    if !linked.is_empty() {
-        for (path, known) in &previous.files {
-            if !in_scope(path) && linked.contains(&known.inode) {
-                match stat_tracked(root, path)? {
-                    Some(file) => still_tracked.push(file),
-                    None => removed.push(path.clone()),
+    // Tracked files outside the scope that are other names of a file that
+    // changed: one the walk found, a tracked one now gone or ignored, or a
+    // changed name the walk leaves out, such as an ignored one.
+    if let Some(scope) = &scope {
+        let mut linked: HashSet<u64> = found
+            .iter()
+            .chain(&still_tracked)
+            .filter(|file| file.links > 1)
+            .map(|file| file.inode)
+            .collect();
+        linked.extend(
+            removed
+                .iter()
+                .filter_map(|path| previous.files.get(path))
+                .map(|known| known.inode),
+        );
+        for path in &scope.changed {
+            if seen.contains(path.as_slice()) || previous.files.contains_key(path) {
+                continue;
+            }
+            if let Ok(metadata) = fs::symlink_metadata(root.join(OsStr::from_bytes(path)))
+                && metadata.is_file()
+                && metadata.nlink() > 1
+            {
+                linked.insert(metadata.ino());
+            }
+        }
+        if !linked.is_empty() {
+            for (path, known) in &previous.files {
+                if !scope.covers(path) && linked.contains(&known.inode) {
+                    match stat_tracked(root, path)? {
+                        Some(file) => still_tracked.push(file),
+                        None => removed.push(path.clone()),
+                    }
                 }
             }
         }
     }
+    drop(seen);
     found.extend(still_tracked);
     found.retain(|file| {
         let fits = file.size <= MAX_BLOB_SIZE;
@@ -698,6 +720,32 @@ mod tests {
             partial.tree_id,
             rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT)).tree_id
         );
+    }
+
+    #[test]
+    fn an_edit_through_a_hard_link_since_removed_or_ignored_is_still_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let root = repo.root().to_owned();
+        write(&root, ".gitignore", "*.log\n");
+        write(&root, "c.txt", "shared");
+        fs::hard_link(root.join("c.txt"), root.join("d.txt")).unwrap();
+        write(&root, "e.txt", "also shared");
+        fs::hard_link(root.join("e.txt"), root.join("hidden.log")).unwrap();
+        let previous = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
+
+        write(&root, "c.txt", "shared, edited");
+        fs::remove_file(root.join("c.txt")).unwrap();
+        write(&root, "hidden.log", "also shared, edited");
+        let partial = scan_scope(
+            repo.store(),
+            &root,
+            previous,
+            scope(&["c.txt", "hidden.log"]),
+        )
+        .unwrap();
+        let full = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
+        assert_eq!(partial.tree_id, full.tree_id);
     }
 
     #[test]

@@ -57,7 +57,7 @@ pub fn open_repo_for_reading(global: &Global) -> Result<Repo> {
 pub fn open_repo(global: &Global) -> Result<Repo> {
     let dir = global.dir()?;
     let mut repo = Repo::open(&dir, global_config_path().as_deref(), &mut || {
-        eprintln!("Waiting for another butter command to finish...");
+        eprintln!("Waiting for another butter command, or the watcher, to finish...");
     })?;
     let result = snapshot(&mut repo)?;
     if !result.watched {

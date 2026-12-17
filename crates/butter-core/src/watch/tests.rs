@@ -408,3 +408,55 @@ fn the_watcher_leaves_recording_edits_to_active_hooks() {
             .any(|event| matches!(event.kind, EventKind::Edit { .. }))
     );
 }
+
+#[test]
+fn an_unreadable_directory_is_listed_in_every_answer_instead_of_stopping_the_watcher() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::create_dir(root.join(REPO_DIR)).unwrap();
+    let locked = root.join("vol/data");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root can read anything, so there's nothing to test.
+    if fs::read_dir(&locked).is_ok() {
+        return;
+    }
+    let watcher = spawn(&root, None);
+    wait_for_watcher(&root);
+    let token = query(&root.join(REPO_DIR), None).unwrap().token().clone();
+    fs::write(root.join("a.txt"), "a").unwrap();
+    let Some(Answer::Changes { paths, token }) = query(&root.join(REPO_DIR), Some(&token)) else {
+        panic!("the watcher kept answering");
+    };
+    assert!(paths.contains(&b"vol/data".to_vec()), "{paths:?}");
+    assert!(paths.contains(&b"a.txt".to_vec()), "{paths:?}");
+    let Some(Answer::Changes { paths, .. }) = query(&root.join(REPO_DIR), Some(&token)) else {
+        panic!("the watcher kept answering");
+    };
+    assert_eq!(paths, [b"vol/data".to_vec()]);
+    assert!(stop(&root.join(REPO_DIR)));
+    watcher.join().unwrap().unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_watcher_that_starts_clears_earlier_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let workspace_dir = root.join(REPO_DIR);
+    fs::create_dir(&workspace_dir).unwrap();
+    mark(&workspace_dir, UNRESPONSIVE, "");
+    record_failure(&workspace_dir, "earlier");
+    assert!(held_off(&workspace_dir, Duration::from_secs(3600)));
+    let watcher = spawn(&root, None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while held_off(&workspace_dir, Duration::from_secs(3600)) {
+        assert!(Instant::now() < deadline, "the markers were cleared");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(query(&workspace_dir, None).is_some());
+    assert!(stop(&workspace_dir));
+    watcher.join().unwrap().unwrap();
+}

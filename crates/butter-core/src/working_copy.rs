@@ -73,9 +73,10 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
     let now = crate::repo::now().millis.max(0) as u64 / 1000;
     // Some writes, such as through a memory map, make no event; a full scan
     // now and then finds those.
+    // A last full scan in the future means the clock moved back: scan now.
     let full_scan_due = saved
         .as_ref()
-        .is_none_or(|(_, full_scan)| now.saturating_sub(*full_scan) >= FULL_SCAN_EVERY_SECS);
+        .is_none_or(|(_, full_scan)| *full_scan > now || now - *full_scan >= FULL_SCAN_EVERY_SECS);
     let answer = crate::watch::query(repo.workspace_dir(), saved.as_ref().map(|(token, _)| token));
     let watched = answer.is_some();
     let (token, changed) = match answer {

@@ -131,10 +131,11 @@ inotify on Linux and FSEvents on macOS. It has two jobs:
   started after the token, saw an ignore file change, or saw too much
   change to list, it asks for a full scan. After lost events or a watch
   error it exits, since some directories may have lost their watches, and
-  the next command starts a new one. A snapshot also scans everything every
-  five minutes, since some writes, such as through a memory map, make no
-  event. An edit to a hard-linked file is checked under its other tracked
-  names too.
+  the next command starts a new one. A directory it can't read, such as a
+  root-owned volume, is listed in every answer instead. A snapshot also
+  scans everything when the last full scan was five minutes ago or more,
+  since some writes, such as through a memory map, make no event. An edit
+  to a hard-linked file is checked under its other tracked names too.
 - **Edits without a hook.** Once changes pause for two seconds, or after 30
   seconds of steady change, the watcher snapshots the workspace, so edits
   from a harness without a hook still land in the timeline. They're
@@ -155,7 +156,7 @@ Commands reach the watcher over a Unix socket in the workspace's private
 `.butter/watch` directory, through `/proc/self/fd` on Linux when the path is
 too long for a socket. On macOS such a workspace uses a private `butter`
 directory in `$TMPDIR`. A watcher that doesn't answer within a second isn't
-asked again for ten minutes. It watches changes, not reads, never follows
+asked again for a minute, and a watcher that starts clears that. It watches changes, not reads, never follows
 symlinks, and never writes its files through a symlink.
 
 ### Provenance
@@ -685,7 +686,8 @@ descendants, which nothing depends on, since sync uses bookmarks.
   `node_modules`, which count against the inotify watch limit, and a build
   in them keeps it awake.
 - Edits through a hard link to a file outside the workspace, and writes
-  through a memory map, wait for the next full scan, at most five minutes.
+  through a memory map, wait for the first snapshot five minutes after the
+  last full scan.
   Checkout refuses to replace a file that differs from what butter
   recorded, so a missed edit is never overwritten.
 - The watcher inherits any open files the command that started it didn't

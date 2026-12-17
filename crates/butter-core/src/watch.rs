@@ -188,9 +188,20 @@ pub fn record_failure(workspace_dir: &Path, reason: &str) {
     mark(workspace_dir, "failed", reason);
 }
 
-/// Whether a watcher failed to start in the workspace within `within`.
-pub fn failed_recently(workspace_dir: &Path, within: Duration) -> bool {
+/// Whether commands should leave the workspace's watcher alone for now:
+/// one failed to start within `within`, or one didn't answer in time.
+pub fn held_off(workspace_dir: &Path, within: Duration) -> bool {
     marked_within(workspace_dir, "failed", within)
+        || marked_within(workspace_dir, UNRESPONSIVE, UNRESPONSIVE_FOR)
+}
+
+/// Forgets past failures, such as when someone starts or stops a watcher
+/// by hand.
+pub fn clear_failures(workspace_dir: &Path) {
+    let dir = watch_dir(workspace_dir);
+    for marker in ["failed", UNRESPONSIVE] {
+        let _ = std::fs::remove_file(dir.join(marker));
+    }
 }
 
 /// The marker a harness's hooks touch, and how long after the last hook a
@@ -201,7 +212,7 @@ const HOOKS_ACTIVE_FOR: Duration = Duration::from_secs(3600);
 /// The marker a command leaves when the watcher didn't answer in time, and
 /// how long commands then don't ask it.
 const UNRESPONSIVE: &str = "unresponsive";
-const UNRESPONSIVE_FOR: Duration = Duration::from_secs(600);
+const UNRESPONSIVE_FOR: Duration = Duration::from_secs(60);
 
 /// Records that a harness's hook ran in the workspace, so its watcher
 /// leaves recording edits to the hooks for a while.

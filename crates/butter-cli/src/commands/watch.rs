@@ -49,6 +49,7 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
             None => println!("No watcher is running for this workspace."),
         },
         WatchCommand::Start => {
+            watch::clear_failures(repo.workspace_dir());
             if watch::status(repo.workspace_dir()).is_some() {
                 println!("A watcher is already running.");
             } else {
@@ -57,6 +58,7 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
             }
         }
         WatchCommand::Stop => {
+            watch::clear_failures(repo.workspace_dir());
             if watch::stop(repo.workspace_dir()) {
                 println!("Stopped the watcher.");
             } else {
@@ -71,7 +73,7 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
 /// Starts a watcher for `repo`'s workspace if commands should, and one
 /// didn't fail to start there lately. Called when a snapshot found none.
 pub fn start_if_wanted(repo: &Repo) {
-    if repo.config().watch.enabled && !watch::failed_recently(repo.workspace_dir(), RETRY_AFTER) {
+    if repo.config().watch.enabled && !watch::held_off(repo.workspace_dir(), RETRY_AFTER) {
         let _ = start(repo);
     }
 }
