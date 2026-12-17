@@ -1,0 +1,77 @@
+//! Helpers shared by commands: opening the repository and formatting output.
+
+use std::env;
+
+use anyhow::Result;
+use butter_core::Repo;
+use butter_core::config::global_config_path;
+use butter_core::working_copy::snapshot;
+use butter_store::{Commit, ObjectId};
+
+const SHORT_ID_LEN: usize = 8;
+
+/// Opens the repository containing the current directory and snapshots the
+/// working copy, so every command sees the latest files.
+pub fn open_repo() -> Result<Repo> {
+    let cwd = env::current_dir()?;
+    let mut repo = Repo::open(&cwd, global_config_path().as_deref(), &mut || {
+        eprintln!("Waiting for another butter command to finish...");
+    })?;
+    let result = snapshot(&mut repo)?;
+    for path in result.skipped {
+        eprintln!(
+            "warning: not tracking {}: butter can't store that name",
+            path.display()
+        );
+    }
+    Ok(repo)
+}
+
+pub fn short_change_id(commit: &Commit) -> String {
+    commit.change_id.to_letters()[..SHORT_ID_LEN].to_owned()
+}
+
+pub fn short_commit_id(id: &ObjectId) -> String {
+    id.to_hex()[..SHORT_ID_LEN].to_owned()
+}
+
+/// The first line of a commit's description, or a placeholder.
+pub fn title(commit: &Commit) -> &str {
+    commit
+        .description
+        .lines()
+        .next()
+        .filter(|line| !line.trim().is_empty())
+        .unwrap_or("(no description)")
+}
+
+/// Whether a commit changes nothing compared with its first parent.
+pub fn is_empty(repo: &Repo, commit: &Commit) -> Result<bool> {
+    match commit.parents.first() {
+        Some(parent) => Ok(repo.read_commit(parent)?.tree == commit.tree),
+        None => Ok(true),
+    }
+}
+
+/// A one-line description such as `kxlmnopq 1a2b3c4d (empty) Fix the parser`.
+pub fn commit_line(repo: &Repo, id: &ObjectId) -> Result<String> {
+    if *id == ObjectId::ROOT {
+        return Ok(format!(
+            "{} {} root",
+            "z".repeat(SHORT_ID_LEN),
+            short_commit_id(id)
+        ));
+    }
+    let commit = repo.read_commit(id)?;
+    let empty = if is_empty(repo, &commit)? {
+        "(empty) "
+    } else {
+        ""
+    };
+    Ok(format!(
+        "{} {} {empty}{}",
+        short_change_id(&commit),
+        short_commit_id(id),
+        title(&commit)
+    ))
+}
