@@ -38,10 +38,23 @@ pub enum Error {
 #[serde(default)]
 pub struct RuleSet {
     pub allowlist: Allowlist,
+    /// More allowlists, as newer gitleaks configs write them.
+    pub allowlists: Vec<Allowlist>,
     pub rules: Vec<Rule>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// Changes to a rule set from configuration.
+#[derive(Debug, Clone, Default)]
+pub struct Customization {
+    /// Rules to add.
+    pub rules: Vec<Rule>,
+    /// IDs of rules to turn off.
+    pub disabled: Vec<String>,
+    /// Findings to ignore everywhere.
+    pub allowlists: Vec<Allowlist>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Rule {
     pub id: String,
@@ -61,7 +74,7 @@ pub struct Rule {
 }
 
 /// Findings to ignore.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Allowlist {
     pub regexes: Vec<String>,
@@ -79,6 +92,35 @@ impl RuleSet {
     pub fn default_rules() -> RuleSet {
         Self::parse(DEFAULT_RULES).expect("the default rules parse")
     }
+
+    /// Applies `custom`. Rules and allowlists that don't compile are left
+    /// out, and the returned messages say why.
+    pub fn customize(mut self, custom: Customization) -> (RuleSet, Vec<String>) {
+        let mut warnings = Vec::new();
+        self.rules
+            .retain(|rule| !custom.disabled.contains(&rule.id));
+        for rule in custom.rules {
+            if rule.id.is_empty() {
+                warnings.push("skipped a secret rule without an id".to_owned());
+                continue;
+            }
+            let alone = RuleSet {
+                rules: vec![rule.clone()],
+                ..RuleSet::default()
+            };
+            match Scanner::new(alone).and_then(|scanner| scanner.check()) {
+                Ok(()) => self.rules.push(rule),
+                Err(err) => warnings.push(format!("skipped secret rule {:?}: {err}", rule.id)),
+            }
+        }
+        for allowlist in custom.allowlists {
+            match compile_allowlist(&allowlist, "allowlist") {
+                Ok(_) => self.allowlists.push(allowlist),
+                Err(err) => warnings.push(format!("skipped an allowlist: {err}")),
+            }
+        }
+        (self, warnings)
+    }
 }
 
 /// A secret found in text.
@@ -94,7 +136,8 @@ pub struct Finding {
 /// Rules ready to scan with.
 pub struct Scanner {
     rules: Vec<CompiledRule>,
-    allowlist: CompiledAllowlist,
+    /// Allowlists for every rule.
+    allowlists: Vec<CompiledAllowlist>,
     /// Finds every keyword, ignoring ASCII case.
     keywords: AhoCorasick,
     /// For each keyword pattern, the rules it belongs to.
@@ -133,7 +176,10 @@ impl Scanner {
     /// whose regex doesn't compile then never matches. [`Scanner::check`]
     /// compiles them all.
     pub fn new(rules: RuleSet) -> Result<Scanner, Error> {
-        let allowlist = compile_allowlist(&rules.allowlist, "allowlist")?;
+        let mut global_allowlists = vec![compile_allowlist(&rules.allowlist, "allowlist")?];
+        for allowlist in &rules.allowlists {
+            global_allowlists.push(compile_allowlist(allowlist, "allowlists")?);
+        }
         let mut compiled = Vec::new();
         let mut keywords: Vec<String> = Vec::new();
         let mut keyword_rules: Vec<Vec<usize>> = Vec::new();
@@ -178,7 +224,7 @@ impl Scanner {
             .expect("keywords are plain strings");
         Ok(Scanner {
             rules: compiled,
-            allowlist,
+            allowlists: global_allowlists,
             keywords,
             keyword_rules,
             always,
@@ -240,7 +286,9 @@ impl Scanner {
                     continue;
                 }
                 let line = line_around(bytes, whole.start(), whole.end());
-                let allowed = std::iter::once(&self.allowlist)
+                let allowed = self
+                    .allowlists
+                    .iter()
                     .chain(&rule.allowlists)
                     .any(|allowlist| allowlist.allows(secret.as_bytes(), whole.as_bytes(), line));
                 if !allowed {
@@ -594,6 +642,46 @@ mod tests {
                 .any(|finding| finding.start == 6 && finding.end == text.len()),
             "{findings:?}"
         );
+    }
+
+    #[test]
+    fn customizing_adds_disables_and_allowlists_rules() {
+        let custom = Customization {
+            rules: RuleSet::parse(
+                r#"
+                [[rules]]
+                id = "acme-token"
+                regex = '''acme_[a-z0-9]{12}'''
+                keywords = ["acme_"]
+
+                [[rules]]
+                id = "broken"
+                regex = '''(unclosed'''
+                "#,
+            )
+            .unwrap()
+            .rules,
+            disabled: vec!["github-pat".to_owned()],
+            allowlists: vec![Allowlist {
+                stopwords: vec!["acme_testtesttest".to_owned()],
+                ..Allowlist::default()
+            }],
+        };
+        let (rules, warnings) = RuleSet::default_rules().customize(custom);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("broken"));
+        let scanner = Scanner::new(rules).unwrap();
+        let ids = |text: &str| -> Vec<String> {
+            scanner
+                .scan(text)
+                .into_iter()
+                .map(|finding| finding.rule)
+                .collect()
+        };
+        assert_eq!(ids("key acme_a1b2c3d4e5f6"), ["acme-token"]);
+        assert!(ids("key acme_testtesttest").is_empty());
+        let token = ["ghp_8xZq2Lm4Rt7Vw1Ny5K", "b9Pc3Hd6Fj0Sg2Ue4A"].concat();
+        assert!(!ids(&token).contains(&"github-pat".to_owned()));
     }
 
     #[test]
