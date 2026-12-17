@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use butter_core::Repo;
 use butter_core::config::global_config_path;
-use butter_core::timeline::{event, person};
+use butter_core::timeline::{KnownSecret, event, event_knowing, person};
 use butter_core::working_copy::{Recording, snapshot_with};
 use butter_scan::Scanner;
 use butter_store::{Actor, Agent, EventKind};
@@ -170,9 +170,10 @@ fn record(global: &ui::Global, format: Format) -> Result<()> {
 /// are kept, and for every tool, values under keys that hold contents are
 /// replaced with their size. The result always fits the timeline's limit for
 /// tool input and is always valid JSON.
-fn tool_input(scanner: &Scanner, tool: &str, input: Option<Value>) -> String {
+/// Also returns the secrets found in it before anything was cut.
+fn tool_input(scanner: &Scanner, tool: &str, input: Option<Value>) -> (String, Vec<KnownSecret>) {
     let Some(mut input) = input else {
-        return String::new();
+        return (String::new(), Vec::new());
     };
     let lower = tool.to_ascii_lowercase();
     if lower == "apply_patch" || lower == "patch" {
@@ -190,27 +191,29 @@ fn tool_input(scanner: &Scanner, tool: &str, input: Option<Value>) -> String {
 
 /// Shrinks `input` until its JSON fits the timeline's limit for tool input:
 /// first by cutting strings shorter, then by dropping trailing array items.
-fn fit(scanner: &Scanner, mut input: Value) -> String {
+/// Also returns the secrets found in it before anything was cut.
+fn fit(scanner: &Scanner, mut input: Value) -> (String, Vec<KnownSecret>) {
     // Some secrets are recognized only with their key, such as
     // `"API_KEY": "..."`, so find them in the whole input before any string
-    // is cut, and never cut through one.
-    let secrets = butter_core::timeline::secrets_in_json(scanner, &input.to_string());
+    // is cut, never cut through one, and record them wherever they remain.
+    let known = butter_core::timeline::known_secrets_in_json(scanner, &input.to_string());
+    let secrets: Vec<String> = known.iter().map(|secret| secret.text.clone()).collect();
     let limit = butter_core::timeline::MAX_TOOL_INPUT_LEN;
     for max_string in [MAX_INPUT_STRING_LEN, 512, 128, 32] {
         cut_strings(&mut input, max_string, &secrets);
         let text = input.to_string();
         if text.len() <= limit {
-            return text;
+            return (text, known);
         }
     }
     for max_items in [64, 16, 4, 1, 0] {
         cut_arrays(&mut input, max_items);
         let text = input.to_string();
         if text.len() <= limit {
-            return text;
+            return (text, known);
         }
     }
-    serde_json::json!({"truncated": true}).to_string()
+    (serde_json::json!({"truncated": true}).to_string(), known)
 }
 
 /// Replaces values under [`CONTENT_KEYS`] with their size, at any depth.
@@ -373,14 +376,15 @@ fn claude_style(repo: &Repo, harness: &str, input: Input) -> Option<Recording> {
         }
         "PostToolUse" | "PostToolUseFailure" => {
             // Tool output isn't recorded, only what the agent asked for.
-            let tool_input = tool_input(scanner, &input.tool_name, input.tool_input);
-            recording.before_edit = vec![event(
+            let (tool_input, known) = tool_input(scanner, &input.tool_name, input.tool_input);
+            recording.before_edit = vec![event_knowing(
                 scanner,
                 agent,
                 EventKind::ToolCall {
                     tool: input.tool_name,
                     input: tool_input,
                 },
+                &known,
             )];
         }
         "Stop" | "SubagentStop" => {
@@ -428,14 +432,15 @@ fn butter_event(repo: &Repo, input: Input) -> Result<Option<Recording>> {
             ];
         }
         "tool" => {
-            let tool_input = tool_input(scanner, &input.tool, input.input);
-            recording.before_edit = vec![event(
+            let (tool_input, known) = tool_input(scanner, &input.tool, input.input);
+            recording.before_edit = vec![event_knowing(
                 scanner,
                 agent,
                 EventKind::ToolCall {
                     tool: input.tool,
                     input: tool_input,
                 },
+                &known,
             )];
         }
         "reply" => {

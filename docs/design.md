@@ -654,8 +654,11 @@ descendants, which nothing depends on, since sync uses bookmarks.
 - Edit events refer to trees, so a secret file an agent created and deleted
   mid-turn stays in the object store, reachable through the timeline. Secret
   scanning must cover those trees, and butter needs a way to remove objects.
-- Text is truncated before it's stored, so a secret split by the cut could
-  slip past a scanner. Scanning should run on the full text first.
+- Text is scanned whole before it's cut to fit, the cut never goes through
+  a secret, and each secret found is recorded wherever it's left in the
+  stored text, even when the cut took what identified it, such as its key
+  or a closing quote. A rule matching only with text past the cut finds
+  nothing to record; nothing short of keeping the full text could.
 - Deleting a journal removes the file, but SSDs, copy-on-write filesystems,
   and backups can keep the old data. Butter can't promise secure erasure.
 - Read commands hold the workspace lock while printing, so `butter log`

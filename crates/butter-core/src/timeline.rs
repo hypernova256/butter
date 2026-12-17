@@ -90,15 +90,81 @@ pub fn truncate_avoiding(mut text: String, max: usize, secrets: &[String]) -> St
     text
 }
 
-/// The secrets in a tool's JSON input, as they appear in its decoded string
-/// values, so cutting those strings can avoid them.
-pub fn secrets_in_json(scanner: &Scanner, input: &str) -> Vec<String> {
-    scanner
-        .scan_json(input)
-        .into_iter()
-        .map(|finding| {
-            let raw = &input[finding.start..finding.end];
-            serde_json::from_str::<String>(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_owned())
+/// A secret found in a text before it was cut: the rule that found it, and
+/// the text it matched.
+///
+/// Some rules need what's around a secret, such as its key before it or a
+/// quote after it, so a cut can leave a secret whole while the stored text
+/// no longer shows it as one. Secrets found before cutting are recorded
+/// wherever they still appear.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownSecret {
+    pub rule: String,
+    pub text: String,
+}
+
+/// The secrets in a tool's JSON input, in every form they can take there:
+/// as written, as the decoded string, and as that string written again, so
+/// they're found after strings in it are cut and it's written out anew.
+pub fn known_secrets_in_json(scanner: &Scanner, input: &str) -> Vec<KnownSecret> {
+    let mut known = Vec::new();
+    for finding in scanner.scan_json(input) {
+        let raw = &input[finding.start..finding.end];
+        let decoded = serde_json::from_str::<String>(&format!("\"{raw}\""))
+            .unwrap_or_else(|_| raw.to_owned());
+        let encoded = serde_json::to_string(&decoded).unwrap_or_default();
+        let encoded = encoded
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .unwrap_or_default()
+            .to_owned();
+        for text in [raw.to_owned(), decoded, encoded] {
+            let secret = KnownSecret {
+                rule: finding.rule.clone(),
+                text,
+            };
+            if !secret.text.is_empty() && !known.contains(&secret) {
+                known.push(secret);
+            }
+        }
+    }
+    known
+}
+
+/// The secrets in an event's full text.
+fn known_secrets(scanner: &Scanner, kind: &EventKind) -> Vec<KnownSecret> {
+    match kind {
+        EventKind::ToolCall { input, .. } => known_secrets_in_json(scanner, input),
+        _ => {
+            let text = kind.text().unwrap_or_default();
+            scanner
+                .scan(text)
+                .into_iter()
+                .map(|finding| KnownSecret {
+                    rule: finding.rule,
+                    text: text[finding.start..finding.end].to_owned(),
+                })
+                .collect()
+        }
+    }
+}
+
+/// A finding for every place `known` secrets appear in an event's text.
+fn occurrences(kind: &EventKind, known: &[KnownSecret]) -> Vec<Finding> {
+    let text = match kind {
+        EventKind::ToolCall { input, .. } => input.as_str(),
+        _ => kind.text().unwrap_or_default(),
+    };
+    known
+        .iter()
+        .filter(|secret| !secret.text.is_empty())
+        .flat_map(|secret| {
+            text.match_indices(secret.text.as_str())
+                .map(|(at, found)| Finding {
+                    rule: secret.rule.clone(),
+                    start: at as u32,
+                    end: (at + found.len()) as u32,
+                })
         })
         .collect()
 }
@@ -178,6 +244,18 @@ pub fn edit_event(actor: Actor, before: ObjectId, after: ObjectId) -> Event {
 /// An event happening now. Text is truncated to its limit and scanned for
 /// secrets.
 pub fn event(scanner: &Scanner, actor: Actor, kind: EventKind) -> Event {
+    let known = known_secrets(scanner, &kind);
+    event_knowing(scanner, actor, kind, &known)
+}
+
+/// Like [`event`], for text already cut, with `known`, the secrets found in
+/// it before it was.
+pub fn event_knowing(
+    scanner: &Scanner,
+    actor: Actor,
+    kind: EventKind,
+    known: &[KnownSecret],
+) -> Event {
     let kind = match kind {
         EventKind::Prompt { text } => EventKind::Prompt {
             text: truncate(scanner, text, MAX_TEXT_LEN),
@@ -197,7 +275,10 @@ pub fn event(scanner: &Scanner, actor: Actor, kind: EventKind) -> Event {
         },
         other => other,
     };
-    let findings = scan(scanner, &kind);
+    let mut findings = scan(scanner, &kind);
+    findings.extend(occurrences(&kind, known));
+    findings.sort_by(|a, b| (a.start, a.end, &a.rule).cmp(&(b.start, b.end, &b.rule)));
+    findings.dedup();
     Event {
         time: now(),
         actor,
@@ -709,5 +790,42 @@ mod tests {
         assert_eq!(aside.len(), 1);
         let kept = fs::read(path.with_file_name(&aside[0])).unwrap();
         assert_eq!(kept, data);
+    }
+
+    #[test]
+    fn a_secret_found_before_the_cut_is_redacted_after_it() {
+        // Found only with the `;` after it, which the cut takes.
+        let scanner = Scanner::new(butter_scan::RuleSet {
+            rules: vec![butter_scan::Rule {
+                id: "tail-token".to_owned(),
+                regex: Some("tok=([a-z0-9]{24});".to_owned()),
+                secret_group: Some(1),
+                keywords: vec!["tok=".to_owned()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let secret = "a1b2c3d4e5f6g7h8i9j0k1l2";
+        let end = MAX_TEXT_LEN - TRUNCATED.len();
+        let text = format!(
+            "{}tok={secret};{}",
+            "x".repeat(end - 4 - secret.len()),
+            "y".repeat(100)
+        );
+        let recorded = event(
+            &scanner,
+            Actor::Agent(Agent::default()),
+            EventKind::Reply { text },
+        );
+        let stored = recorded.kind.text().unwrap();
+        assert!(stored.contains(secret), "the cut leaves the secret whole");
+        assert!(
+            scanner.scan(stored).is_empty(),
+            "and unrecognizable by itself"
+        );
+        let (shown, rules) = redact(&scanner, &recorded, &[]);
+        assert!(!shown.kind.text().unwrap().contains(secret));
+        assert_eq!(rules, ["tail-token"]);
     }
 }

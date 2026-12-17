@@ -433,3 +433,52 @@ fn project_rules_add_redactions_but_cant_remove_them() {
     );
     assert!(human.contains("[auto-redacted: github-pat]"), "{human}");
 }
+
+#[test]
+fn a_secret_whole_after_a_cut_that_took_what_identified_it_is_never_shown() {
+    let repo = TestRepo::new();
+    // Found only with the `;` after it.
+    repo.write(
+        ".butter.toml",
+        "[[secrets.rules]]\nid = \"tail-token\"\nregex = 'tok=([a-z0-9]{24});'\nsecretGroup = 1\nkeywords = [\"tok=\"]\n",
+    );
+    let secret = "a1b2c3d4e5f6g7h8i9j0k1l2";
+    let marker = "… (truncated)";
+    // Each cut lands right after the secret, before its `;`.
+    let ending_at = |cut: usize| {
+        let end = cut - marker.len();
+        format!(
+            "{}tok={secret};{}",
+            "x".repeat(end - 4 - secret.len()),
+            "y".repeat(100)
+        )
+    };
+    let cwd = repo.root.to_str().unwrap();
+    claude(
+        &repo,
+        json!({"cwd": cwd, "hook_event_name": "UserPromptSubmit", "prompt": ending_at(64 * 1024)}),
+    );
+    claude(
+        &repo,
+        json!({
+            "cwd": cwd, "hook_event_name": "PostToolUse", "tool_name": "Deploy",
+            "tool_input": {"command": ending_at(2048), "notes": "n".repeat(30_000)}
+        }),
+    );
+
+    let human = repo.butter(&["timeline"]);
+    let json = serde_json::to_string(&timeline(&repo)).unwrap();
+    for shown in [&human, &json] {
+        assert!(
+            !shown.contains(&secret[..12]),
+            "{}",
+            &shown[..shown.len().min(400)]
+        );
+    }
+    // The human view shortens long text; in full, both are redacted.
+    assert_eq!(
+        json.matches("[auto-redacted: project:tail-token]").count(),
+        2,
+        "{json}"
+    );
+}
