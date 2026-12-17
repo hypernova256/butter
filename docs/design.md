@@ -167,6 +167,20 @@ Agents don't need to know about butter. Hooks or plugins for each harness
 (Claude Code, OpenCode, Codex, and others) record edits, reasoning, and turn
 boundaries. A filesystem watcher records edits from harnesses without a hook.
 
+When someone rewrites a commit that another workspace builds on, such as
+by describing it, that workspace stays on the old version until it rebases
+itself. Until then, `butter log` can show both versions of the change. No
+command rewrites another workspace's working-copy commit.
+
+`butter workspace add NAME` starts the new workspace from a new commit on top
+of the current workspace's working-copy commit, `@`, by default.
+
+Undo and redo work per workspace. `butter undo` reverses the latest operation
+made in the current workspace, applied on top of whatever other workspaces
+did since. It refuses if a later operation changed the same workspace.
+`butter redo` reapplies the latest undo, until new work happens in the
+workspace.
+
 Anyone can inspect a workspace without moving into it.
 `butter peek <workspace>` shows its live diff, files, and current turn by
 reading snapshots already in the store. The TUI and the web UI show the same
@@ -350,9 +364,10 @@ files (ext4, NVMe, 32 cores): about 25 ms to walk the files and 15 ms to load
 the working-copy state. Meeting the 10 ms budget needs the filesystem watcher
 from milestone 3, so a snapshot only looks at files the watcher saw change.
 
-Every command holds one repository lock for its whole run. That's simple and
-safe for one person, but many agents in separate workspaces will need finer
-locking in milestone 2.
+Each command holds its own workspace's lock for its whole run, and a
+repository-wide lock only while it records an operation. An operation is
+applied as a change on top of the latest view, so commands in different
+workspaces run at the same time.
 
 ## Implementation
 
@@ -386,11 +401,11 @@ fixed before sync brings in other people's trees.
 
 ## Milestones
 
-1. **Local core.** `butter init`, a crash-safe object store, working-copy
+1. **Local core.** Done: `butter init`, a crash-safe object store, working-copy
    snapshots, `status`, `diff`, `describe`, `new`, `log`, and an operation log
    with `undo`. One workspace per repository.
-2. **Workspaces.** `butter workspace` and `butter w cd`, `butter peek`, and
-   the agent hunk index.
+2. **Workspaces.** Done: `butter workspace` and `butter w cd`, `butter peek`,
+   per-workspace undo and redo, and the experimental agent hunk index.
 3. **Timelines and provenance.** Harness hooks, the filesystem watcher, and
    timeline events.
 4. **Review.** Signed attestations, trust settings, secret scanning, and
