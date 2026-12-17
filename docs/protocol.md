@@ -47,8 +47,10 @@ the endpoint path, such as `https://toasty.sh/essam/project/butter/v1/info`.
 - Clients MUST refuse `http://` URLs, except when the host name is
   `localhost`, `127.0.0.1`, or `[::1]` and every address it resolves to is a
   loopback address. That exception exists for testing.
-- A base URL has no user information, query, or fragment. Clients MUST
-  refuse one that does.
+- A base URL has no user information, query, or fragment, and its path has
+  no `%`, no empty, `.`, or `..` segments, and no trailing slash. Clients
+  MUST refuse one that doesn't meet these rules, so a repository has one
+  spelling and proxies can't rewrite it.
 - Clients MUST NOT follow redirects, and report one as an error, so
   credentials never reach another host.
 - Requests and responses MUST NOT use `Content-Encoding`. Packs carry their
@@ -61,7 +63,9 @@ Requests and responses with a JSON body use `Content-Type: application/json`
 and UTF-8. Both sides MUST:
 
 - match keys case-sensitively;
-- reject duplicate keys and invalid UTF-8;
+- reject duplicate keys, invalid UTF-8, a byte order mark, and anything after
+  the top-level value;
+- write integers without a fraction or exponent;
 - treat a required field that's missing as an error, distinct from `null`;
 - ignore unknown fields, so later versions can add them.
 
@@ -107,9 +111,10 @@ A failed request returns a 4xx or 5xx status and a JSON body:
 
 A 401 response MUST include `WWW-Authenticate: Butter-Session`.
 
-When several errors apply, the host returns the first in this order:
-`unauthenticated`, `not_found`, `forbidden`, `too_large`, `bad_request`,
-`bad_pack`, `missing_objects`, `protected_bookmark`, `stale_bookmark`.
+When several errors apply, `unauthenticated`, `not_found`, and `forbidden`
+come first, in that order. After those a host returns whichever error it
+finds first; it may report `stale_bookmark` or `protected_bookmark` before
+reading a whole pack. Clients don't rely on any other order.
 
 ### Not revealing repositories
 
@@ -219,12 +224,15 @@ The host MUST check all of the following, and answer every failure with the
 same 401 `unauthenticated`:
 
 - the statement is exactly the six lines above, in order;
-- `host` and `repository` equal the origin and path the host is configured
-  to serve this repository at. The host MUST NOT derive them from request
-  headers such as `Host` or `X-Forwarded-Host`, or a relay could replay a
-  statement made for another host;
-- `challenge` is one the host issued for this key and repository, unexpired
-  and unused, and the host marks it used;
+- `host` equals the origin the host is configured to serve at. The host MUST
+  NOT derive it from request headers such as `Host` or `X-Forwarded-Host`,
+  or a malicious host could relay a statement made for it;
+- `repository` equals, byte for byte, the path this request was sent to with
+  `/butter/v1/auth/session` removed from its end. It's compared as a string,
+  whether or not a repository is there, so the answer doesn't reveal which
+  repositories exist;
+- `challenge` is one the host issued for this key and path, unexpired and
+  unused, and the host marks it used;
 - `key` in the statement is the fingerprint of `key` in the request;
 - the signature is valid over the statement's bytes, in the namespace
   `butter-host-auth`, by `key`. The public key embedded in the signature MUST
@@ -248,10 +256,11 @@ its user may read the repository:
 ```
 
 - The token is opaque, from at least 32 random bytes, and valid only for
-  this repository, for at most `expires_in` seconds, at most 3600. A host
-  SHOULD store only a hash of it, and SHOULD bind it to the repository
-  itself rather than its path, so renaming one and creating another at the
-  same path doesn't carry sessions over.
+  requests under the path it was issued for, for at most `expires_in`
+  seconds, at most 3600. A token sent to another path gets 401
+  `unauthenticated`. A host SHOULD store only a hash of it, and SHOULD also
+  end its sessions when a repository is renamed or deleted, so a new
+  repository at the same path doesn't inherit them.
 - Requests send it as `Authorization: Butter-Session <token>`. A host MUST
   NOT accept sessions in cookies.
 - A host checks the token, and the user's permission, when each request
@@ -274,12 +283,12 @@ A bookmark name is 1 to 255 bytes from `A`-`Z`, `a`-`z`, `0`-`9`, `.`, `_`,
 
 - no component is empty, so a name doesn't start or end with `/` or contain
   `//`;
-- no component starts with `.` or `-`, or ends with `.` or `.lock`;
-- no component is `@`.
+- no component starts with `.` or `-`, or ends with `.` or `.lock`.
 
 Names are case-sensitive: `Main` and `main` are different bookmarks, so a
 host must not store them in a way that folds case. Both sides MUST reject
-other names.
+other names. A host refuses, with 413 `too_large`, a push that would give a
+repository more than 100,000 bookmarks.
 
 ## Packs
 
@@ -291,7 +300,9 @@ A pack carries objects, reviews, and timeline segments. Its media type is
 A pack is exactly one zstd frame (RFC 8878):
 
 - with a window of at most 2^23 bytes when sent, and a receiver MUST reject
-  a frame whose window is over 2^27 bytes;
+  a frame whose window is over 2^27 bytes. In a frame with the
+  Single_Segment flag the window is the frame's content size, so the same
+  limit applies to it;
 - with no dictionary, no skippable frames, and nothing after the frame;
 - whose declared content size, if any, is never trusted: a receiver counts
   decompressed bytes as they stream and stops at its limits.
@@ -362,8 +373,11 @@ A receiver MUST check all of the following, and reject the whole pack (with
 - every object a tree or commit refers to appears earlier in the pack or is
   already published, with the right kind: a tree entry of kind 4 refers to a
   tree, of kinds 1, 2, and 3 to a blob; a commit's tree to a tree, and its
-  parents to commits or the all-zero root ID;
-- trees nest at most 128 levels deep, counting from a commit's tree;
+  parents to commits or the all-zero root ID. A reference to an object later
+  in the pack is `bad_pack`; one to an object that's neither in the pack nor
+  published is `missing_objects`, with `missing` listing it;
+- every path in every commit's tree, including subtrees already published,
+  has at most 128 components, as format.md requires;
 - no object appears twice, and no change has two segments;
 - every object in the pack is reachable from what the pack is for: on push,
   from a bookmark's `new`; on fetch, from the `wants`. A pack with an object
@@ -373,7 +387,9 @@ A receiver MUST check all of the following, and reject the whole pack (with
 - the counts and sizes are within the receiver's limits: objects within
   `max_pack_objects`, each segment's events within `max_timeline_bytes` in
   total, each event at most 1 MiB, at most 100 reviews per change, and at
-  most 10,000 segments per pack.
+  most 10,000 segments per pack. A client that receives more than 100
+  reviews for a change keeps the first 100 and drops the rest, rather than
+  rejecting the pack.
 
 Receivers compute object IDs themselves and MUST NOT trust any ID a sender
 implies. A receiver holds a pack's contents apart from published data
@@ -390,11 +406,16 @@ each review it receives:
   `butter-review`, by the key embedded in the signature, of one of the key
   types allowed for authentication.
 
-Whether a reviewer is trusted is each reader's decision: a host stores and
-serves reviews from any key, and clients check them against their own
-trusted reviewers. A host stores at most one review per key and payload, and
-MAY cap reviews per change. It accepts and serves reviews only for published
-changes, or changes in the push that sends them.
+Whether a reviewer is trusted is each reader's decision: clients check
+reviews against their own trusted reviewers. A host:
+
+- accepts reviews only by keys of its users who may push to the repository,
+  or of reviewers it trusts, and only for published changes or changes in
+  the push that sends them;
+- stores at most one review per key and payload, at most 10 per key and
+  change, and at most 100 per change, answering 413 `too_large` past those;
+- serves at most 100 reviews per change, and serves each review as the exact
+  bytes it first accepted.
 
 ## Fetch
 
@@ -496,8 +517,12 @@ The host MUST, in order:
 If any step fails, nothing from the push becomes visible, and the host
 discards what it read.
 
-If every bookmark already points to its `new`, the push succeeds without
-changes, so a client that lost a response can retry.
+An update may have `old` equal to `new`. It moves nothing, but the push
+still checks that the bookmark points there, and still validates and stores
+the pack's reviews and segments. That's how a client sends a review or a
+timeline segment for a commit that's already pushed. In step 7, if every
+bookmark already points to its `new`, the push succeeds, so a client that
+lost a response can retry.
 
 The response lists every bookmark after the push:
 
@@ -519,19 +544,33 @@ carries the signed unredaction event.
 
 A host keeps every segment it accepts, append-only, labeled with the user
 who uploaded it, and never replaces or removes one because of a later push;
-removing text takes a redaction. A host SHOULD drop a segment identical to
-one the same user already uploaded for the change.
+removing text takes a redaction. A host MUST keep the BLAKE3 hash of each
+segment's bytes as uploaded, and drop a new segment with the same hash from
+the same user for the same change, even after the stored copy has been
+redacted or scanned, so a retry can't bring removed text back. A host caps
+each change's timeline, at no less than 1,000 segments and 64 MiB, and
+answers 413 `too_large` past it.
 
 A host MUST scan uploaded segments for secrets, with rules a client can't
 turn off, and replace each finding with `[auto-redacted: <rule>]` before
-storing or serving it. A finding stays only where the segment has an
-unredaction event for it whose signature verifies against a reviewer the host
-trusts, with the matching hash, as format.md describes. Which reviewers a
-host trusts is its own policy.
+storing or serving it. A finding stays only where the same segment has an
+unredaction event that:
 
-A redaction or unredaction event's `event` field counts from the start of
-its own segment. A host rejects a segment whose redaction or unredaction
-events point outside it.
+- has an `event` field pointing at the event with the finding, counting from
+  the start of the segment;
+- has a statement whose `change` line is the segment's change, whose `rule`
+  line names a rule the host's scanner uses, or the client's rule of that
+  name, and whose `hash` line is the hash, as format.md defines it, of the
+  text the finding matched;
+- has a signature that verifies against a reviewer the host trusts. Which
+  reviewers a host trusts is its own policy.
+
+The statement's own `event` line counts in the client's local timeline, so a
+host doesn't compare it with the segment position. An unredaction only
+applies within its own segment; a client that uploads the event again later
+sends the unredaction again with it. A host rejects a segment whose
+redaction or unredaction events point outside it. A host that redacts more
+than a client is always safe.
 
 Edit events refer to the trees before and after each edit. Those trees
 aren't uploaded unless a pushed commit reaches them anyway, since they can
@@ -589,8 +628,11 @@ The host checks that the session's user may push, that the statement matches
 the request and this host and repository as for authentication, and that the
 signature is valid by a key it trusts as a reviewer for this repository.
 Then it replaces the event's text, and a tool call's name, with `[redacted]`,
-for good, and adds the statement and signature to the segment as a redaction
-event at its end, so readers see who removed something and when. The
+for good, and adds a redaction event at the segment's end, so readers see
+who removed something and when. That event's actor is a person whose name is
+the statement's `reviewer` and whose email is empty, its time is the host's
+clock in UTC, its `event` field is the segment position, and its statement
+is the statement and signature, joined as format.md describes. The
 response is `200` with `{}`. A repeated redaction of the same event succeeds
 without changes.
 
@@ -598,7 +640,8 @@ without changes.
 
 Whatever a host advertises, the butter client accepts at most: 64 MiB per
 object, 100 million objects per fetch, 16 MiB per segment, 1 MiB per event,
-100,000 bookmarks, and 64 MiB for any JSON response.
+256 MiB per timeline response, 100,000 bookmarks, and 64 MiB for any JSON
+response.
 
 ## Test vectors
 

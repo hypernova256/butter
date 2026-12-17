@@ -452,24 +452,27 @@ live credential.
 
 ## Sync protocol
 
-Sync is milestone 5, built in this repository after review, so secret
-scanning and redaction exist before anything leaves the machine. Until then,
-sections that mention pushing describe behavior once sync exists.
+[protocol.md](protocol.md) specifies syncing with butter hosts: what a host
+must accept and return, so a host can be built from it alone. How a host
+stores data inside is its own business; this repository has no server code.
+The toasty.sh host is written in Go from the spec, and the test vectors in
+`spec/vectors/` keep it and the Rust client in agreement.
 
-The protocol is a spec independent of any one host. All traffic uses HTTPS.
-The spec covers:
-
-- The object format and hashing.
-- Endpoints to fetch and push commits, trees, and blobs.
-- Endpoints to fetch timelines on demand. Clones never download timelines.
-- Review attestations and redaction markers.
-- Authentication.
-
-The client is written in Rust. The toasty.sh server is written in Go and
-implements the spec natively. A shared set of test vectors, such as known
-objects with their expected encodings and hashes, keeps the two
-implementations in agreement. The server does not call into the Rust code
-through cgo.
+- **Authentication:** the client signs a challenge with an SSH key, binding
+  the host and the repository path, and gets a short session token it never
+  writes to disk.
+- **Push:** `butter push` sends the bookmarks you name, with their commits,
+  reviews, and timeline segments, in one zstd pack. Bookmark updates are an
+  atomic compare-and-swap. Views and the operation log never leave the
+  machine.
+- **Published:** everything a host sends or accepts is decided by what's
+  reachable from its bookmarks, never by what it happens to store, so a
+  push can't read objects it wasn't given.
+- **Timelines:** pushed as redacted, append-only segments per uploader, which
+  the host scans again; fetched only when someone asks. Reviewers can redact
+  on the host with a signed request.
+- **Fetch:** records the host's bookmarks as `main@origin` and never moves
+  your own bookmarks or working copies.
 
 ## Git conversion
 

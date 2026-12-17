@@ -53,6 +53,9 @@ count times:
   id: 32 bytes
 ```
 
+A path through a commit's trees, from its root tree to a file, has at most
+128 components; readers reject history with a deeper path.
+
 Entries are sorted by name, compared as bytes, with no duplicates. A tree
 entry may not point to the empty tree, since empty directories aren't
 tracked. A name must
@@ -215,8 +218,9 @@ time <milliseconds since the Unix epoch>
 
 A redacted event's text is replaced by `[redacted]`, and a redacted tool
 call's tool name too. An unredaction's `hash` is the BLAKE3 hash, in
-derive-key mode with the context `butter 2026 unredaction v1`, of the text
-the finding matched; the finding is shown again only where its rule matches
+derive-key mode with the context `butter 2026 unredaction v1`, of the bytes
+the finding matched in the event's text as stored: for a tool call, the raw
+bytes of its JSON input, escapes included; the finding is shown again only where its rule matches
 text with that hash. Both count only if signed by a trusted reviewer.
 
 ## Review attestations
@@ -241,6 +245,10 @@ time <milliseconds since the Unix epoch>
 ...
 -----END SSH SIGNATURE-----
 ```
+
+A statement and its signature are joined by putting the SSH signature, as
+`ssh-keygen -Y sign` armors it, right after the statement's last newline,
+followed by one newline.
 
 Every payload line ends with a newline, and the payload is exactly those
 lines in that order, with numbers in their shortest form, so one review has
