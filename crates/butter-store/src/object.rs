@@ -1,0 +1,565 @@
+//! Object types and their encodings. `docs/format.md` describes the same
+//! formats for other implementations.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::encoding::{DecodeError, Reader, Writer};
+use crate::id::{ChangeId, ObjectId};
+
+const FORMAT_VERSION: u8 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ObjectKind {
+    Blob,
+    Tree,
+    Commit,
+    View,
+    Operation,
+}
+
+impl ObjectKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Blob => "blob",
+            Self::Tree => "tree",
+            Self::Commit => "commit",
+            Self::View => "view",
+            Self::Operation => "operation",
+        }
+    }
+
+    pub(crate) fn tag(self) -> u8 {
+        match self {
+            Self::Blob => 1,
+            Self::Tree => 2,
+            Self::Commit => 3,
+            Self::View => 4,
+            Self::Operation => 5,
+        }
+    }
+
+    pub(crate) fn from_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            1 => Self::Blob,
+            2 => Self::Tree,
+            3 => Self::Commit,
+            4 => Self::View,
+            5 => Self::Operation,
+            _ => return None,
+        })
+    }
+}
+
+/// An object that the store can encode and decode.
+pub trait StoredObject: Sized {
+    const KIND: ObjectKind;
+    fn encode(&self) -> Vec<u8>;
+    fn decode(body: &[u8]) -> Result<Self, DecodeError>;
+}
+
+/// The kinds of tree entries. They match the file modes Git supports, so
+/// butter history can always be converted to Git.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EntryKind {
+    File,
+    Executable,
+    Symlink,
+    Tree,
+}
+
+impl EntryKind {
+    fn tag(self) -> u8 {
+        match self {
+            Self::File => 1,
+            Self::Executable => 2,
+            Self::Symlink => 3,
+            Self::Tree => 4,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            1 => Self::File,
+            2 => Self::Executable,
+            3 => Self::Symlink,
+            4 => Self::Tree,
+            _ => return None,
+        })
+    }
+}
+
+/// The longest file name most filesystems accept.
+pub const MAX_NAME_LEN: usize = 255;
+
+/// Names that a tree may never contain, compared without case. Checking out
+/// `.butter` would overwrite repository metadata, and `.git` would break
+/// conversion to Git and confuse Git tools.
+const RESERVED_NAMES: [&[u8]; 2] = [b".butter", b".git"];
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid file name {name:?}: {reason}")]
+pub struct InvalidName {
+    pub name: String,
+    pub reason: &'static str,
+}
+
+/// Checks that `name` is safe to use as one path component on disk.
+pub fn validate_name(name: &[u8]) -> Result<(), InvalidName> {
+    let reason = if name.is_empty() {
+        Some("it is empty")
+    } else if name == b"." || name == b".." {
+        Some("it refers to a directory")
+    } else if name.contains(&b'/') {
+        Some("it contains a slash")
+    } else if name.contains(&0) {
+        Some("it contains a NUL byte")
+    } else if name.len() > MAX_NAME_LEN {
+        Some("it is longer than 255 bytes")
+    } else if RESERVED_NAMES
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    {
+        Some("the name is reserved")
+    } else {
+        None
+    };
+    match reason {
+        Some(reason) => Err(InvalidName {
+            name: String::from_utf8_lossy(name).into_owned(),
+            reason,
+        }),
+        None => Ok(()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub name: Vec<u8>,
+    pub kind: EntryKind,
+    pub id: ObjectId,
+}
+
+/// A directory listing, sorted by name with no duplicates.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Tree {
+    entries: Vec<TreeEntry>,
+}
+
+impl Tree {
+    pub fn new(mut entries: Vec<TreeEntry>) -> Result<Self, DecodeError> {
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Self::from_sorted(entries)
+    }
+
+    fn from_sorted(entries: Vec<TreeEntry>) -> Result<Self, DecodeError> {
+        for entry in &entries {
+            validate_name(&entry.name).map_err(|err| DecodeError::new(err.to_string()))?;
+        }
+        if entries.windows(2).any(|pair| pair[0].name >= pair[1].name) {
+            return Err(DecodeError::new(
+                "tree entries are not sorted or contain duplicates",
+            ));
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn entries(&self) -> &[TreeEntry] {
+        &self.entries
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, name: &[u8]) -> Option<&TreeEntry> {
+        self.entries
+            .binary_search_by(|entry| entry.name.as_slice().cmp(name))
+            .ok()
+            .map(|index| &self.entries[index])
+    }
+}
+
+impl StoredObject for Tree {
+    const KIND: ObjectKind = ObjectKind::Tree;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(FORMAT_VERSION);
+        w.len(self.entries.len());
+        for entry in &self.entries {
+            w.u8(entry.kind.tag());
+            w.bytes(&entry.name);
+            w.object_id(&entry.id);
+        }
+        w.into_bytes()
+    }
+
+    fn decode(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(body);
+        r.version(FORMAT_VERSION)?;
+        let count = r.len()?;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let kind = EntryKind::from_tag(r.u8()?)
+                .ok_or_else(|| DecodeError::new("unknown tree entry kind"))?;
+            let name = r.bytes()?.to_vec();
+            let id = r.object_id()?;
+            entries.push(TreeEntry { name, kind, id });
+        }
+        r.finish()?;
+        Self::from_sorted(entries)
+    }
+}
+
+/// Who made a commit or operation, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signature {
+    pub name: String,
+    pub email: String,
+    pub timestamp: Timestamp,
+}
+
+/// Milliseconds since the Unix epoch, and the local time zone's offset from
+/// UTC in minutes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timestamp {
+    pub millis: i64,
+    pub tz_offset_minutes: i16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    pub tree: ObjectId,
+    pub parents: Vec<ObjectId>,
+    pub change_id: ChangeId,
+    pub author: Signature,
+    pub committer: Signature,
+    pub description: String,
+}
+
+fn write_timestamp(w: &mut Writer, timestamp: &Timestamp) {
+    w.i64(timestamp.millis);
+    w.i16(timestamp.tz_offset_minutes);
+}
+
+fn read_timestamp(r: &mut Reader) -> Result<Timestamp, DecodeError> {
+    Ok(Timestamp {
+        millis: r.i64()?,
+        tz_offset_minutes: r.i16()?,
+    })
+}
+
+fn write_signature(w: &mut Writer, signature: &Signature) {
+    w.str(&signature.name);
+    w.str(&signature.email);
+    write_timestamp(w, &signature.timestamp);
+}
+
+fn read_signature(r: &mut Reader) -> Result<Signature, DecodeError> {
+    Ok(Signature {
+        name: r.str()?.to_owned(),
+        email: r.str()?.to_owned(),
+        timestamp: read_timestamp(r)?,
+    })
+}
+
+fn write_ids(w: &mut Writer, ids: &[ObjectId]) {
+    w.len(ids.len());
+    for id in ids {
+        w.object_id(id);
+    }
+}
+
+fn read_ids(r: &mut Reader) -> Result<Vec<ObjectId>, DecodeError> {
+    let count = r.len()?;
+    (0..count).map(|_| r.object_id()).collect()
+}
+
+impl StoredObject for Commit {
+    const KIND: ObjectKind = ObjectKind::Commit;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(FORMAT_VERSION);
+        w.object_id(&self.tree);
+        write_ids(&mut w, &self.parents);
+        w.change_id(&self.change_id);
+        write_signature(&mut w, &self.author);
+        write_signature(&mut w, &self.committer);
+        w.str(&self.description);
+        w.into_bytes()
+    }
+
+    fn decode(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(body);
+        r.version(FORMAT_VERSION)?;
+        let commit = Self {
+            tree: r.object_id()?,
+            parents: read_ids(&mut r)?,
+            change_id: r.change_id()?,
+            author: read_signature(&mut r)?,
+            committer: read_signature(&mut r)?,
+            description: r.str()?.to_owned(),
+        };
+        r.finish()?;
+        if commit.parents.is_empty() {
+            return Err(DecodeError::new(
+                "commit has no parents; only the virtual root commit may",
+            ));
+        }
+        Ok(commit)
+    }
+}
+
+/// The state of the repository after an operation: which commits are
+/// visible, and which commit each workspace has checked out.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct View {
+    pub heads: BTreeSet<ObjectId>,
+    pub working_copies: BTreeMap<String, ObjectId>,
+}
+
+impl StoredObject for View {
+    const KIND: ObjectKind = ObjectKind::View;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(FORMAT_VERSION);
+        w.len(self.heads.len());
+        for head in &self.heads {
+            w.object_id(head);
+        }
+        w.len(self.working_copies.len());
+        for (name, commit) in &self.working_copies {
+            w.str(name);
+            w.object_id(commit);
+        }
+        w.into_bytes()
+    }
+
+    fn decode(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(body);
+        r.version(FORMAT_VERSION)?;
+        let heads = read_ids(&mut r)?;
+        let workspace_count = r.len()?;
+        let mut working_copies = BTreeMap::new();
+        let mut previous_name: Option<&str> = None;
+        for _ in 0..workspace_count {
+            let name = r.str()?;
+            if previous_name.is_some_and(|previous| previous >= name) {
+                return Err(DecodeError::new("workspace names are not sorted"));
+            }
+            previous_name = Some(name);
+            working_copies.insert(name.to_owned(), r.object_id()?);
+        }
+        r.finish()?;
+        if heads.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(DecodeError::new("view heads are not sorted"));
+        }
+        Ok(Self {
+            heads: heads.into_iter().collect(),
+            working_copies,
+        })
+    }
+}
+
+/// One entry in the operation log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Operation {
+    pub parents: Vec<ObjectId>,
+    pub view: ObjectId,
+    pub time: Timestamp,
+    pub user: String,
+    pub host: String,
+    pub description: String,
+    /// The operation this one undid, if it is an undo.
+    pub undo_of: Option<ObjectId>,
+}
+
+impl StoredObject for Operation {
+    const KIND: ObjectKind = ObjectKind::Operation;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(FORMAT_VERSION);
+        write_ids(&mut w, &self.parents);
+        w.object_id(&self.view);
+        write_timestamp(&mut w, &self.time);
+        w.str(&self.user);
+        w.str(&self.host);
+        w.str(&self.description);
+        match &self.undo_of {
+            None => w.u8(0),
+            Some(id) => {
+                w.u8(1);
+                w.object_id(id);
+            }
+        }
+        w.into_bytes()
+    }
+
+    fn decode(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(body);
+        r.version(FORMAT_VERSION)?;
+        let operation = Self {
+            parents: read_ids(&mut r)?,
+            view: r.object_id()?,
+            time: read_timestamp(&mut r)?,
+            user: r.str()?.to_owned(),
+            host: r.str()?.to_owned(),
+            description: r.str()?.to_owned(),
+            undo_of: match r.u8()? {
+                0 => None,
+                1 => Some(r.object_id()?),
+                _ => return Err(DecodeError::new("invalid undo marker")),
+            },
+        };
+        r.finish()?;
+        Ok(operation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn id(byte: u8) -> ObjectId {
+        ObjectId::from_bytes([byte; 32])
+    }
+
+    fn arb_id() -> impl Strategy<Value = ObjectId> {
+        any::<[u8; 32]>().prop_map(ObjectId::from_bytes)
+    }
+
+    fn arb_name() -> impl Strategy<Value = Vec<u8>> {
+        prop::collection::vec(any::<u8>(), 1..20)
+            .prop_filter("valid names only", |name| validate_name(name).is_ok())
+    }
+
+    fn arb_kind() -> impl Strategy<Value = EntryKind> {
+        prop_oneof![
+            Just(EntryKind::File),
+            Just(EntryKind::Executable),
+            Just(EntryKind::Symlink),
+            Just(EntryKind::Tree),
+        ]
+    }
+
+    fn arb_signature() -> impl Strategy<Value = Signature> {
+        (".*", ".*", any::<i64>(), any::<i16>()).prop_map(|(name, email, millis, tz)| Signature {
+            name,
+            email,
+            timestamp: Timestamp {
+                millis,
+                tz_offset_minutes: tz,
+            },
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn tree_round_trips(
+            entries in prop::collection::btree_map(arb_name(), (arb_kind(), arb_id()), 0..20)
+        ) {
+            let entries = entries
+                .into_iter()
+                .map(|(name, (kind, id))| TreeEntry { name, kind, id })
+                .collect();
+            let tree = Tree::new(entries).unwrap();
+            prop_assert_eq!(Tree::decode(&tree.encode()).unwrap(), tree);
+        }
+
+        #[test]
+        fn commit_round_trips(
+            tree in arb_id(),
+            parents in prop::collection::vec(arb_id(), 1..4),
+            change in any::<[u8; 16]>(),
+            author in arb_signature(),
+            committer in arb_signature(),
+            description in ".*",
+        ) {
+            let commit = Commit {
+                tree,
+                parents,
+                change_id: ChangeId::from_bytes(change),
+                author,
+                committer,
+                description,
+            };
+            prop_assert_eq!(Commit::decode(&commit.encode()).unwrap(), commit);
+        }
+
+        #[test]
+        fn decoding_garbage_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..200)) {
+            let _ = Tree::decode(&bytes);
+            let _ = Commit::decode(&bytes);
+            let _ = View::decode(&bytes);
+            let _ = Operation::decode(&bytes);
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_names() {
+        for name in [
+            &b""[..],
+            b".",
+            b"..",
+            b"a/b",
+            b"a\0b",
+            b".butter",
+            b".BUTTER",
+            b".git",
+            b".Git",
+        ] {
+            assert!(validate_name(name).is_err(), "{name:?} should be rejected");
+        }
+        assert!(validate_name(&[b'a'; 256]).is_err());
+        assert!(validate_name(b".butterfly").is_ok());
+        assert!(validate_name(b".gitignore").is_ok());
+    }
+
+    #[test]
+    fn rejects_unsorted_or_duplicate_tree_entries() {
+        let entry = |name: &[u8]| TreeEntry {
+            name: name.to_vec(),
+            kind: EntryKind::File,
+            id: id(1),
+        };
+        assert!(Tree::new(vec![entry(b"a"), entry(b"a")]).is_err());
+
+        let mut w = Writer::default();
+        w.u8(FORMAT_VERSION);
+        w.len(2);
+        for name in [b"b", b"a"] {
+            w.u8(1);
+            w.bytes(name);
+            w.object_id(&id(1));
+        }
+        assert!(Tree::decode(&w.into_bytes()).is_err());
+    }
+
+    #[test]
+    fn view_and_operation_round_trip() {
+        let view = View {
+            heads: [id(1), id(2)].into(),
+            working_copies: [("default".to_owned(), id(1))].into(),
+        };
+        assert_eq!(View::decode(&view.encode()).unwrap(), view);
+
+        let operation = Operation {
+            parents: vec![id(3)],
+            view: id(4),
+            time: Timestamp {
+                millis: 1_700_000_000_000,
+                tz_offset_minutes: 60,
+            },
+            user: "mohammad".to_owned(),
+            host: "laptop".to_owned(),
+            description: "snapshot working copy".to_owned(),
+            undo_of: Some(id(5)),
+        };
+        assert_eq!(Operation::decode(&operation.encode()).unwrap(), operation);
+    }
+}
