@@ -39,7 +39,10 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
         };
         let mut reviewers: Vec<String> = Vec::new();
         for review in review::reviews(&repo, commit)? {
-            let name = ui::printable(&review.reviewer.name);
+            let mut name = ui::printable(&review.reviewer.name);
+            if review.moved {
+                name.push_str(" before a rebase");
+            }
             if !reviewers.contains(&name) {
                 reviewers.push(name);
             }

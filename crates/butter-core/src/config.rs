@@ -43,7 +43,11 @@ pub struct Config {
 pub struct ReviewConfig {
     /// Your security key, as a key file that `ssh-keygen -Y sign` can use.
     pub key: Option<PathBuf>,
-    /// Other people whose reviews count.
+    /// The security key provider for `ssh-keygen`, such as
+    /// `/usr/lib/ssh-keychain.dylib` for the Mac's Secure Enclave.
+    pub provider: Option<PathBuf>,
+    /// People whose reviews count, including you. Used only when there's no
+    /// `/etc/butter/butter.toml`.
     pub reviewers: Vec<ReviewerConfig>,
 }
 

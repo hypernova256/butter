@@ -2,12 +2,16 @@
 //!
 //! A review is a short text payload naming a change and the exact changes it
 //! makes, signed with an SSH security key. Butter only verifies signatures;
-//! `ssh-keygen` makes them, so it talks to the security key.
+//! `ssh-keygen` makes them, so it talks to the security key, or to a
+//! platform keychain such as the Mac's Secure Enclave through a provider.
 //!
 //! A review counts only if it's signed with a security key (`sk-ssh-ed25519`
 //! or `sk-ecdsa-sha2-nistp256`), the signature says a person touched the key,
-//! and the key is one of the reviewers in the global config. Any process
-//! running as the user can sign with a plain SSH key, including an agent.
+//! and the key is one of the trusted reviewers. Any process running as the
+//! user can sign with a plain SSH key, including an agent.
+//!
+//! Trusted reviewers come from `/etc/butter/butter.toml` when it exists, so
+//! an agent running as the user can't add its own key; see [`trust_root`].
 //!
 //! Attestations are stored in `.butter/reviews/<changes>/<hash>`, where
 //! `<changes>` is [`changes_id`] in hex and `<hash>` is the BLAKE3 hash of the
@@ -19,8 +23,10 @@ use std::path::{Path, PathBuf};
 
 use butter_store::durable::{sync_dir, write_atomic};
 use butter_store::{ChangeId, Commit, ObjectId};
+use serde::Deserialize;
 use ssh_key::{Algorithm, PublicKey, SshSig};
 
+use crate::config::ReviewerConfig;
 use crate::diff::diff_trees;
 use crate::error::{Error, Result, io_error};
 use crate::repo::Repo;
@@ -28,6 +34,9 @@ use crate::repo::Repo;
 /// The SSH signature namespace for reviews, so a review signature can't be
 /// mistaken for any other kind of SSH signature, or the other way around.
 pub const NAMESPACE: &str = "butter-review";
+
+/// The system config that lists trusted reviewers. Only root can change it.
+pub const SYSTEM_CONFIG: &str = "/etc/butter/butter.toml";
 
 const PAYLOAD_HEADER: &str = "butter review v1";
 const SIGNATURE_START: &str = "-----BEGIN SSH SIGNATURE-----";
@@ -37,6 +46,9 @@ const USER_PRESENT: u8 = 0x01;
 
 /// The most read from an attestation file. Real ones are under 2 KiB.
 const MAX_ATTESTATION_LEN: u64 = 64 << 10;
+
+/// The most attestations read for one set of changes.
+const MAX_ATTESTATIONS: usize = 1000;
 
 /// A person allowed to review, and the security key they sign with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,8 +63,9 @@ pub struct Payload {
     pub change: ChangeId,
     /// The changes reviewed, from [`changes_id`].
     pub changes: [u8; 32],
-    /// The commit the reviewer looked at. Informational: a rebase that keeps
-    /// the changes keeps the review.
+    /// The tree the changes applied to when reviewed: the first parent's.
+    pub base: ObjectId,
+    /// The commit the reviewer looked at.
     pub commit: ObjectId,
     pub reviewer_name: String,
     pub reviewer_email: String,
@@ -63,9 +76,10 @@ pub struct Payload {
 impl Payload {
     pub fn encode(&self) -> String {
         format!(
-            "{PAYLOAD_HEADER}\nchange {}\nchanges {}\ncommit {}\nreviewer {}\nemail {}\ntime {}\n",
+            "{PAYLOAD_HEADER}\nchange {}\nchanges {}\nbase {}\ncommit {}\nreviewer {}\nemail {}\ntime {}\n",
             self.change.to_letters(),
             hex(&self.changes),
+            self.base.to_hex(),
             self.commit.to_hex(),
             self.reviewer_name,
             self.reviewer_email,
@@ -73,6 +87,8 @@ impl Payload {
         )
     }
 
+    /// Decodes a payload, accepting only the exact text [`Payload::encode`]
+    /// makes, so one review has one signed form.
     fn decode(text: &str) -> Option<Payload> {
         let mut lines = text.strip_suffix('\n')?.split('\n');
         if lines.next()? != PAYLOAD_HEADER {
@@ -82,12 +98,14 @@ impl Payload {
         let payload = Payload {
             change: ChangeId::from_letters(field("change")?)?,
             changes: from_hex(field("changes")?)?,
+            base: ObjectId::from_hex(field("base")?)?,
             commit: ObjectId::from_hex(field("commit")?)?,
             reviewer_name: field("reviewer")?.to_owned(),
             reviewer_email: field("email")?.to_owned(),
             time: field("time")?.parse().ok()?,
         };
-        lines.next().is_none().then_some(payload)
+        let canonical = lines.next().is_none() && payload.encode() == text;
+        canonical.then_some(payload)
     }
 }
 
@@ -95,8 +113,24 @@ impl Payload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Review {
     pub payload: Payload,
-    /// The reviewer whose key made the signature, from the config.
+    /// The trusted reviewer whose key made the signature.
     pub reviewer: Reviewer,
+    /// Whether the commit has moved to a different base since the review.
+    /// Its own changes are the same, but what they build on isn't.
+    pub moved: bool,
+}
+
+/// Where trusted reviewer keys come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustRoot {
+    /// `/etc/butter/butter.toml`, which only root can change.
+    System,
+    /// The global config, because there's no system config. Any process
+    /// running as the user can change it.
+    User,
+    /// The system config exists but others can change it, so no reviewer is
+    /// trusted.
+    Insecure(String),
 }
 
 /// Identifies the changes a commit makes to its first parent: each changed
@@ -104,12 +138,9 @@ pub struct Review {
 /// the parent commit, so moving a commit onto a newer base keeps it, unless
 /// the base changed one of the same files.
 pub fn changes_id(repo: &Repo, commit: &Commit) -> Result<[u8; 32]> {
-    let parent_tree = match commit.parents.first() {
-        Some(parent) => repo.read_commit(parent)?.tree,
-        None => crate::repo::empty_tree_id(),
-    };
+    let base = base_tree(repo, commit)?;
     let mut hasher = blake3::Hasher::new_derive_key("butter 2026 review changes v1");
-    for change in diff_trees(repo.store(), &parent_tree, &commit.tree)? {
+    for change in diff_trees(repo.store(), &base, &commit.tree)? {
         hasher.update(&(change.path.len() as u64).to_be_bytes());
         hasher.update(&change.path);
         for side in [&change.before, &change.after] {
@@ -127,7 +158,16 @@ pub fn changes_id(repo: &Repo, commit: &Commit) -> Result<[u8; 32]> {
     Ok(*hasher.finalize().as_bytes())
 }
 
-/// Whether `key` is a security key, which needs a touch to sign.
+/// The tree a commit's changes apply to: its first parent's.
+fn base_tree(repo: &Repo, commit: &Commit) -> Result<ObjectId> {
+    match commit.parents.first() {
+        Some(parent) => Ok(repo.read_commit(parent)?.tree),
+        None => Ok(crate::repo::empty_tree_id()),
+    }
+}
+
+/// Whether `key` is a security key, which needs a touch to sign. Platform
+/// keychains, such as the Secure Enclave, sign as `sk-ecdsa` keys too.
 pub fn is_security_key(key: &PublicKey) -> bool {
     matches!(
         key.algorithm(),
@@ -152,6 +192,7 @@ pub fn payload(repo: &Repo, commit_id: &ObjectId) -> Result<Payload> {
     Ok(Payload {
         change: commit.change_id,
         changes: changes_id(repo, &commit)?,
+        base: base_tree(repo, &commit)?,
         commit: *commit_id,
         reviewer_name: me.name,
         reviewer_email: me.email,
@@ -163,7 +204,8 @@ pub fn payload(repo: &Repo, commit_id: &ObjectId) -> Result<Payload> {
 /// stores the attestation. Returns the review it records.
 pub fn record(repo: &Repo, payload: &Payload, signature: &str) -> Result<Review> {
     let text = payload.encode();
-    let review = verify(&text, signature, &reviewers(repo)?)?;
+    let (reviewers, _) = trusted_reviewers(repo)?;
+    let (payload, reviewer) = verify(&text, signature, &reviewers)?;
     let mut file = text.into_bytes();
     file.extend_from_slice(signature.trim_end().as_bytes());
     file.push(b'\n');
@@ -180,12 +222,16 @@ pub fn record(repo: &Repo, payload: &Payload, signature: &str) -> Result<Review>
     }
     let name = blake3::hash(&file).to_hex().to_string();
     write_atomic(&dir.join(name), &file).map_err(io_error(context()))?;
-    Ok(review)
+    Ok(Review {
+        payload,
+        reviewer,
+        moved: false,
+    })
 }
 
-/// The reviews that cover `commit` and verify against the configured
-/// reviewers, oldest first. Attestations that don't verify are skipped:
-/// anyone who can write to the repository can add a file.
+/// The reviews that cover `commit` and verify against the trusted reviewers,
+/// oldest first. Attestations that don't verify are skipped: anyone who can
+/// write to the repository can add a file.
 pub fn reviews(repo: &Repo, commit: &Commit) -> Result<Vec<Review>> {
     // Skips comparing trees in repositories without any reviews.
     if !reviews_dir(repo).exists() {
@@ -198,9 +244,10 @@ pub fn reviews(repo: &Repo, commit: &Commit) -> Result<Vec<Review>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(io_error(format!("reading {}", dir.display()))(err)),
     };
-    let reviewers = reviewers(repo)?;
+    let (reviewers, _) = trusted_reviewers(repo)?;
+    let base = base_tree(repo, commit)?;
     let mut found = Vec::new();
-    for entry in entries {
+    for entry in entries.take(MAX_ATTESTATIONS) {
         let entry = entry.map_err(io_error(format!("reading {}", dir.display())))?;
         let Some(file) = read_attestation(&entry.path()) else {
             continue;
@@ -208,20 +255,31 @@ pub fn reviews(repo: &Repo, commit: &Commit) -> Result<Vec<Review>> {
         let Some((text, signature)) = split_attestation(&file) else {
             continue;
         };
-        let Ok(review) = verify(text, signature, &reviewers) else {
+        let Ok((payload, reviewer)) = verify(text, signature, &reviewers) else {
             continue;
         };
-        if review.payload.changes == changes && review.payload.change == commit.change_id {
-            found.push(review);
+        if payload.changes == changes && payload.change == commit.change_id {
+            found.push(Review {
+                moved: payload.base != base,
+                payload,
+                reviewer,
+            });
         }
     }
     found.sort_by_key(|review| review.payload.time);
     Ok(found)
 }
 
+/// Reads a regular file, never following a symlink or waiting on a pipe.
 fn read_attestation(path: &Path) -> Option<String> {
+    use rustix::fs::{Mode, OFlags};
     use std::io::Read;
-    let file = fs::File::open(path).ok()?;
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = fs::File::from(rustix::fs::open(path, flags, Mode::empty()).ok()?);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut text = String::new();
     file.take(MAX_ATTESTATION_LEN)
         .read_to_string(&mut text)
@@ -239,7 +297,7 @@ fn split_attestation(file: &str) -> Option<(&str, &str)> {
 
 /// Checks that `signature` is a valid review signature over `text` by one of
 /// `reviewers`, made with a security key a person touched.
-pub fn verify(text: &str, signature: &str, reviewers: &[Reviewer]) -> Result<Review> {
+pub fn verify(text: &str, signature: &str, reviewers: &[Reviewer]) -> Result<(Payload, Reviewer)> {
     let invalid = |why: &str| Error::Review(format!("the review signature {why}"));
     let payload = Payload::decode(text).ok_or_else(|| invalid("covers an unknown payload"))?;
     let sig = SshSig::from_pem(signature.trim()).map_err(|_| invalid("isn't an SSH signature"))?;
@@ -249,13 +307,26 @@ pub fn verify(text: &str, signature: &str, reviewers: &[Reviewer]) -> Result<Rev
     let reviewer = reviewers
         .iter()
         .find(|reviewer| reviewer.key.key_data() == sig.public_key())
-        .ok_or_else(|| invalid("was made with a key that isn't a reviewer's in your config"))?;
-    if !is_security_key(&reviewer.key) {
+        .ok_or_else(|| invalid("was made with a key that isn't a trusted reviewer's"))?;
+    let key = &reviewer.key;
+    if !is_security_key(key) {
         return Err(invalid("wasn't made with a security key"));
     }
-    reviewer
-        .key
-        .verify(NAMESPACE, text.as_bytes(), &sig)
+    // The flags byte's position depends on the signature matching the key.
+    if sig.algorithm() != key.algorithm() {
+        return Err(invalid("doesn't match its key's type"));
+    }
+    // Credentials for websites have other application strings, so a touch
+    // meant for a website can never sign a review.
+    let application = match key.key_data() {
+        ssh_key::public::KeyData::SkEd25519(sk) => sk.application(),
+        ssh_key::public::KeyData::SkEcdsaSha2NistP256(sk) => sk.application(),
+        _ => "",
+    };
+    if !application.starts_with("ssh:") {
+        return Err(invalid("was made with a key that isn't for SSH"));
+    }
+    key.verify(NAMESPACE, text.as_bytes(), &sig)
         .map_err(|_| invalid("doesn't match the review"))?;
     // A security key signature ends with a flags byte and a 4-byte counter.
     let bytes = sig.signature_bytes();
@@ -267,13 +338,85 @@ pub fn verify(text: &str, signature: &str, reviewers: &[Reviewer]) -> Result<Rev
     if flags & USER_PRESENT == 0 {
         return Err(invalid("was made without touching the security key"));
     }
-    Ok(Review {
-        payload,
-        reviewer: reviewer.clone(),
-    })
+    Ok((payload, reviewer.clone()))
 }
 
-/// Your review key file from the global config, with a leading `~/`
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SystemConfig {
+    review: SystemReviewConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SystemReviewConfig {
+    reviewers: Vec<ReviewerConfig>,
+}
+
+/// Where trusted reviewers come from on this machine.
+pub fn trust_root() -> TrustRoot {
+    trust_root_at(Path::new(SYSTEM_CONFIG))
+}
+
+fn trust_root_at(system: &Path) -> TrustRoot {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = system.parent().unwrap_or(Path::new("/"));
+    let file = match fs::symlink_metadata(system) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return TrustRoot::User,
+        Err(err) => return TrustRoot::Insecure(format!("can't read {}: {err}", system.display())),
+    };
+    for (path, metadata) in [(system, Ok(file)), (dir, fs::metadata(dir))] {
+        let safe = metadata.is_ok_and(|metadata| {
+            metadata.uid() == 0
+                && metadata.mode() & 0o022 == 0
+                && !metadata.file_type().is_symlink()
+        });
+        if !safe {
+            return TrustRoot::Insecure(format!(
+                "{} must be owned by root and writable only by root",
+                path.display()
+            ));
+        }
+    }
+    TrustRoot::System
+}
+
+/// The trusted reviewers, and where they came from. With an insecure system
+/// config, nobody is trusted.
+pub fn trusted_reviewers(repo: &Repo) -> Result<(Vec<Reviewer>, TrustRoot)> {
+    let root = trust_root();
+    let configs = match &root {
+        TrustRoot::System => {
+            let text = fs::read_to_string(SYSTEM_CONFIG)
+                .map_err(io_error(format!("reading {SYSTEM_CONFIG}")))?;
+            let config: SystemConfig = toml::from_str(&text)
+                .map_err(|err| Error::Review(format!("{SYSTEM_CONFIG} isn't valid: {err}")))?;
+            config.review.reviewers
+        }
+        TrustRoot::User => repo.config().review.reviewers.clone(),
+        TrustRoot::Insecure(_) => Vec::new(),
+    };
+    Ok((parse_reviewers(&configs), root))
+}
+
+/// Reviewers whose keys parse. A bad entry is skipped rather than failing
+/// every command that shows reviews.
+fn parse_reviewers(configs: &[ReviewerConfig]) -> Vec<Reviewer> {
+    configs
+        .iter()
+        .filter_map(|reviewer| {
+            let key = PublicKey::from_openssh(reviewer.key.trim()).ok()?;
+            Some(Reviewer {
+                name: reviewer.name.clone(),
+                key,
+            })
+        })
+        .collect()
+}
+
+/// Your signing key file from the global config, with a leading `~/`
 /// expanded.
 pub fn key_file(repo: &Repo) -> Option<PathBuf> {
     let path = repo.config().review.key.as_ref()?;
@@ -281,32 +424,6 @@ pub fn key_file(repo: &Repo) -> Option<PathBuf> {
         (Ok(rest), Some(home)) => Some(home.join(rest)),
         _ => Some(path.clone()),
     }
-}
-
-/// The reviewers from the global config: yours first, then the others.
-pub fn reviewers(repo: &Repo) -> Result<Vec<Reviewer>> {
-    let review = &repo.config().review;
-    let mut reviewers = Vec::new();
-    if let Some(path) = key_file(repo) {
-        let name = repo.config().user.name.clone().unwrap_or_default();
-        reviewers.push(Reviewer {
-            name,
-            key: read_public_key(&path)?,
-        });
-    }
-    for reviewer in &review.reviewers {
-        let key = PublicKey::from_openssh(&reviewer.key).map_err(|err| {
-            Error::Review(format!(
-                "reviewer {:?}'s key isn't valid: {err}",
-                reviewer.name
-            ))
-        })?;
-        reviewers.push(Reviewer {
-            name: reviewer.name.clone(),
-            key,
-        });
-    }
-    Ok(reviewers)
 }
 
 /// Reads the public key for `path`, which names either a public key file or
@@ -433,8 +550,10 @@ mod tests {
             &global,
             format!(
                 "[user]\nname = \"Mohammad\"\nemail = \"m@example.com\"\n\
-                 [review]\nkey = {:?}\n",
-                dir.path().join("id_ed25519_sk")
+                 [review]\nkey = {:?}\n\
+                 [[review.reviewers]]\nname = \"Mohammad\"\nkey = {:?}\n",
+                dir.path().join("id_ed25519_sk"),
+                key.public_key().to_openssh().unwrap(),
             ),
         )
         .unwrap();
@@ -518,7 +637,7 @@ mod tests {
         );
         rejects(
             &SoftwareSecurityKey::new(8).sign(text.as_bytes(), true),
-            "isn't a reviewer's",
+            "isn't a trusted reviewer's",
         );
         rejects(
             &setup.key.sign_in("git", text.as_bytes(), true),
@@ -574,17 +693,100 @@ mod tests {
             .replace("reviewer Mohammad", "reviewer Essam");
         fs::write(&file, forged).unwrap();
         fs::write(changes_dir.join("junk"), "junk").unwrap();
+        // A pipe would block a plain read forever.
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            changes_dir.join("pipe"),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
         assert!(reviewed_by(&setup, &commit).is_empty());
     }
 
     #[test]
-    fn payloads_round_trip() {
+    fn payloads_round_trip_and_must_be_canonical() {
         let payload = Payload::sample();
         assert_eq!(Payload::decode(&payload.encode()), Some(payload.clone()));
-        let extra = payload.encode() + "extra line\n";
-        assert_eq!(Payload::decode(&extra), None);
-        let upper = payload.encode().replace("changes ab", "changes AB");
-        assert_eq!(Payload::decode(&upper), None);
+        let text = payload.encode();
+        for altered in [
+            text.clone() + "extra line\n",
+            text.replace("changes ab", "changes AB"),
+            text.replace("time 1", "time +1"),
+            text.replace("time 1", "time 01"),
+        ] {
+            assert_eq!(Payload::decode(&altered), None, "{altered}");
+        }
+    }
+
+    #[test]
+    fn a_review_moved_to_another_base_is_marked_moved() {
+        use butter_store::Commit;
+
+        let mut setup = setup();
+        let reviewed = edit(&mut setup, "a", "one");
+        review(&setup, &reviewed).unwrap();
+        let reviewed = setup.repo.read_commit(&reviewed).unwrap();
+
+        // Make trees {a, b} and {b}, then a commit with the reviewed change
+        // ID that adds `a` on top of a base holding `b`.
+        new_commit(&mut setup.repo, String::new()).unwrap();
+        let both = edit(&mut setup, "b", "two");
+        let both = setup.repo.read_commit(&both).unwrap().tree;
+        fs::remove_file(setup.root.join("a")).unwrap();
+        snapshot(&mut setup.repo).unwrap();
+        let only_b = setup.repo.working_copy_commit_id().unwrap();
+        let only_b = setup.repo.read_commit(&only_b).unwrap().tree;
+        let base = setup
+            .repo
+            .store()
+            .write(&Commit {
+                tree: only_b,
+                parents: vec![ObjectId::ROOT],
+                change_id: ChangeId::random(),
+                ..reviewed.clone()
+            })
+            .unwrap();
+        let moved = Commit {
+            tree: both,
+            parents: vec![base],
+            ..reviewed.clone()
+        };
+
+        let found = reviews(&setup.repo, &moved).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].moved);
+        assert!(!reviews(&setup.repo, &reviewed).unwrap()[0].moved);
+    }
+
+    #[test]
+    fn the_system_config_counts_only_if_only_root_can_change_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("butter.toml");
+        assert_eq!(trust_root_at(&system), TrustRoot::User);
+        // Tests don't run as root, so a file they make is never trusted.
+        fs::write(&system, "").unwrap();
+        assert!(matches!(trust_root_at(&system), TrustRoot::Insecure(_)));
+    }
+
+    #[test]
+    fn a_missing_or_bad_reviewer_key_doesnt_break_showing_reviews() {
+        let reviewers = parse_reviewers(&[
+            ReviewerConfig {
+                name: "Broken".to_owned(),
+                key: "not a key".to_owned(),
+            },
+            ReviewerConfig {
+                name: "Essam".to_owned(),
+                key: SoftwareSecurityKey::new(5)
+                    .public_key()
+                    .to_openssh()
+                    .unwrap(),
+            },
+        ]);
+        assert_eq!(reviewers.len(), 1);
+        assert_eq!(reviewers[0].name, "Essam");
     }
 
     impl Payload {
@@ -592,6 +794,7 @@ mod tests {
             Payload {
                 change: ChangeId::random(),
                 changes: [0xab; 32],
+                base: ObjectId::ROOT,
                 commit: ObjectId::ROOT,
                 reviewer_name: "Essam".to_owned(),
                 reviewer_email: "e@example.com".to_owned(),

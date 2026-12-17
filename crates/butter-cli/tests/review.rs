@@ -17,7 +17,11 @@ fn with_review_key(repo: &TestRepo) -> SoftwareSecurityKey {
         key.public_key().to_openssh().unwrap(),
     )
     .unwrap();
-    repo.add_global_config(&format!("[review]\nkey = {:?}\n", path));
+    repo.add_global_config(&format!(
+        "[review]\nkey = {:?}\n[[review.reviewers]]\nname = \"Test User\"\nkey = {:?}\n",
+        path,
+        key.public_key().to_openssh().unwrap()
+    ));
     key
 }
 
@@ -84,6 +88,9 @@ fn review_rejects_whatever_ssh_keygen_returns_unless_it_verifies() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(stderr.contains("isn't an SSH signature"), "{stderr}");
+    // It listed what the person was about to sign.
+    assert!(stderr.contains("\n  A a\n"), "{stderr}");
+    assert!(stderr.contains("warning: trusted reviewers come from your own config"));
 
     let args = fs::read_to_string(repo.home.join("args")).unwrap();
     assert!(args.contains("-Y sign -n butter-review -f"), "{args}");
@@ -115,30 +122,51 @@ fn log_shows_who_reviewed_until_the_change_is_edited() {
 }
 
 #[test]
-fn reviews_from_keys_not_in_the_global_config_dont_count() {
+fn reviews_count_only_from_trusted_reviewers() {
     let repo = TestRepo::new();
     let key = with_review_key(&repo);
     repo.write("a", "one");
     repo.butter(&["status"]);
     sign_review(&repo, &key, "@");
 
-    // Swapping in another key, as an agent editing the config might,
-    // doesn't make the old review count for it, and vice versa.
-    let other = SoftwareSecurityKey::new(4);
-    fs::write(
-        repo.home.join("id_ed25519_sk.pub"),
-        other.public_key().to_openssh().unwrap(),
-    )
-    .unwrap();
-    assert!(!reviewed_line(&repo).contains("reviewed by"));
-
-    // A repository's own config can't add reviewers.
+    // A repository's own config can't add reviewers or rename one.
     repo.write(
         ".butter.override.toml",
         &format!(
-            "[[review.reviewers]]\nname = \"Agent\"\nkey = \"{}\"\n",
-            key.public_key().to_openssh().unwrap()
+            "[user]\nname = \"Essam\"\n[[review.reviewers]]\nname = \"Agent\"\nkey = \"{}\"\n",
+            SoftwareSecurityKey::new(4)
+                .public_key()
+                .to_openssh()
+                .unwrap()
         ),
     );
-    assert!(!reviewed_line(&repo).contains("reviewed by"));
+    assert!(reviewed_line(&repo).ends_with("(reviewed by Test User)"));
+
+    // A review signed by a key that isn't trusted doesn't count.
+    let core = Repo::open_for_reading(&repo.root, Some(&repo.global_config())).unwrap();
+    let id = resolve(&core, "@").unwrap();
+    let payload = review::payload(&core, &id).unwrap();
+    let untrusted = SoftwareSecurityKey::new(4).sign(payload.encode().as_bytes(), true);
+    let err = review::record(&core, &payload, &untrusted).unwrap_err();
+    assert!(
+        err.to_string().contains("isn't a trusted reviewer's"),
+        "{err}"
+    );
+}
+
+#[test]
+fn review_refuses_a_key_that_isnt_a_trusted_reviewer() {
+    let repo = TestRepo::new();
+    let key = SoftwareSecurityKey::new(3);
+    fs::write(
+        repo.home.join("id_ed25519_sk.pub"),
+        key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+    repo.add_global_config("[review]\nkey = \"~/id_ed25519_sk\"\n");
+    let stderr = repo.butter_fails(&["review"]);
+    assert!(
+        stderr.contains("your key isn't a trusted reviewer's"),
+        "{stderr}"
+    );
 }
