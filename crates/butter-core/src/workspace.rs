@@ -4,12 +4,19 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use butter_store::durable::random_name;
 use butter_store::object::is_valid_workspace_name;
 use butter_store::{Agent, ChangeId, Commit, ObjectId, Workspace};
 
 use crate::error::{Error, Result, io_error};
-use crate::repo::{DEFAULT_WORKSPACE, Repo, create_workspace_dir, workspace_root};
+use crate::repo::{
+    DEFAULT_WORKSPACE, Repo, create_workspace_dir, directory_claims_workspace, workspace_root,
+};
 use crate::working_copy;
+
+/// The name prefix of a workspace directory being deleted. Workspace names
+/// can't start with `.`, so it never matches a workspace.
+const TRASH_PREFIX: &str = ".trash-";
 
 /// Checks that `name` can name a workspace and its directory. Names are
 /// limited to letters, digits, `.`, `_`, and `-`, and can't start with `.` or
@@ -76,6 +83,7 @@ pub fn add(repo: &mut Repo, name: &str, base: ObjectId, agent: Option<Agent>) ->
         return Err(Error::WorkspaceExists(name.to_owned()));
     }
     let dir = workspaces_dir(repo)?.join(name);
+    empty_trash(repo)?;
     reclaim_leftover(repo, name, &dir)?;
 
     let own_commit_id = repo.working_copy_commit_id()?;
@@ -169,12 +177,7 @@ fn reclaim_leftover(repo: &Repo, name: &str, dir: &Path) -> Result<()> {
         .collect::<std::io::Result<_>>()
         .map_err(io_error(format!("reading {}", dir.display())))?;
     let only_butter = entries.len() == 1 && entries[0].file_name() == ".butter";
-    let points_here = || -> bool {
-        let read = |file: &str| fs::read_to_string(dir.join(".butter").join(file)).ok();
-        let repo_dir = repo.repo_dir().to_str().map(|path| format!("{path}\n"));
-        read("repo") == repo_dir && read("workspace") == Some(format!("{name}\n"))
-    };
-    if only_butter && points_here() {
+    if only_butter && directory_claims_workspace(dir, repo.repo_dir(), name) {
         fs::remove_dir_all(dir).map_err(io_error(format!("removing {}", dir.display())))
     } else {
         Err(in_the_way())
@@ -196,12 +199,29 @@ pub fn forget(repo: &mut Repo, name: &str, delete: bool) -> Result<()> {
         )));
     }
     let dir = path(repo, name)?;
+    // While deleting, hold the workspace's lock so no command starts in it.
+    let mut held = None;
     if delete {
+        let workspaces = workspaces_dir(repo)?;
+        let inside = dir
+            .parent()
+            .and_then(|parent| fs::canonicalize(parent).ok())
+            == fs::canonicalize(&workspaces).ok();
+        if !inside {
+            return Err(Error::CantForget(format!(
+                "{} isn't in {}, so butter won't delete it; forget it without --delete",
+                dir.display(),
+                workspaces.display()
+            )));
+        }
+        // Opening it checks that the directory really is this workspace.
+        let mut other = repo.try_open_other(name)?.ok_or_else(|| {
+            Error::CantForget(format!("{name} is in use; try again when it's idle"))
+        })?;
         // Record anything the workspace hasn't yet, so deleting the files
         // loses nothing tracked.
-        let mut other = repo.open_other(name)?;
         working_copy::snapshot(&mut other)?;
-        drop(other);
+        held = Some(other);
         repo.reload()?;
     }
 
@@ -224,7 +244,30 @@ pub fn forget(repo: &mut Repo, name: &str, delete: bool) -> Result<()> {
     })?;
 
     if delete {
-        fs::remove_dir_all(&dir).map_err(io_error(format!("deleting {}", dir.display())))?;
+        // Rename first, so a deletion that stops partway leaves nothing that
+        // looks like the workspace. Later commands finish deleting it.
+        let trash = dir.with_file_name(format!("{TRASH_PREFIX}{name}-{}", random_name()));
+        fs::rename(&dir, &trash).map_err(io_error(format!("moving {}", dir.display())))?;
+        drop(held);
+        fs::remove_dir_all(&trash).map_err(io_error(format!("deleting {}", trash.display())))?;
+    }
+    Ok(())
+}
+
+/// Deletes workspace directories that a `forget --delete` renamed but didn't
+/// finish deleting.
+pub fn empty_trash(repo: &Repo) -> Result<()> {
+    let Ok(entries) = fs::read_dir(workspaces_dir(repo)?) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(TRASH_PREFIX)
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
     }
     Ok(())
 }

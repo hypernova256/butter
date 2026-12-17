@@ -6,12 +6,14 @@
 //! restoring an old view wholesale.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 use butter_store::{ObjectId, Operation, Revert, View};
 
 use crate::error::{Error, Result};
-use crate::repo::Repo;
+use crate::repo::{Repo, directory_claims_workspace};
 use crate::working_copy;
 
 /// The operation log, newest first, following each operation's first
@@ -59,10 +61,11 @@ pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
     let before: View = repo.store().read(&parent.view)?;
     let after: View = repo.store().read(&target.view)?;
     let short_id = short(&target_id);
+    let repo_dir = repo.repo_dir().to_owned();
     repo.transact(
         format!("undo operation {short_id}"),
         Some(Revert::Undo(target_id)),
-        |current| reverse(current, &after, &before, &target_id),
+        |current| reverse(current, &after, &before, &target_id, &repo_dir),
     )?;
     working_copy::update_files(repo)?;
     Ok(target_id)
@@ -99,10 +102,11 @@ pub fn redo(repo: &mut Repo) -> Result<ObjectId> {
     let before: View = repo.store().read(&parent.view)?;
     let after: View = repo.store().read(&undo.view)?;
     let short_id = short(&undo_id);
+    let repo_dir = repo.repo_dir().to_owned();
     repo.transact(
         format!("redo operation {short_id}"),
         Some(Revert::Redo(undo_id)),
-        |current| reverse(current, &after, &before, &undo_id),
+        |current| reverse(current, &after, &before, &undo_id, &repo_dir),
     )?;
     working_copy::update_files(repo)?;
     Ok(undo_id)
@@ -115,7 +119,13 @@ fn short(id: &ObjectId) -> String {
 /// Reverses the change from `before` to `after` in `current`. Fails if a
 /// later operation changed a workspace this one changed, since reversing it
 /// would throw that later work away.
-fn reverse(current: &mut View, after: &View, before: &View, operation: &ObjectId) -> Result<()> {
+fn reverse(
+    current: &mut View,
+    after: &View,
+    before: &View,
+    operation: &ObjectId,
+    repo_dir: &Path,
+) -> Result<()> {
     let conflict =
         |reason: String| Error::CantRevert(format!("operation {}: {reason}", short(operation)));
 
@@ -137,10 +147,10 @@ fn reverse(current: &mut View, after: &View, before: &View, operation: &ObjectId
         }
         match was {
             Some(workspace) => {
-                let path = std::ffi::OsStr::from_bytes(&workspace.path);
-                if !workspace.path.is_empty() && !std::path::Path::new(path).exists() {
+                let root = Path::new(OsStr::from_bytes(&workspace.path));
+                if !workspace.path.is_empty() && !directory_claims_workspace(root, repo_dir, name) {
                     return Err(conflict(format!(
-                        "workspace {name}'s directory has been deleted"
+                        "workspace {name}'s directory is gone or no longer belongs to it"
                     )));
                 }
                 current.workspaces.insert(name.clone(), workspace.clone());
@@ -159,5 +169,10 @@ fn reverse(current: &mut View, after: &View, before: &View, operation: &ObjectId
     current
         .heads
         .extend(before.heads.difference(&after.heads).copied());
+    // A restored working-copy commit may have stopped being reachable from
+    // any head, such as when a later operation rewrote it. Keep it visible.
+    let workspace_commits: Vec<ObjectId> =
+        current.workspaces.values().map(|ws| ws.commit).collect();
+    current.heads.extend(workspace_commits);
     Ok(())
 }

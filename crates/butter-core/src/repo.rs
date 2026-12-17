@@ -471,6 +471,15 @@ pub(crate) fn workspace_root(repo_dir: &Path, workspace: &Workspace) -> PathBuf 
     }
 }
 
+/// Whether the `.butter` in `root` says it's the workspace `name` of the
+/// repository whose shared directory is `repo_dir`.
+pub(crate) fn directory_claims_workspace(root: &Path, repo_dir: &Path, name: &str) -> bool {
+    let dot_butter = root.join(REPO_DIR);
+    let read = |file: &str| read_trimmed(&dot_butter.join(file)).ok().flatten();
+    read(REPO_POINTER_FILE).as_deref() == repo_dir.to_str()
+        && read(WORKSPACE_NAME_FILE).as_deref() == Some(name)
+}
+
 /// Finds the workspace containing `start`: the nearest directory with a
 /// `.butter` that belongs to a repository. A `.butter` without the files a
 /// repository or workspace has, such as the global `~/.butter`, doesn't

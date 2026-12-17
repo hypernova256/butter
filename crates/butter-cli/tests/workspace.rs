@@ -351,3 +351,44 @@ fn the_global_butter_folder_isnt_a_repository() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("no butter repository"));
     assert!(!repo.home.join(".butter/working_copy").exists());
 }
+
+#[test]
+fn forget_delete_leaves_nothing_and_cant_be_undone_into_a_missing_directory() {
+    let repo = TestRepo::new();
+    repo.write("a.txt", "a");
+    let path = add_agent_workspace(&repo);
+    fs::write(path.join("work.txt"), "agent work").unwrap();
+    repo.butter(&["workspace", "forget", "agent1", "--delete"]);
+
+    let workspaces = path.parent().unwrap();
+    let leftovers: Vec<_> = fs::read_dir(workspaces).unwrap().collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    let error = repo.butter_fails(&["undo"]);
+    assert!(error.contains("directory is gone"), "{error}");
+}
+
+#[test]
+fn add_reclaims_a_directory_left_by_a_killed_add() {
+    let repo = TestRepo::new();
+    let path = add_agent_workspace(&repo);
+    repo.butter(&["workspace", "forget", "agent1"]);
+    // What a killed add leaves: a .butter for this name, and nothing else.
+    for entry in fs::read_dir(&path).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != ".butter" {
+            fs::remove_file(entry.path()).ok();
+            fs::remove_dir_all(entry.path()).ok();
+        }
+    }
+    fs::remove_dir_all(path.join(".butter/working_copy")).unwrap();
+
+    repo.butter(&["workspace", "add", "agent1"]);
+    assert!(repo.butter(&["workspace", "list"]).contains("agent1"));
+
+    // A directory with other files in it is never reclaimed.
+    repo.butter(&["workspace", "forget", "agent1"]);
+    fs::write(path.join("notes.txt"), "keep me").unwrap();
+    let error = repo.butter_fails(&["workspace", "add", "agent1"]);
+    assert!(error.contains("already exists"), "{error}");
+}
