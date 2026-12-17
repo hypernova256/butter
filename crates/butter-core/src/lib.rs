@@ -5,6 +5,7 @@ pub mod diff;
 pub mod error;
 pub mod repo;
 pub mod revision;
+pub mod rewrite;
 pub mod tree;
 pub mod working_copy;
 

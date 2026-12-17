@@ -61,6 +61,16 @@ pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
     })
 }
 
+/// Records that the working copy now belongs to the view's working-copy
+/// commit, after an operation that changed the commit but not its tree.
+pub(crate) fn record_unchanged_tree(repo: &Repo) -> Result<()> {
+    let mut state = State::load(repo.dir())?;
+    let commit_id = repo.working_copy_commit_id()?;
+    debug_assert_eq!(repo.read_commit(&commit_id)?.tree, state.tree_id);
+    state.commit_id = commit_id;
+    state.save(repo.dir())
+}
+
 /// Points everything in `view` that referred to `old` at `new` instead.
 pub(crate) fn replace_commit(view: &mut View, old: ObjectId, new: ObjectId) {
     if view.heads.remove(&old) {
