@@ -396,6 +396,13 @@ fixed before sync brings in other people's trees.
   objects, but sync must also verify objects before storing them.
 - On macOS, checkout detects names that differ only in case, but not names
   that differ only in Unicode normalization.
+- Workspace paths and agents in views are local to one machine. Sync must
+  never import another machine's views, or a view could name any directory
+  for butter to open or delete.
+- Butter relies on file locks, which network filesystems such as NFS don't
+  provide reliably. Repositories and workspaces must be on local disks.
+- Undo and redo read the whole operation log each time. That will get slow
+  for long-lived repositories.
 - Checkout relies on name checks to stay out of `.butter`. It should also
   refuse to enter any directory with the same device and inode as `.butter`.
 
