@@ -5,7 +5,7 @@ mod journal;
 mod scan;
 mod state;
 
-use butter_store::{Commit, ObjectId, View};
+use butter_store::{Actor, Commit, Event, EventKind, ObjectId, View};
 
 pub(crate) use checkout::CHECKOUT_TMP_DIR;
 pub use scan::{Skipped, write_tree};
@@ -15,6 +15,7 @@ use self::checkout::Expect;
 use self::journal::Journal;
 use crate::error::{Error, Result};
 use crate::repo::Repo;
+use crate::timeline;
 
 pub struct Snapshot {
     /// The new operation, if the files changed.
@@ -23,9 +24,38 @@ pub struct Snapshot {
     pub skipped: Vec<Skipped>,
 }
 
-/// Records the files on disk in the working-copy commit. Every command runs
-/// this first, so changes are never lost.
+/// Events to record in the working-copy change's timeline along with a
+/// snapshot.
+pub struct Recording {
+    /// Who made any edits the snapshot finds.
+    pub editor: Actor,
+    /// Events that happened before those edits.
+    pub before_edit: Vec<Event>,
+    /// Events that happened after them.
+    pub after_edit: Vec<Event>,
+}
+
+impl Recording {
+    /// No events besides an edit by `editor`, if the files changed.
+    pub fn edits_by(editor: Actor) -> Self {
+        Self {
+            editor,
+            before_edit: Vec::new(),
+            after_edit: Vec::new(),
+        }
+    }
+}
+
+/// Records the files on disk in the working-copy commit, and the edit in its
+/// timeline. Every command runs this first, so changes are never lost.
 pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
+    let editor = timeline::person(repo);
+    snapshot_with(repo, Recording::edits_by(editor))
+}
+
+/// Like [`snapshot`], also recording `recording`'s events in the same
+/// operation.
+pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> {
     if let Some(journal) = Journal::load(repo.workspace_dir())? {
         // The files are partway between two trees. Finish moving them, so
         // the half-updated files are never recorded as edits.
@@ -48,16 +78,35 @@ pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
         }
         .save(repo.workspace_dir())?;
         update_files(repo)?;
+        let events: Vec<Event> = recording
+            .before_edit
+            .into_iter()
+            .chain(recording.after_edit)
+            .collect();
+        let operation = record_events(repo, events)?;
         return Ok(Snapshot {
-            operation: None,
+            operation,
             skipped: scan.skipped,
         });
     }
 
     let commit = repo.read_commit(&commit_id)?;
     let mut new_commit_id = commit_id;
-    let mut operation = None;
-    if scan.tree_id != commit.tree {
+    let operation = if scan.tree_id != commit.tree {
+        let change = commit.change_id;
+        let edit = timeline::event(
+            recording.editor,
+            EventKind::Edit {
+                before: commit.tree,
+                after: scan.tree_id,
+            },
+        );
+        let events: Vec<Event> = recording
+            .before_edit
+            .into_iter()
+            .chain([edit])
+            .chain(recording.after_edit)
+            .collect();
         let rewritten = Commit {
             tree: scan.tree_id,
             committer: repo.signature(),
@@ -65,10 +114,18 @@ pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
         };
         new_commit_id = repo.store().write(&rewritten)?;
         let workspace = repo.workspace_name().to_owned();
-        operation = Some(repo.transact("snapshot working copy", None, |view| {
-            move_workspace(view, &workspace, commit_id, new_commit_id)
-        })?);
-    }
+        Some(repo.transact("snapshot working copy", None, |view, store| {
+            move_workspace(view, &workspace, commit_id, new_commit_id)?;
+            timeline::append(view, store, change, events)
+        })?)
+    } else {
+        let events: Vec<Event> = recording
+            .before_edit
+            .into_iter()
+            .chain(recording.after_edit)
+            .collect();
+        record_events(repo, events)?
+    };
 
     if scan.changed || new_commit_id != previous_commit {
         State {
@@ -84,6 +141,19 @@ pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
         operation,
         skipped: scan.skipped,
     })
+}
+
+/// Records `events` in the working-copy change's timeline, if there are any.
+fn record_events(repo: &mut Repo, events: Vec<Event>) -> Result<Option<ObjectId>> {
+    if events.is_empty() {
+        return Ok(None);
+    }
+    let commit_id = repo.working_copy_commit_id()?;
+    let change = repo.read_commit(&commit_id)?.change_id;
+    let operation = repo.transact("record agent activity", None, |view, store| {
+        timeline::append(view, store, change, events)
+    })?;
+    Ok(Some(operation))
 }
 
 /// Updates the files on disk to match the view's working-copy commit. Call

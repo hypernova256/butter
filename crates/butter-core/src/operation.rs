@@ -45,7 +45,7 @@ pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
     repo.transact(
         format!("undo operation {short_id}"),
         Some(Revert::Undo(target_id)),
-        |current| reverse(current, &after, &before, &target_id, &repo_dir),
+        |current, _| reverse(current, &after, &before, &target_id, &repo_dir),
     )?;
     working_copy::update_files(repo)?;
     Ok(target_id)
@@ -68,7 +68,7 @@ pub fn redo(repo: &mut Repo) -> Result<ObjectId> {
     repo.transact(
         format!("redo operation {short_id}"),
         Some(Revert::Redo(undo_id)),
-        |current| reverse(current, &after, &before, &undo_id, &repo_dir),
+        |current, _| reverse(current, &after, &before, &undo_id, &repo_dir),
     )?;
     working_copy::update_files(repo)?;
     Ok(undo_id)
@@ -171,6 +171,28 @@ fn reverse(
                 )));
             }
         }
+    }
+
+    let changes: HashSet<_> = after
+        .timelines
+        .keys()
+        .chain(before.timelines.keys())
+        .collect();
+    for change in changes {
+        let was = before.timelines.get(change);
+        let became = after.timelines.get(change);
+        if was == became {
+            continue;
+        }
+        if current.timelines.get(change) != became {
+            return Err(conflict(
+                "a later operation added to the same change's timeline; undo it first".to_owned(),
+            ));
+        }
+        match was {
+            Some(segment) => current.timelines.insert(*change, *segment),
+            None => current.timelines.remove(change),
+        };
     }
 
     for head in after.heads.difference(&before.heads) {

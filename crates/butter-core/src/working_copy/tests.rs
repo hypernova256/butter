@@ -260,7 +260,7 @@ fn finishes_an_interrupted_undo() {
     snapshot(&mut repo).unwrap();
 
     // Record the undo, but "crash" before updating the files.
-    repo.transact("undo", None, |view| {
+    repo.transact("undo", None, |view, _| {
         *view = before;
         Ok(())
     })
@@ -441,7 +441,7 @@ fn the_next_command_finishes_an_interrupted_checkout() {
         ..repo.read_commit(&commit_id).unwrap()
     };
     let new_commit = repo.store().write(&commit).unwrap();
-    repo.transact("move", None, |view| {
+    repo.transact("move", None, |view, _| {
         move_workspace(view, "default", commit_id, new_commit)
     })
     .unwrap();
@@ -512,4 +512,71 @@ fn notices_edits_that_restore_the_modification_time() {
     set_old_mtime();
     snapshot(&mut repo).unwrap();
     assert_eq!(files(&repo)["file"], file("bbb"));
+}
+
+#[test]
+fn snapshots_record_edits_and_events_in_the_timeline() {
+    use butter_store::{Actor, Agent, EventKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    let commit = repo
+        .read_commit(&repo.working_copy_commit_id().unwrap())
+        .unwrap();
+    let change = commit.change_id;
+
+    write(root, "a.txt", "by hand");
+    snapshot(&mut repo).unwrap();
+
+    let agent = Actor::Agent(Agent {
+        name: "Builder".to_owned(),
+        ..Agent::default()
+    });
+    write(root, "a.txt", "by the agent");
+    let tool = crate::timeline::event(
+        agent.clone(),
+        EventKind::ToolCall {
+            tool: "Edit".to_owned(),
+            input: "{}".to_owned(),
+        },
+    );
+    snapshot_with(
+        &mut repo,
+        Recording {
+            editor: agent.clone(),
+            before_edit: vec![tool],
+            after_edit: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let events = crate::timeline::events(&repo, &change).unwrap();
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|event| match &event.kind {
+            EventKind::Edit { .. } => "edit",
+            EventKind::ToolCall { .. } => "tool",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, ["edit", "tool", "edit"]);
+    assert!(matches!(events[0].actor, Actor::Person { .. }));
+    assert_eq!(events[2].actor, agent);
+    let EventKind::Edit { before, after } = &events[0].kind else {
+        unreachable!()
+    };
+    assert_eq!(*before, commit.tree);
+    let EventKind::Edit {
+        before: second_before,
+        ..
+    } = &events[2].kind
+    else {
+        unreachable!()
+    };
+    assert_eq!(second_before, after);
+
+    // Undoing the agent's snapshot removes its events too.
+    crate::operation::undo(&mut repo).unwrap();
+    assert_eq!(crate::timeline::events(&repo, &change).unwrap().len(), 1);
 }
