@@ -8,6 +8,7 @@ pub mod repo;
 pub mod revision;
 pub mod rewrite;
 pub mod tree;
+pub mod verify;
 pub mod working_copy;
 pub mod workspace;
 

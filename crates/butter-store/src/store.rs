@@ -208,6 +208,58 @@ impl Store {
         Ok(id)
     }
 
+    /// The IDs of every object moved into place, in no particular order.
+    pub fn list(&self) -> Result<Vec<ObjectId>> {
+        let context = || format!("listing {}", self.objects_dir.display());
+        let mut ids = Vec::new();
+        for dir in fs::read_dir(&self.objects_dir).map_err(io_error(context()))? {
+            let dir = dir.map_err(io_error(context()))?;
+            let prefix = dir.file_name();
+            for file in fs::read_dir(dir.path()).map_err(io_error(context()))? {
+                let file = file.map_err(io_error(context()))?;
+                let hex = format!(
+                    "{}{}",
+                    prefix.to_string_lossy(),
+                    file.file_name().to_string_lossy()
+                );
+                // Anything else in objects/ isn't butter's and is ignored.
+                if let Some(id) = ObjectId::from_hex(&hex) {
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Reads an object of any kind, checking that its contents match its ID
+    /// and that it decodes. Returns its kind.
+    pub fn check(&self, id: &ObjectId) -> Result<ObjectKind> {
+        let path = self.object_path(id);
+        let compressed = fs::read(&path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => StoreError::NotFound(*id),
+            _ => io_error(format!("reading {}", path.display()))(err),
+        })?;
+        let corrupt = |reason: String| StoreError::Corrupt { id: *id, reason };
+        let mut data = Vec::new();
+        zstd::Decoder::new(compressed.as_slice())
+            .and_then(|decoder| decoder.take(MAX_BLOB_SIZE + 2).read_to_end(&mut data))
+            .map_err(|err| corrupt(format!("can't decompress: {err}")))?;
+        let (&tag, _) = data
+            .split_first()
+            .ok_or_else(|| corrupt("empty".to_owned()))?;
+        let kind = ObjectKind::from_tag(tag)
+            .ok_or_else(|| corrupt(format!("unknown object kind {tag}")))?;
+        drop(data);
+        let decoded = match kind {
+            ObjectKind::Blob => self.read_blob(id).map(drop),
+            ObjectKind::Tree => self.read::<crate::Tree>(id).map(drop),
+            ObjectKind::Commit => self.read::<crate::Commit>(id).map(drop),
+            ObjectKind::View => self.read::<crate::View>(id).map(drop),
+            ObjectKind::Operation => self.read::<crate::Operation>(id).map(drop),
+        };
+        decoded.map(|()| kind)
+    }
+
     pub fn read<T: StoredObject>(&self, id: &ObjectId) -> Result<T> {
         let body = self.read_raw(id, T::KIND)?;
         T::decode(&body).map_err(|DecodeError(reason)| StoreError::Corrupt { id: *id, reason })
@@ -433,6 +485,33 @@ mod tests {
         assert!(dir.path().join("store/tmp/starting").exists());
         store.flush().unwrap();
         assert_eq!(other.read_blob(&blob).unwrap(), b"in progress");
+    }
+
+    #[test]
+    fn lists_and_checks_stored_objects() {
+        let (dir, store) = store();
+        let blob = store.write_blob(b"one").unwrap();
+        let tree = store.write(&Tree::default()).unwrap();
+        store.flush().unwrap();
+        let mut ids = store.list().unwrap();
+        ids.sort();
+        let mut expected = vec![blob, tree];
+        expected.sort();
+        assert_eq!(ids, expected);
+        assert_eq!(store.check(&blob).unwrap(), ObjectKind::Blob);
+        assert_eq!(store.check(&tree).unwrap(), ObjectKind::Tree);
+
+        let hex = blob.to_hex();
+        let path = dir
+            .path()
+            .join("store/objects")
+            .join(&hex[..2])
+            .join(&hex[2..]);
+        fs::write(&path, zstd::encode_all(&b"\x01other"[..], 1).unwrap()).unwrap();
+        assert!(matches!(
+            store.check(&blob),
+            Err(StoreError::Corrupt { .. })
+        ));
     }
 
     #[test]
