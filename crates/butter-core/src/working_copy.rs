@@ -22,6 +22,9 @@ pub struct Snapshot {
     pub operation: Option<ObjectId>,
     /// Files and directories left out, and why.
     pub skipped: Vec<Skipped>,
+    /// Why the timeline couldn't be updated, if it couldn't. The snapshot
+    /// itself still succeeded.
+    pub timeline_error: Option<String>,
 }
 
 /// Events to record in the working-copy change's timeline along with a
@@ -83,10 +86,10 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
             .into_iter()
             .chain(recording.after_edit)
             .collect();
-        record_events(repo, &events)?;
         return Ok(Snapshot {
             operation: None,
             skipped: scan.skipped,
+            timeline_error: record_events(repo, &events),
         });
     }
 
@@ -124,9 +127,6 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
             .chain(recording.after_edit)
             .collect()
     };
-    // Recorded after the operation: if butter stops in between, the edit
-    // stays in the commit and only its timeline entry is missing.
-    record_events(repo, &events)?;
 
     if scan.changed || new_commit_id != previous_commit {
         State {
@@ -138,20 +138,26 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
         .save(repo.workspace_dir())?;
     }
 
+    // Recorded last, after the snapshot is complete: a timeline problem
+    // costs only the timeline entry, never the snapshot.
     Ok(Snapshot {
         operation,
         skipped: scan.skipped,
+        timeline_error: record_events(repo, &events),
     })
 }
 
-/// Records `events` in the working-copy change's timeline, if there are any.
-fn record_events(repo: &Repo, events: &[Event]) -> Result<()> {
+/// Records `events` in the working-copy change's timeline, if there are any,
+/// and returns why that failed, if it did.
+fn record_events(repo: &Repo, events: &[Event]) -> Option<String> {
     if events.is_empty() {
-        return Ok(());
+        return None;
     }
-    let commit_id = repo.working_copy_commit_id()?;
-    let change = repo.read_commit(&commit_id)?.change_id;
-    timeline::record(repo, &change, events)
+    let recorded = repo
+        .working_copy_commit_id()
+        .and_then(|commit_id| repo.read_commit(&commit_id))
+        .and_then(|commit| timeline::record(repo, &commit.change_id, events));
+    recorded.err().map(|err| err.to_string())
 }
 
 /// Updates the files on disk to match the view's working-copy commit. Call

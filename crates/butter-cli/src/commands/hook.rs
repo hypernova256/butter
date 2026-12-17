@@ -121,7 +121,10 @@ fn record(global: &ui::Global, format: Format) -> Result<()> {
         Format::Butter => butter_event(&repo, input)?,
     };
     if let Some(recording) = recording {
-        snapshot_with(&mut repo, recording)?;
+        let snapshot = snapshot_with(&mut repo, recording)?;
+        if let Some(error) = snapshot.timeline_error {
+            anyhow::bail!("{error}");
+        }
     }
     Ok(())
 }

@@ -281,3 +281,22 @@ fn long_tool_input_stays_valid_json() {
     assert_eq!(input["description"], "build");
     assert!(input["command"].as_str().unwrap().len() <= 2048);
 }
+
+#[test]
+fn a_timeline_failure_never_fails_the_command() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TestRepo::new();
+    let timelines = repo.root.join(".butter/timelines");
+    std::fs::create_dir(&timelines).unwrap();
+    std::fs::set_permissions(&timelines, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    repo.write("file", "x");
+    let output = repo.command(&["status"]).output().unwrap();
+    std::fs::set_permissions(&timelines, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("couldn't update the timeline"), "{stderr}");
+    // The snapshot was recorded even though its timeline entry wasn't.
+    assert_eq!(repo.butter(&["diff", "--summary"]), "A file\n");
+}
