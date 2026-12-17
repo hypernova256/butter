@@ -434,6 +434,24 @@ fixed before sync brings in other people's trees.
   for long-lived repositories.
 - A view's heads can include commits that have visible descendants, such as
   after an undo. Nothing depends on heads being minimal yet, but sync will.
+- Timeline events aren't authenticated. Any local process can run
+  `butter hook`, and an edit an agent makes through a shell command between
+  hooks can be credited to the person. Review must never treat a person in a
+  timeline as proof that the person acted.
+- Edit events refer to trees, so a secret file an agent created and deleted
+  mid-turn stays in the object store, reachable through the timeline. Secret
+  scanning must cover those trees, and butter needs a way to remove objects.
+- Text is truncated before it's stored, so a secret split by the cut could
+  slip past a scanner. Scanning should run on the full text first.
+- Deleting a journal removes the file, but SSDs, copy-on-write filesystems,
+  and backups can keep the old data. Butter can't promise secure erasure.
+- Read commands hold the workspace lock while printing, so `butter log`
+  piped to a pager makes hooks in that workspace wait, and drop their event
+  after 5 seconds.
+- Hook events follow the agent's current directory, so an agent that changes
+  into another repository records its events there.
+- The OpenCode plugin and Pi extension follow those harnesses' documented
+  APIs but haven't been run against them yet.
 - Checkout relies on name checks to stay out of `.butter`. It should also
   refuse to enter any directory with the same device and inode as `.butter`.
 
