@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use butter_store::{Commit, ObjectId, View};
 
+pub use scan::write_tree;
 pub use state::{FileState, State};
 
 use crate::error::Result;
