@@ -23,12 +23,13 @@ what they produced.
 5. Sync, once it exists, uses an open spec over HTTPS. toasty.sh will be the
    reference host, and any other host can implement it. Butter does not
    include a sync engine yet.
-6. Butter syncs both ways with Git hosts such as GitHub and GitLab.
+6. A separate tool can convert butter history to Git, so repositories can
+   sync with hosts such as GitHub and GitLab.
 
 ## Non-goals
 
-- Using Git as the storage format. Git compatibility lives in a bridge that
-  runs only when syncing.
+- Using Git as the storage format, or converting to and from Git in this
+  repository.
 - Restricting what agents may edit. The one enforced rule is that agents
   cannot mark work as reviewed.
 
@@ -290,17 +291,20 @@ objects with their expected encodings and hashes, keeps the two
 implementations in agreement. The server does not call into the Rust code
 through cgo.
 
-## Git bridge
+## Git conversion
 
-The bridge syncs both ways with Git hosts and imports existing Git
-repositories. It uses gitoxide and runs only during sync and import, so local
-commands never pay for it.
+Syncing with Git hosts and importing Git repositories belong to a separate
+tool, not this repository. Butter's job is to never store history that such a
+tool can't convert to Git:
 
-- Butter maps butter object IDs to Git SHAs.
-- Export writes ordinary Git commits with a `Butter-Change-Id:` trailer, so a
-  commit keeps its identity across round trips.
-- Import turns Git commits into butter commits without timelines.
-- Timelines, provenance details, and review attestations stay out of Git.
+- File modes are limited to ones Git has: regular, executable, symlink, and
+  directory.
+- Tree entry names are byte strings without `/` or NUL, as in Git.
+- Commits record author and committer name, email, timestamp, and time zone
+  offset, and a free-form description.
+- Data with no Git equivalent, such as change IDs, timelines, provenance, and
+  review attestations, lives in separate fields or objects. A converter can
+  drop it or carry it in commit trailers, such as `Butter-Change-Id:`.
 
 ## Robustness
 
@@ -333,8 +337,21 @@ Draft budgets, on a warm cache:
   builds fast.
 - `mold` as the linker on Linux.
 - BLAKE3 for hashing, zstd for compression.
-- gitoxide, only in the Git bridge crate.
 - `aho-corasick` and `regex-automata` for the secret scanner.
+
+## Milestones
+
+1. **Local core.** `butter init`, a crash-safe object store, working-copy
+   snapshots, `status`, `diff`, `describe`, `new`, `log`, and an operation log
+   with `undo`. One workspace per repository.
+2. **Workspaces.** `butter workspace` and `butter w cd`, `butter peek`, and
+   the agent hunk index.
+3. **Timelines and provenance.** Harness hooks, the filesystem watcher, and
+   timeline events.
+4. **Review.** Signed attestations, trust settings, secret scanning, and
+   redaction.
+
+Sync comes after these, as a separate engine.
 
 ## Open questions
 
