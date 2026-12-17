@@ -129,12 +129,7 @@ fn list(global: &ui::Global) -> Result<()> {
             ui::commit_line(&repo, &entry.commit)?
         )?;
         if let Some(agent) = &entry.agent {
-            let details: Vec<String> = [&agent.name, &agent.model, &agent.harness, &agent.session]
-                .into_iter()
-                .filter(|field| !field.is_empty())
-                .map(|field| ui::printable(field))
-                .collect();
-            writeln!(out, "    agent: {}", details.join(", "))?;
+            writeln!(out, "    agent: {}", ui::agent(agent))?;
         }
     }
     out.flush()?;

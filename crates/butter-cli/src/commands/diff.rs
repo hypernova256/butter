@@ -36,15 +36,27 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     let changes = diff_trees(repo.store(), &parent_tree, &commit.tree)?;
 
     let mut out = ui::stdout();
-    for change in &changes {
+    write_changes(&mut out, &repo, &changes, args.summary)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Writes `changes` as a unified diff, or as one line per file with
+/// `summary`.
+pub fn write_changes(
+    out: &mut impl Write,
+    repo: &Repo,
+    changes: &[Change],
+    summary: bool,
+) -> Result<()> {
+    for change in changes {
         let path = ui::printable_path(&change.path);
-        if args.summary {
+        if summary {
             writeln!(out, "{} {path}", change.status_letter())?;
         } else {
-            write_file_diff(&mut out, &repo, change, &path)?;
+            write_file_diff(out, repo, change, &path)?;
         }
     }
-    out.flush()?;
     Ok(())
 }
 

@@ -193,3 +193,27 @@ fn commands_in_different_workspaces_run_at_the_same_time() {
     assert_eq!(agent_diff.lines().count(), 10, "{agent_diff}");
     assert!(agent_diff.lines().all(|line| line.contains("agent")));
 }
+
+#[test]
+fn peek_shows_another_workspaces_live_changes() {
+    let repo = TestRepo::new();
+    let path = add_agent_workspace(&repo);
+    fs::write(path.join("draft.txt"), "line one\n").unwrap();
+
+    let summary = repo.butter(&["peek", "agent1"]);
+    assert!(summary.starts_with("Workspace agent1: "), "{summary}");
+    assert!(
+        summary.contains("Agent: Builder, claude-opus-5-5, OpenCode\n"),
+        "{summary}"
+    );
+    assert!(summary.ends_with("A draft.txt\n"), "{summary}");
+
+    let diff = repo.butter(&["peek", "agent1", "--diff"]);
+    assert!(diff.contains("+line one\n"), "{diff}");
+
+    // Peeking never changes the agent's files.
+    assert_eq!(
+        fs::read_to_string(path.join("draft.txt")).unwrap(),
+        "line one\n"
+    );
+}

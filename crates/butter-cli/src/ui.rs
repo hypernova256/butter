@@ -152,6 +152,16 @@ pub fn author(signature: &butter_store::Signature) -> String {
     }
 }
 
+/// An agent's details, such as `Builder, claude-opus-5-5, OpenCode`.
+pub fn agent(agent: &butter_store::Agent) -> String {
+    let details: Vec<String> = [&agent.name, &agent.model, &agent.harness, &agent.session]
+        .into_iter()
+        .filter(|field| !field.is_empty())
+        .map(|field| printable(field))
+        .collect();
+    details.join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

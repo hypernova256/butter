@@ -4,6 +4,7 @@ pub mod init;
 pub mod log;
 pub mod new;
 pub mod op;
+pub mod peek;
 pub mod redo;
 pub mod status;
 pub mod undo;
