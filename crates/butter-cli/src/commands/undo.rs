@@ -3,7 +3,8 @@ use butter_core::operation::undo;
 
 use crate::ui;
 
-/// Undo the latest operation. Run it again to undo the one before.
+/// Undo the latest operation in this workspace. Run it again to undo the one
+/// before.
 #[derive(clap::Args)]
 pub struct Args {}
 

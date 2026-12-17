@@ -51,3 +51,63 @@ fn op_log_lists_operations_newest_first() {
     let limited = repo.butter(&["op", "log", "-n", "1"]);
     assert_eq!(limited.lines().count(), 2, "{limited}");
 }
+
+#[test]
+fn redo_reverses_undo() {
+    let repo = TestRepo::new();
+    repo.write("file", "one");
+    repo.butter(&["describe", "-m", "One"]);
+
+    repo.butter(&["undo"]);
+    assert!(!repo.butter(&["log"]).contains("One"));
+    let output = repo.butter(&["redo"]);
+    assert!(output.starts_with("Redid what operation "), "{output}");
+    assert!(repo.butter(&["log"]).contains("│  One"));
+    assert_eq!(repo.read("file"), "one");
+
+    let error = repo.butter_fails(&["redo"]);
+    assert!(error.contains("no undo to redo"), "{error}");
+}
+
+#[test]
+fn redo_stops_after_new_work() {
+    let repo = TestRepo::new();
+    repo.butter(&["new", "-m", "first"]);
+    repo.butter(&["undo"]);
+    repo.butter(&["new", "-m", "second"]);
+    let error = repo.butter_fails(&["redo"]);
+    assert!(error.contains("no undo to redo"), "{error}");
+}
+
+#[test]
+fn undo_only_affects_the_current_workspace() {
+    let repo = TestRepo::new();
+    repo.butter(&["workspace", "add", "agent"]);
+    let agent = std::path::PathBuf::from(repo.butter(&["w", "path", "agent"]).trim_end());
+
+    std::fs::write(agent.join("agent.txt"), "agent work").unwrap();
+    repo.butter_in(&agent, &["describe", "-m", "Agent work"]);
+    repo.write("human.txt", "human work");
+    repo.butter(&["describe", "-m", "Human work"]);
+
+    // The agent's operations are newer than some of the human's, but the
+    // human's undo only reverses the human's own describe.
+    repo.butter_in(&agent, &["new"]);
+    let output = repo.butter(&["undo"]);
+    assert!(output.contains("describe commit"), "{output}");
+    let log = repo.butter(&["log"]);
+    assert!(log.contains("│  Agent work"), "{log}");
+    assert!(!log.contains("Human work"), "{log}");
+    assert_eq!(repo.read("human.txt"), "human work");
+
+    let error = repo.butter_fails(&["undo", "-R", "/nonexistent"]);
+    assert!(error.contains("no butter repository"), "{error}");
+}
+
+#[test]
+fn undo_refuses_to_remove_a_workspace() {
+    let repo = TestRepo::new();
+    repo.butter(&["workspace", "add", "agent"]);
+    let error = repo.butter_fails(&["undo"]);
+    assert!(error.contains("workspace forget agent"), "{error}");
+}

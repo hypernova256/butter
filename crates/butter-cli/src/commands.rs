@@ -4,6 +4,7 @@ pub mod init;
 pub mod log;
 pub mod new;
 pub mod op;
+pub mod redo;
 pub mod status;
 pub mod undo;
 pub mod workspace;

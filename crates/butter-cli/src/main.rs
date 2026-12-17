@@ -24,6 +24,7 @@ enum Command {
     Log(commands::log::Args),
     New(commands::new::Args),
     Op(commands::op::Args),
+    Redo(commands::redo::Args),
     Status(commands::status::Args),
     Undo(commands::undo::Args),
     #[command(alias = "w")]
@@ -39,6 +40,7 @@ fn main() -> ExitCode {
         Command::Log(args) => commands::log::run(&cli.global, args),
         Command::New(args) => commands::new::run(&cli.global, args),
         Command::Op(args) => commands::op::run(&cli.global, args),
+        Command::Redo(args) => commands::redo::run(&cli.global, args),
         Command::Status(args) => commands::status::run(&cli.global, args),
         Command::Undo(args) => commands::undo::run(&cli.global, args),
         Command::Workspace(args) => commands::workspace::run(&cli.global, args),
