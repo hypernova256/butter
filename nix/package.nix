@@ -1,4 +1,9 @@
-{ lib, rustPlatform }:
+{
+  lib,
+  rustPlatform,
+  pkg-config,
+  zstd,
+}:
 
 let
   root = ../.;
@@ -18,6 +23,10 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = root + "/Cargo.lock";
+
+  # zstd-sys links the system zstd through pkg-config in Nix builds.
+  nativeBuildInputs = [ pkg-config ];
+  buildInputs = [ zstd ];
 
   meta = {
     description = "Version control for people and AI agents working together";
