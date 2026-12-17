@@ -26,21 +26,19 @@ pub struct Snapshot {
 /// this first, so changes are never lost.
 pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
     let state = State::load(repo.dir())?;
-    let scan = scan::scan(
-        repo.store(),
-        repo.root(),
-        &state.files,
-        state.snapshot_time_ns,
-    )?;
+    let previous_commit = state.commit_id;
+    let previous_tree = state.tree_id;
+    let scan = scan::scan(repo.store(), repo.root(), state)?;
 
     let commit_id = repo.working_copy_commit_id()?;
-    if state.commit_id != commit_id && scan.tree_id == state.tree_id {
+    if previous_commit != commit_id && scan.tree_id == previous_tree {
         // An operation changed the working-copy commit, but butter stopped
         // before updating the files. Finish updating them.
         State {
-            files: scan.files,
+            commit_id: previous_commit,
+            tree_id: scan.tree_id,
             snapshot_time_ns: scan.time_ns,
-            ..state
+            files: scan.files,
         }
         .save(repo.dir())?;
         update_files(repo)?;
@@ -65,13 +63,15 @@ pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
         operation = Some(repo.commit_operation(view, "snapshot working copy", None)?);
     }
 
-    State {
-        commit_id: new_commit_id,
-        tree_id: scan.tree_id,
-        snapshot_time_ns: scan.time_ns,
-        files: scan.files,
+    if scan.changed || new_commit_id != previous_commit {
+        State {
+            commit_id: new_commit_id,
+            tree_id: scan.tree_id,
+            snapshot_time_ns: scan.time_ns,
+            files: scan.files,
+        }
+        .save(repo.dir())?;
     }
-    .save(repo.dir())?;
 
     Ok(Snapshot {
         operation,

@@ -1,6 +1,7 @@
 //! Turning the files on disk into a tree.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -11,10 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use butter_store::object::validate_name;
 use butter_store::{EntryKind, ObjectId, Store, Tree, TreeEntry};
-use ignore::{WalkBuilder, WalkState};
+use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use rayon::prelude::*;
 
-use super::state::FileState;
+use super::state::{FileState, State};
 use crate::config::OVERRIDE_CONFIG_FILE;
 use crate::error::{Error, Result, io_error};
 
@@ -34,6 +35,9 @@ pub struct Scan {
     pub files: BTreeMap<Vec<u8>, FileState>,
     /// When the scan started, in nanoseconds since the epoch.
     pub time_ns: i64,
+    /// Whether any file was read, added, or removed. If not, the saved
+    /// state is still accurate and doesn't need rewriting.
+    pub changed: bool,
     /// Files and directories left out because their names can't be stored.
     pub skipped: Vec<PathBuf>,
 }
@@ -47,79 +51,108 @@ struct Found {
 }
 
 /// Scans the working copy at `root`, storing any file that changed since
-/// `previous`. Files tracked in `previous` stay tracked even if an ignore
-/// rule now matches them.
-pub fn scan(
-    store: &Store,
-    root: &Path,
-    previous: &BTreeMap<Vec<u8>, FileState>,
-    previous_time_ns: i64,
-) -> Result<Scan> {
+/// `previous` was saved. Files tracked in `previous` stay tracked even if an
+/// ignore rule now matches them.
+///
+/// Only changed files are read, and the trees are only rebuilt if something
+/// changed, so a scan of an unchanged working copy costs one `lstat` per file.
+pub fn scan(store: &Store, root: &Path, previous: State) -> Result<Scan> {
     let time_ns = now_ns();
     let (mut found, skipped) = walk(root)?;
 
     let seen: HashSet<&[u8]> = found.iter().map(|file| file.path.as_slice()).collect();
     let mut still_tracked = Vec::new();
+    let mut removed = Vec::new();
     for path in previous
+        .files
         .keys()
         .filter(|path| !seen.contains(path.as_slice()))
     {
-        if !parents_are_directories(root, path)? {
-            continue;
-        }
-        let full_path = root.join(std::ffi::OsStr::from_bytes(path));
-        match fs::symlink_metadata(&full_path) {
-            Ok(metadata) => {
-                if let Some(file) = describe(path.clone(), &metadata) {
-                    still_tracked.push(file);
-                }
-            }
-            Err(err) if is_missing(&err) => {}
-            Err(err) => return Err(io_error(format!("reading {}", full_path.display()))(err)),
+        match stat_tracked(root, path)? {
+            Some(file) => still_tracked.push(file),
+            None => removed.push(path.clone()),
         }
     }
     drop(seen);
     found.extend(still_tracked);
 
-    let racy_after = previous_time_ns.saturating_sub(RACY_WINDOW_NS);
-    let files: Vec<(Vec<u8>, FileState)> = found
-        .into_par_iter()
-        .map(|file| {
-            if let Some(known) = previous.get(&file.path)
-                && known.kind == file.kind
+    let racy_after = previous.snapshot_time_ns.saturating_sub(RACY_WINDOW_NS);
+    let unchanged = |file: &Found| {
+        previous.files.get(&file.path).is_some_and(|known| {
+            known.kind == file.kind
                 && known.size == file.size
                 && known.mtime_ns == file.mtime_ns
                 && known.inode == file.inode
                 && file.mtime_ns < racy_after
-            {
-                return Ok(Some((file.path, known.clone())));
-            }
-            let full_path = root.join(std::ffi::OsStr::from_bytes(&file.path));
+        })
+    };
+    let updates: Vec<(Vec<u8>, Option<FileState>)> = found
+        .into_par_iter()
+        .filter(|file| !unchanged(file))
+        .map(|file| {
+            let full_path = root.join(OsStr::from_bytes(&file.path));
             let Some(contents) = read_contents(&full_path, file.kind)? else {
                 // Deleted since the walk found it.
-                return Ok(None);
+                return Ok((file.path, None));
             };
-            let id = store.write_blob(&contents)?;
             let state = FileState {
                 kind: file.kind,
                 size: file.size,
                 mtime_ns: file.mtime_ns,
                 inode: file.inode,
-                id,
+                id: store.write_blob(&contents)?,
             };
-            Ok(Some((file.path, state)))
+            Ok((file.path, Some(state)))
         })
-        .filter_map(Result::transpose)
         .collect::<Result<_>>()?;
-    let files: BTreeMap<Vec<u8>, FileState> = files.into_iter().collect();
 
-    let tree_id = write_tree(store, &files)?;
+    let changed = !updates.is_empty() || !removed.is_empty();
+    let mut tree_changed = !removed.is_empty();
+    let mut files = previous.files;
+    for path in removed {
+        files.remove(&path);
+    }
+    for (path, update) in updates {
+        match update {
+            Some(state) => {
+                let same_content = files
+                    .get(&path)
+                    .is_some_and(|known| known.kind == state.kind && known.id == state.id);
+                tree_changed |= !same_content;
+                files.insert(path, state);
+            }
+            None => {
+                tree_changed |= files.remove(&path).is_some();
+            }
+        }
+    }
+
+    let tree_id = if tree_changed {
+        write_tree(store, &files)?
+    } else {
+        previous.tree_id
+    };
     Ok(Scan {
         tree_id,
         files,
         time_ns,
+        changed,
         skipped,
     })
+}
+
+/// Looks up a tracked file that the walk didn't find, either because an
+/// ignore rule now matches it or because it's gone.
+fn stat_tracked(root: &Path, path: &[u8]) -> Result<Option<Found>> {
+    if !parents_are_directories(root, path)? {
+        return Ok(None);
+    }
+    let full_path = root.join(OsStr::from_bytes(path));
+    match fs::symlink_metadata(&full_path) {
+        Ok(metadata) => Ok(describe(path.to_vec(), &metadata)),
+        Err(err) if is_missing(&err) => Ok(None),
+        Err(err) => Err(io_error(format!("reading {}", full_path.display()))(err)),
+    }
 }
 
 /// Whether every directory above `path` is a real directory rather than a
@@ -128,7 +161,7 @@ fn parents_are_directories(root: &Path, path: &[u8]) -> Result<bool> {
     let mut dir = root.to_path_buf();
     let components: Vec<&[u8]> = path.split(|&byte| byte == b'/').collect();
     for component in &components[..components.len() - 1] {
-        dir.push(std::ffi::OsStr::from_bytes(component));
+        dir.push(OsStr::from_bytes(component));
         match fs::symlink_metadata(&dir) {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => return Ok(false),
@@ -233,47 +266,10 @@ fn walk(root: &Path) -> Result<(Vec<Found>, Vec<PathBuf>)> {
         })
         .build_parallel();
 
-    walker.run(|| {
-        Box::new(|result| {
-            let entry = match result {
-                Ok(entry) => entry,
-                Err(err) => {
-                    first_error
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .get_or_insert(err.to_string());
-                    return WalkState::Quit;
-                }
-            };
-            if entry.depth() == 0 {
-                return WalkState::Continue;
-            }
-            let relative = entry
-                .path()
-                .strip_prefix(root)
-                .expect("walked paths are inside the root");
-            let metadata = match entry.metadata() {
-                Ok(metadata) => metadata,
-                Err(err) => {
-                    let io_err = err.into_io_error();
-                    if io_err.as_ref().is_some_and(is_missing) {
-                        return WalkState::Continue;
-                    }
-                    first_error
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .get_or_insert(format!("reading {}", entry.path().display()));
-                    return WalkState::Quit;
-                }
-            };
-            if let Some(file) = describe(relative.as_os_str().as_bytes().to_vec(), &metadata) {
-                found
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .push(file);
-            }
-            WalkState::Continue
-        })
+    walker.visit(&mut CollectorBuilder {
+        root,
+        found: &found,
+        first_error: &first_error,
     });
 
     if let Some(message) = first_error
@@ -289,6 +285,80 @@ fn walk(root: &Path) -> Result<(Vec<Found>, Vec<PathBuf>)> {
         found.into_inner().unwrap_or_else(|err| err.into_inner()),
         std::mem::take(&mut *skipped.lock().unwrap_or_else(|err| err.into_inner())),
     ))
+}
+
+/// Collects the files one walker thread finds, and hands them over when the
+/// thread finishes, so threads don't contend on a lock for every file.
+struct Collector<'a> {
+    root: &'a Path,
+    local: Vec<Found>,
+    found: &'a Mutex<Vec<Found>>,
+    first_error: &'a Mutex<Option<String>>,
+}
+
+impl Collector<'_> {
+    fn fail(&self, message: String) -> WalkState {
+        self.first_error
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get_or_insert(message);
+        WalkState::Quit
+    }
+}
+
+impl ParallelVisitor for Collector<'_> {
+    fn visit(&mut self, result: std::result::Result<DirEntry, ignore::Error>) -> WalkState {
+        let entry = match result {
+            Ok(entry) => entry,
+            Err(err) => return self.fail(err.to_string()),
+        };
+        if entry.depth() == 0 {
+            return WalkState::Continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                if err.into_io_error().as_ref().is_some_and(is_missing) {
+                    return WalkState::Continue;
+                }
+                return self.fail(format!("reading {}", entry.path().display()));
+            }
+        };
+        let relative = entry
+            .path()
+            .strip_prefix(self.root)
+            .expect("walked paths are inside the root");
+        if let Some(file) = describe(relative.as_os_str().as_bytes().to_vec(), &metadata) {
+            self.local.push(file);
+        }
+        WalkState::Continue
+    }
+}
+
+impl Drop for Collector<'_> {
+    fn drop(&mut self) {
+        self.found
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .append(&mut self.local);
+    }
+}
+
+struct CollectorBuilder<'a> {
+    root: &'a Path,
+    found: &'a Mutex<Vec<Found>>,
+    first_error: &'a Mutex<Option<String>>,
+}
+
+impl<'s> ParallelVisitorBuilder<'s> for CollectorBuilder<'s> {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
+        Box::new(Collector {
+            root: self.root,
+            local: Vec::new(),
+            found: self.found,
+            first_error: self.first_error,
+        })
+    }
 }
 
 #[derive(Default)]
