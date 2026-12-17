@@ -572,7 +572,17 @@ mod tests {
         drop(repo);
         let again = Repo::open(&root, None, &mut || {}).unwrap();
         drop(again);
-        assert!(Repo::open_inner(&root, None, None).unwrap().is_some());
+        // Other tests in this process spawn programs. Until a child calls
+        // exec, it shares this process's open files, and so briefly holds the
+        // lock too. Retry to ride out that window.
+        let opened = (0..50).any(|_| {
+            let free = Repo::open_inner(&root, None, None).unwrap().is_some();
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            free
+        });
+        assert!(opened);
     }
 
     #[test]
