@@ -98,7 +98,23 @@ butter records what agents do in each change's timeline: your prompts, their
 tool calls (without the output), their replies, and the edits in between.
 Run `butter hook setup claude-code` (or `codex`, `opencode`, `pi`) and add
 what it prints to that tool's configuration. Then `butter timeline` shows
-the story behind a change. Timelines stay on your machine.
+the story behind a change. Timelines stay on your machine, and secrets found
+in them, such as API keys, are shown as `[auto-redacted: <rule>]`.
+
+### Reviews
+
+`butter review` signs a review of a commit, and `butter log` shows who
+reviewed it. Signing needs proof that a person, not an agent, approved it:
+
+- **A security key** or the Mac's Secure Enclave: set
+  `[review] key = "~/.ssh/id_ed25519_sk"` in your global config.
+- **Your system password** on Linux: enable the system signer (on NixOS,
+  `programs.butter.systemSigner = true` from this flake's
+  `nixosModules.default`), then run `butter review --setup`.
+
+The people whose reviews count are listed in `/etc/butter/butter.toml`,
+which only root can change. `butter trust add <agent>` lets an agent's work
+skip review. See `docs/design.md` for the details.
 
 ## Development
 

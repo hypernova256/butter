@@ -286,17 +286,31 @@ post-quantum key type, `ssh-mldsa44-ed25519`, but no security key supports
 it yet, and a key on disk proves nothing about a person. Butter will accept
 post-quantum security keys once OpenSSH supports them.
 
-Not everyone has a hardware key, so platform keychains count too, through
-OpenSSH's security key providers. They all sign as `sk-ecdsa` keys:
+Not everyone has a hardware key, so each desktop OS's own way of checking
+it's you counts too:
 
-- **macOS 26 or later:** the Secure Enclave with Touch ID. Create a key with
+- **macOS 26 or later:** the Secure Enclave with Touch ID, through OpenSSH's
+  security key provider. Create a key with
   `sc_auth create-ctk-identity -l butter -k p-256-ne -t bio`, export its
   handle with `ssh-keygen -K -w /usr/lib/ssh-keychain.dylib -N ""`, and set
-  `provider = "/usr/lib/ssh-keychain.dylib"` in `[review]`.
-- **Windows 11:** Windows Hello makes `ecdsa-sk` keys. Butter doesn't run on
-  Windows yet.
-- **Linux:** TPM-backed authenticators such as tpm-fido2 or Keepsake appear
-  as a USB security key, so no butter setting is needed.
+  `provider = "/usr/lib/ssh-keychain.dylib"` in `[review]`. It signs as an
+  `sk-ecdsa` key.
+- **Linux:** your system password, through polkit. `butter-review-signer`
+  keeps each person's key in `/var/lib/butter/review-keys`, where only root
+  can read it, and runs through `pkexec`. Its polkit action asks for your own
+  password every time and never remembers it, so an agent running as you
+  can't sign. It signs only butter reviews and trust grants. On NixOS, set
+  `programs.butter.systemSigner = true` from this repository's
+  `nixosModules.default`; elsewhere, install
+  `share/polkit-1/actions/dev.butter.review-sign.policy` and name the helper
+  in `/etc/butter/butter.toml` with `[review] helper = "..."`. Then run
+  `butter review --setup` to make your key and print its reviewer entry,
+  which says `signer = "system-password"`. Such entries count only in the
+  root-owned system config, since only root can vouch that the key is out of
+  your reach. TPM-backed authenticators such as tpm-fido2 or Keepsake also
+  work, as security keys.
+- **Windows:** Windows Hello makes `ecdsa-sk` keys through Win32-OpenSSH,
+  which fit the security key path. Butter doesn't run on Windows yet.
 
 Whose reviews count is set in `/etc/butter/butter.toml`, which must be owned
 by root and writable only by root, along with its directory. A symlink, such
@@ -532,6 +546,11 @@ fixed before sync brings in other people's trees.
   next touch, such as for an SSH login, to sign a review. Keys made with
   `-O verify-required` also need a PIN, which an agent can't supply, but
   butter doesn't require them.
+- With the system signer, a signature can't show that a password was
+  asked for; the root-owned config vouches for the key instead. polkit rules
+  that grant `dev.butter.review-sign` without authentication, such as a rule
+  allowing everything for admins, remove the prompt. An agent could also
+  show a fake password dialog to learn the password.
 - `[review] provider` comes from the global config, so an agent could point
   it at a library of its own, which would then see the person's touch. This
   is the same kind of gap as the touch above.
