@@ -231,7 +231,7 @@ pub fn matches(repo: &Repo, change: &ChangeId, index: u64, rule: &str) -> Result
 }
 
 /// An unredaction, by you now, of `matched`, text that `rule` found in
-/// event `index`. Get the choices from [`matches`].
+/// event `index`. Get the choices from [`matches()`].
 pub fn unredaction(
     repo: &Repo,
     change: &ChangeId,
