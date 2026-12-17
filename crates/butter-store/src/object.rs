@@ -15,6 +15,7 @@ pub enum ObjectKind {
     Commit,
     View,
     Operation,
+    Timeline,
 }
 
 impl ObjectKind {
@@ -25,6 +26,7 @@ impl ObjectKind {
             Self::Commit => "commit",
             Self::View => "view",
             Self::Operation => "operation",
+            Self::Timeline => "timeline",
         }
     }
 
@@ -35,6 +37,7 @@ impl ObjectKind {
             Self::Commit => 3,
             Self::View => 4,
             Self::Operation => 5,
+            Self::Timeline => 6,
         }
     }
 
@@ -45,6 +48,7 @@ impl ObjectKind {
             3 => Self::Commit,
             4 => Self::View,
             5 => Self::Operation,
+            6 => Self::Timeline,
             _ => return None,
         })
     }
@@ -277,12 +281,12 @@ pub struct Commit {
     pub description: String,
 }
 
-fn write_timestamp(w: &mut Writer, timestamp: &Timestamp) {
+pub(crate) fn write_timestamp(w: &mut Writer, timestamp: &Timestamp) {
     w.i64(timestamp.millis);
     w.i16(timestamp.tz_offset_minutes);
 }
 
-fn read_timestamp(r: &mut Reader) -> Result<Timestamp, DecodeError> {
+pub(crate) fn read_timestamp(r: &mut Reader) -> Result<Timestamp, DecodeError> {
     Ok(Timestamp {
         millis: r.i64()?,
         tz_offset_minutes: r.i16()?,
@@ -374,6 +378,8 @@ fn validate_parents(parents: &[ObjectId]) -> Result<(), DecodeError> {
 pub struct View {
     pub heads: BTreeSet<ObjectId>,
     pub workspaces: BTreeMap<String, Workspace>,
+    /// The newest timeline segment of each change that has one.
+    pub timelines: BTreeMap<ChangeId, ObjectId>,
 }
 
 /// Whether `name` can name a workspace: letters, digits, `.`, `_`, and `-`,
@@ -412,12 +418,32 @@ pub struct Agent {
     pub session: String,
 }
 
+/// Version 1 views had no timelines.
+const VIEW_VERSION_WITHOUT_TIMELINES: u8 = 1;
+const VIEW_VERSION: u8 = 2;
+
+pub(crate) fn write_agent(w: &mut Writer, agent: &Agent) {
+    w.str(&agent.name);
+    w.str(&agent.model);
+    w.str(&agent.harness);
+    w.str(&agent.session);
+}
+
+pub(crate) fn read_agent(r: &mut Reader) -> Result<Agent, DecodeError> {
+    Ok(Agent {
+        name: r.str()?.to_owned(),
+        model: r.str()?.to_owned(),
+        harness: r.str()?.to_owned(),
+        session: r.str()?.to_owned(),
+    })
+}
+
 impl StoredObject for View {
     const KIND: ObjectKind = ObjectKind::View;
 
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u8(FORMAT_VERSION);
+        w.u8(VIEW_VERSION);
         write_ids(&mut w, &self.heads.iter().copied().collect::<Vec<_>>());
         w.length(self.workspaces.len());
         for (name, workspace) in &self.workspaces {
@@ -428,19 +454,29 @@ impl StoredObject for View {
                 None => w.u8(0),
                 Some(agent) => {
                     w.u8(1);
-                    w.str(&agent.name);
-                    w.str(&agent.model);
-                    w.str(&agent.harness);
-                    w.str(&agent.session);
+                    write_agent(&mut w, agent);
                 }
             }
+        }
+        w.length(self.timelines.len());
+        for (change, timeline) in &self.timelines {
+            w.change_id(change);
+            w.object_id(timeline);
         }
         w.into_bytes()
     }
 
     fn decode(body: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(body);
-        r.version(FORMAT_VERSION)?;
+        let has_timelines = match r.u8()? {
+            VIEW_VERSION => true,
+            VIEW_VERSION_WITHOUT_TIMELINES => false,
+            version => {
+                return Err(DecodeError::new(format!(
+                    "unsupported format version {version}"
+                )));
+            }
+        };
         let heads = read_ids(&mut r)?;
         // A one-byte name length, a one-byte name, an ID, an empty path, and
         // an agent marker.
@@ -460,12 +496,7 @@ impl StoredObject for View {
             let path = r.bytes()?.to_vec();
             let agent = match r.u8()? {
                 0 => None,
-                1 => Some(Agent {
-                    name: r.str()?.to_owned(),
-                    model: r.str()?.to_owned(),
-                    harness: r.str()?.to_owned(),
-                    session: r.str()?.to_owned(),
-                }),
+                1 => Some(read_agent(&mut r)?),
                 _ => return Err(DecodeError::new("invalid agent marker")),
             };
             workspaces.insert(
@@ -477,6 +508,19 @@ impl StoredObject for View {
                 },
             );
         }
+        let mut timelines = BTreeMap::new();
+        if has_timelines {
+            let count = r.count(ChangeId::LEN + ObjectId::LEN)?;
+            let mut previous: Option<ChangeId> = None;
+            for _ in 0..count {
+                let change = r.change_id()?;
+                if previous.is_some_and(|previous| previous >= change) {
+                    return Err(DecodeError::new("timeline changes are not sorted"));
+                }
+                previous = Some(change);
+                timelines.insert(change, r.object_id()?);
+            }
+        }
         r.finish()?;
         if heads.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(DecodeError::new("view heads are not sorted"));
@@ -484,6 +528,7 @@ impl StoredObject for View {
         Ok(Self {
             heads: heads.into_iter().collect(),
             workspaces,
+            timelines,
         })
     }
 }
@@ -639,6 +684,7 @@ mod tests {
             let _ = Commit::decode(&bytes);
             let _ = View::decode(&bytes);
             let _ = Operation::decode(&bytes);
+            let _ = crate::Timeline::decode(&bytes);
         }
     }
 
@@ -759,8 +805,17 @@ mod tests {
                 ),
             ]
             .into(),
+            timelines: [(ChangeId::from_bytes([3; 16]), id(9))].into(),
         };
         assert_eq!(View::decode(&view.encode()).unwrap(), view);
+
+        // A version 1 view, which had no timelines, still decodes.
+        let mut old = view.encode();
+        old[0] = VIEW_VERSION_WITHOUT_TIMELINES;
+        old.truncate(old.len() - 1 - ChangeId::LEN - ObjectId::LEN);
+        let decoded = View::decode(&old).unwrap();
+        assert_eq!(decoded.workspaces, view.workspaces);
+        assert!(decoded.timelines.is_empty());
 
         let operation = Operation {
             parents: vec![id(3)],

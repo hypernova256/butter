@@ -120,6 +120,7 @@ impl Repo {
                 },
             )]
             .into(),
+            timelines: Default::default(),
         };
         let operation = Operation {
             parents: Vec::new(),

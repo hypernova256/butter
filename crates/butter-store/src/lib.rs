@@ -5,6 +5,7 @@ pub mod encoding;
 pub mod id;
 pub mod object;
 pub mod store;
+pub mod timeline;
 
 pub use encoding::DecodeError;
 pub use id::{ChangeId, ObjectId};
@@ -13,3 +14,4 @@ pub use object::{
     TreeEntry, View, Workspace,
 };
 pub use store::{Store, StoreError};
+pub use timeline::{Actor, Event, EventKind, Timeline};

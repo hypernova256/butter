@@ -354,6 +354,7 @@ impl Store {
             ObjectKind::Commit => self.read::<crate::Commit>(id).map(drop),
             ObjectKind::View => self.read::<crate::View>(id).map(drop),
             ObjectKind::Operation => self.read::<crate::Operation>(id).map(drop),
+            ObjectKind::Timeline => self.read::<crate::Timeline>(id).map(drop),
         };
         decoded.map(|()| kind)
     }
