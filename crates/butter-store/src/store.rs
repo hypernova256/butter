@@ -105,6 +105,9 @@ pub struct Store {
     staging: Mutex<Option<Staging>>,
     /// Objects written since the last flush, and where they wait in `tmp/`.
     staged: Mutex<HashMap<ObjectId, PathBuf>>,
+    /// Blobs whose writes were skipped since the last [`Store::take_reused_blobs`],
+    /// because the store already had them.
+    reused_blobs: Mutex<Vec<ObjectId>>,
 }
 
 impl Store {
@@ -124,7 +127,42 @@ impl Store {
             tmp_dir: path.join("tmp"),
             staging: Mutex::new(None),
             staged: Mutex::new(HashMap::new()),
+            reused_blobs: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The blobs whose writes were skipped since the last call, because the
+    /// store already had them. A removal may have deleted one since, so an
+    /// operation about to refer to them checks.
+    pub fn take_reused_blobs(&self) -> Vec<ObjectId> {
+        let mut reused = self
+            .reused_blobs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        std::mem::take(&mut *reused)
+    }
+
+    fn note_reused(&self, kind: ObjectKind, id: ObjectId) {
+        if kind == ObjectKind::Blob {
+            let mut reused = self
+                .reused_blobs
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            reused.push(id);
+        }
+    }
+
+    /// Deletes a stored object for good, durably. Nothing visible may refer
+    /// to it; the caller checks. Does nothing if it's already gone.
+    pub fn remove(&self, id: &ObjectId) -> Result<()> {
+        let path = self.object_path(id);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(io_error(format!("removing object {id}"))(err)),
+        }
+        let dir = path.parent().expect("object paths have a parent");
+        sync_dir(dir).map_err(io_error(format!("syncing {}", dir.display())))
     }
 
     fn object_path(&self, id: &ObjectId) -> PathBuf {
@@ -263,6 +301,7 @@ impl Store {
         };
         if self.contains(&id) {
             let _ = fs::remove_file(&tmp);
+            self.note_reused(ObjectKind::Blob, id);
             return Ok(id);
         }
         match self.staged().entry(id) {
@@ -279,6 +318,7 @@ impl Store {
     fn write_raw(&self, kind: ObjectKind, body: &[u8]) -> Result<ObjectId> {
         let id = ObjectId::hash(kind, body);
         if self.contains(&id) {
+            self.note_reused(kind, id);
             return Ok(id);
         }
         self.stage(id, kind, body)
