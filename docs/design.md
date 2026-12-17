@@ -1,0 +1,343 @@
+# Butter design
+
+Status: draft. Numbers marked "draft" are starting points to tune once we can
+measure.
+
+Butter is a version control system for codebases where people and AI agents
+work at the same time. Git and jj assume one person, one working copy, and
+occasional commits. Agent work breaks each of those assumptions: several agents
+write at once, each makes hundreds of small edits, and someone has to review
+what they produced.
+
+## Goals
+
+1. Speed and robustness come first. Local commands should feel instant, and no
+   crash, kill, or power loss may corrupt a repository or lose working-copy
+   data.
+2. Concurrent agents and people each get an isolated working copy that never
+   goes stale.
+3. Every commit records who or what produced it and how, and keeps that record
+   until a person reviews it.
+4. Review is part of the system. Only a person can mark work as reviewed, and
+   butter can prove it.
+5. Sync, once it exists, uses an open spec over HTTPS. toasty.sh will be the
+   reference host, and any other host can implement it. Butter does not
+   include a sync engine yet.
+6. Butter syncs both ways with Git hosts such as GitHub and GitLab.
+
+## Non-goals
+
+- Using Git as the storage format. Git compatibility lives in a bridge that
+  runs only when syncing.
+- Restricting what agents may edit. The one enforced rule is that agents
+  cannot mark work as reviewed.
+
+## Data model
+
+Butter stores content-addressed objects hashed with BLAKE3:
+
+- **Blob.** File contents.
+- **Tree.** A directory listing of names, modes, and object IDs.
+- **Commit.** A tree, its parents, a message, a stable change ID, provenance,
+  and a reference to its timeline.
+- **Timeline.** The ordered events that produced a commit. Butter stores it
+  apart from the commit, so syncing and cloning never need it.
+- **Review attestation.** A signed statement that a person reviewed one
+  version of a commit's changes.
+
+A commit keeps its change ID when it is rewritten, as in jj. Squash, split,
+and rebase create new commit objects with the same change ID where that makes
+sense.
+
+Conflicts are data. A commit can contain unresolved conflicts, and no command
+stops to make anyone resolve them. Agents keep working and resolve conflicts
+when it suits them.
+
+An operation log records every change to the repository's state, so any
+operation can be undone.
+
+### Bookmarks
+
+Butter uses bookmarks, as jj does: named pointers to commits that people and
+agents create when they want to share or track a line of work. A workspace
+doesn't need a bookmark, because butter already tracks each workspace's head.
+
+### Timelines
+
+A timeline is a list of events in time order:
+
+- File edits, as hunks against the previous state.
+- Reasoning notes from the agent, as the harness exposes them.
+- Tool calls and their results, where the harness reports them.
+- Summaries written by the agent or a person.
+- Markers that group events, such as "turn boundary". Harness hooks add a
+  marker between human messages by default, and agents can add their own.
+
+Markers are optional. The review UI groups events by marker when there are
+any and shows a flat timeline when there are none. When an agent squashes or
+splits commits, butter moves the events, and their markers, with the hunks
+they produced.
+
+### Provenance
+
+Each commit lists everyone who contributed to it:
+
+- People, by their configured name and email.
+- Agents, with name, model, harness, and the harness's session ID.
+- Which person prompted each agent.
+- A conversational summary of the work. This holds context that doesn't
+  belong in a commit message.
+
+A commit made by several agents lists all of them.
+
+## Identity and configuration
+
+People identify themselves with a name and email, as in Git:
+
+```toml
+[user]
+name = "Mohammad"
+email = "mohammad@example.com"
+```
+
+Butter reads config from these files, in order. Later files override earlier
+ones:
+
+1. `~/.config/butter/butter.toml`, the global config.
+2. `.butter.toml` in any directory above the repository. For example,
+   `~/dev/.butter.toml` can set a personal email and `~/work/.butter.toml` a
+   work email. The nearest one wins.
+3. `.butter.toml` at the repository root. This holds shared project settings,
+   such as the team's secret-scanning rules, and is tracked like any other
+   file.
+4. `.butter.override.toml` at the repository root. This holds one person's
+   overrides for the project. Butter never tracks it.
+
+A tracked `.butter.toml` can't set personal settings: `[user]` and trust.
+Butter ignores those keys there, so a project can't change who you are or
+what you trust.
+
+Butter resolves config from the repository's main directory, not from the
+workspace directory. Workspaces live under `~/.butter`, outside `~/dev` or
+`~/work`, so looking upward from a workspace would miss those files.
+
+Name and email are claims, as in Git, and anyone can set them. The review key
+is what proves a person reviewed something. The host links each review key to
+an account.
+
+## Workspaces
+
+Each agent or person works in a workspace. A workspace owns its own head and
+its own directory, and nothing outside the workspace rewrites that head. When
+trunk moves, the workspace stays on its old base until it rebases itself or
+someone asks it to. Working copies never go stale, so butter has no command to
+repair them.
+
+Workspace directories live at:
+
+```text
+~/.butter/workspaces/<repo-name>-<repo-id>/<workspace-name>/
+```
+
+`<repo-id>` is a short ID for the repository, so two repositories with the
+same name never share a directory.
+
+`butter workspace cd <name>`, or `butter w cd <name>`, moves the shell into a
+workspace. A program can't change its parent shell's directory, so this needs
+shell integration, as tools like zoxide do. `butter shell init <shell>` prints
+a function for zsh, bash, fish, or nushell that wraps the `cd` subcommand.
+Without it, `butter w path <name>` prints the path.
+
+Butter creates workspace directories with copy-on-write clones where the
+filesystem supports them (reflinks on Btrfs, XFS, and APFS) and falls back to
+copying. Reflinks only work within one filesystem, so `~/.butter` and the
+repository need to share one for workspaces to be cheap.
+
+Agents don't need to know about butter. Hooks or plugins for each harness
+(Claude Code, OpenCode, Codex, and others) record edits, reasoning, and turn
+boundaries. A filesystem watcher records edits from harnesses without a hook.
+
+Anyone can inspect a workspace without moving into it.
+`butter peek <workspace>` shows its live diff, files, and current turn by
+reading snapshots already in the store. The TUI and the web UI show the same
+view.
+
+### Agent hunk index (experimental)
+
+The agent hunk index lists each active workspace with its agent, the agent's
+harness session ID, the files and hunks it is changing, and a short summary of
+its current work. Agents query it with `butter agents --json` to see what
+other agents are changing. Later, agents could message each other about
+overlapping hunks.
+
+The index is off by default. It can only be turned on in the global config:
+
+```toml
+[experimental]
+agent_index = true
+```
+
+## Review
+
+A commit is unreviewed until a person signs a review attestation for it. The
+attestation names the reviewer, the commit, and the time.
+
+After review, the timeline is no longer needed for day-to-day work. Clients
+drop their local copy. The host keeps the full timeline if its retention
+policy allows, so people can still open it later.
+
+`butter blame` shows the reviewer for each line, for example "reviewed by
+Mohammad". That tells the team who to ask about the code.
+
+Agents can push unreviewed commits. Their timelines go with them, so any
+collaborator can review them. For example, Essam pushes unreviewed work,
+Mohammad reviews it, and Mohammad's attestation syncs back. Essam's client
+then drops its local copy of the timeline.
+
+### Edits after review
+
+An attestation covers the exact changes it was signed for, so any edit to a
+reviewed commit's changes makes it unreviewed again. The new version has the
+same change ID and a new timeline that starts from the reviewed version.
+
+The reviewer doesn't have to read everything again. The review UI shows only
+what changed since the last reviewed version. In blame, untouched lines keep
+their reviewer, and edited lines show as unreviewed until someone signs a new
+attestation.
+
+A rebase that leaves the commit's own changes intact, such as moving it onto
+a newer trunk without conflicts, keeps the review. A rebase that changes them,
+including resolving a conflict, does not.
+
+### Proving a person reviewed
+
+An agent can run the same CLI as the person it works for, so butter can't
+trust a local "reviewed" flag. A review counts only when it is signed with a
+key that requires the person to be present:
+
+- A passkey, which requires a fingerprint or touch.
+- An SSH security key (`ed25519-sk` or `ecdsa-sk`), which requires a touch.
+- A regular SSH key loaded with `ssh-add -c`, so each signature needs
+  confirmation.
+
+A plain SSH key in an unlocked `ssh-agent` does not count. Any process running
+as the user can sign with it, including an agent.
+
+### Trust settings
+
+A person can tell butter to treat an agent's work as trusted. Trusted work
+skips the review requirement.
+
+Trust settings live in the global config or in `.butter.override.toml`.
+Anyone can read them. Butter ignores a trust setting unless a signature from
+the user's review key covers the file, so an agent that edits the file cannot
+grant itself trust.
+
+### Secret scanning and redaction
+
+Prompts and reasoning often contain secrets, pasted logs, or private data.
+Butter scans timelines for secrets before every push that includes them.
+Findings never block a push. Butter redacts each finding automatically, and
+the CLI and web UI show it as "Auto-redacted" along with the scanner rule that
+matched. The original content stays in the author's local timeline and is
+never pushed.
+
+`butter unredact` restores an auto-redacted finding that wasn't a secret.
+Only the author can unredact, because only the author's machine has the
+original. Unredacting needs the review key, so an agent can't use it to push
+a real secret.
+
+Reviewers can redact anything else while reviewing. Redaction removes the
+content and leaves a signed marker that records who removed something and
+when, so the timeline shows that something is missing.
+
+#### Scanner
+
+Butter has its own scanner, written in Rust, and loads rules in the gitleaks
+TOML format. The default rules come from Betterleaks, the MIT-licensed
+successor to gitleaks. Each rule has a regex, optional keywords, an optional
+entropy threshold, and allowlists.
+
+The scanner runs on every push, so it has to be fast. Like gitleaks, it checks
+for each rule's keywords with Aho-Corasick before running any regex, and it
+compiles the rules into one multi-pattern matcher with `regex-automata`.
+
+Teams add rules or turn off default ones in the project's `.butter.toml`,
+using the same gitleaks format, so existing gitleaks configs work. The toasty.sh server can run Betterleaks on
+pushed timelines as a second check.
+
+Butter never sends a finding to an outside service to check whether it is a
+live credential.
+
+## Sync protocol (future)
+
+Butter does not include a sync engine yet. This section records how sync will
+work once it exists, so the local design leaves room for it. Sections that
+mention pushing describe behavior after sync exists.
+
+The protocol is a spec independent of any one host. All traffic uses HTTPS.
+The spec covers:
+
+- The object format and hashing.
+- Endpoints to fetch and push commits, trees, and blobs.
+- Endpoints to fetch timelines on demand. Clones never download timelines.
+- Review attestations and redaction markers.
+- Authentication.
+
+The client is written in Rust. The toasty.sh server is written in Go and
+implements the spec natively. A shared set of test vectors, such as known
+objects with their expected encodings and hashes, keeps the two
+implementations in agreement. The server does not call into the Rust code
+through cgo.
+
+## Git bridge
+
+The bridge syncs both ways with Git hosts and imports existing Git
+repositories. It uses gitoxide and runs only during sync and import, so local
+commands never pay for it.
+
+- Butter maps butter object IDs to Git SHAs.
+- Export writes ordinary Git commits with a `Butter-Change-Id:` trailer, so a
+  commit keeps its identity across round trips.
+- Import turns Git commits into butter commits without timelines.
+- Timelines, provenance details, and review attestations stay out of Git.
+
+## Robustness
+
+- All writes are append-only or atomic: write to a temporary file, fsync, then
+  rename.
+- Butter snapshots the working copy before any operation that could overwrite
+  it.
+- Killing butter at any point leaves a valid repository. The operation log
+  makes every operation recoverable.
+- Tests include fuzzing, property tests for merge, squash, and split, and
+  crash tests that kill butter at random points and check the repository.
+
+## Performance
+
+Benchmarks run in CI and fail the build on regressions past the budget.
+
+Draft budgets, on a warm cache:
+
+| Command | Repository | Budget |
+| --- | --- | --- |
+| `butter status` | 100,000 files | 10 ms |
+| `butter peek <workspace>` | 100,000 files | 20 ms |
+| Create a workspace | 100,000 files, reflink filesystem | 100 ms |
+| Record an edit event | Any | 1 ms |
+| Scan a timeline for secrets | 1 MB of events | 5 ms |
+
+## Implementation
+
+- Rust, split into a Cargo workspace of several crates to keep incremental
+  builds fast.
+- `mold` as the linker on Linux.
+- BLAKE3 for hashing, zstd for compression.
+- gitoxide, only in the Git bridge crate.
+- `aho-corasick` and `regex-automata` for the secret scanner.
+
+## Open questions
+
+- What is the default retention policy for reviewed timelines on the host?
+- What does the agent-to-agent messaging in the hunk index look like? This is
+  for later.
