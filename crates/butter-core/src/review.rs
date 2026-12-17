@@ -224,7 +224,63 @@ pub fn record(repo: &Repo, payload: &Payload, signature: &str) -> Result<Review>
     let mut file = text.into_bytes();
     file.extend_from_slice(signature.trim_end().as_bytes());
     file.push(b'\n');
+    store_file(repo, &payload, &file)?;
+    Ok(Review {
+        payload,
+        reviewer,
+        moved: false,
+    })
+}
 
+/// Stores a review file received from a host, if it verifies against the
+/// trusted reviewers. Returns whether it did; reviews by anyone else are
+/// left out, since they'd never count.
+pub fn import(repo: &Repo, file: &str) -> Result<bool> {
+    let Some((text, signature)) = split_signed(file) else {
+        return Ok(false);
+    };
+    let (reviewers, _) = trusted_reviewers(repo)?;
+    let Ok((payload, _)) = verify(text, signature, &reviewers) else {
+        return Ok(false);
+    };
+    store_file(repo, &payload, file.as_bytes())?;
+    Ok(true)
+}
+
+/// The review files that cover `commit` and verify against the trusted
+/// reviewers, exactly as stored, for pushing.
+pub fn files(repo: &Repo, commit: &Commit) -> Result<Vec<String>> {
+    if !reviews_dir(repo).exists() {
+        return Ok(Vec::new());
+    }
+    let changes = changes_id(repo, commit)?;
+    let dir = reviews_dir(repo).join(hex(&changes));
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let (reviewers, _) = trusted_reviewers(repo)?;
+    let mut found = Vec::new();
+    for entry in entries.take(MAX_ATTESTATIONS) {
+        let entry = entry.map_err(io_error(format!("reading {}", dir.display())))?;
+        let Some(file) = read_signed_file(&entry.path()) else {
+            continue;
+        };
+        let verified = split_signed(&file)
+            .and_then(|(text, signature)| verify(text, signature, &reviewers).ok())
+            .is_some_and(|(payload, _)| {
+                payload.changes == changes && payload.change == commit.change_id
+            });
+        if verified {
+            found.push(file);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Writes a review file under its changes ID, named by its hash, so each
+/// file is written once.
+fn store_file(repo: &Repo, payload: &Payload, file: &[u8]) -> Result<()> {
     let dir = reviews_dir(repo).join(hex(&payload.changes));
     let context = || format!("recording a review in {}", dir.display());
     let created = !dir.exists();
@@ -235,13 +291,12 @@ pub fn record(repo: &Repo, payload: &Payload, signature: &str) -> Result<Review>
     if created {
         sync_dir(dir.parent().expect("has a parent")).map_err(io_error(context()))?;
     }
-    let name = blake3::hash(&file).to_hex().to_string();
-    write_atomic(&dir.join(name), &file).map_err(io_error(context()))?;
-    Ok(Review {
-        payload,
-        reviewer,
-        moved: false,
-    })
+    let name = blake3::hash(file).to_hex().to_string();
+    let path = dir.join(name);
+    if !path.exists() {
+        write_atomic(&path, file).map_err(io_error(context()))?;
+    }
+    Ok(())
 }
 
 /// The reviews that cover `commit` and verify against the trusted reviewers,

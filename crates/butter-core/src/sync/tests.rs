@@ -1,0 +1,491 @@
+//! Sync tests against a scripted stand-in for a host: it answers with the
+//! responses each test lists and records the requests, so these test what
+//! the client sends and how it handles answers, good and hostile.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::io::{self, Read};
+
+use butter_store::object::{ObjectKind, StoredObject};
+use butter_store::pack::{self, Entry, Limits, PackWriter};
+use butter_store::{Commit, EventKind, ObjectId, Tree};
+use serde_json::{Value, json};
+use ssh_key::private::{Ed25519Keypair, PrivateKey};
+use ssh_key::{HashAlg, LineEnding, SshSig};
+
+use super::client::Client;
+use super::remote::BaseUrl;
+use super::transport::{Body, Request, Response, Transport};
+use super::{fetch, push};
+use crate::bookmark;
+use crate::repo::Repo;
+use crate::revision::resolve;
+use crate::timeline;
+use crate::working_copy::snapshot;
+
+struct Recorded {
+    method: &'static str,
+    url: String,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+/// A scripted answer: status, content type, body, and whether it claims a
+/// content encoding.
+type Answer = (u16, &'static str, Vec<u8>, bool);
+
+/// Scripted answers, in order, and the requests received.
+#[derive(Default)]
+struct Script {
+    answers: RefCell<VecDeque<Answer>>,
+    requests: RefCell<Vec<Recorded>>,
+}
+
+impl Script {
+    fn json(self, status: u16, value: Value) -> Self {
+        self.answers.borrow_mut().push_back((
+            status,
+            "application/json",
+            value.to_string().into_bytes(),
+            false,
+        ));
+        self
+    }
+
+    fn raw(self, status: u16, content_type: &'static str, body: Vec<u8>, encoded: bool) -> Self {
+        self.answers
+            .borrow_mut()
+            .push_back((status, content_type, body, encoded));
+        self
+    }
+
+    fn pack(self, pack: Vec<u8>) -> Self {
+        self.raw(200, "application/x-butter-pack", pack, false)
+    }
+}
+
+impl Transport for Script {
+    fn send(&self, request: Request) -> io::Result<Response> {
+        let body = match request.body {
+            Body::Empty => Vec::new(),
+            Body::Bytes(bytes) => bytes,
+            Body::Reader(mut reader) => {
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes)?;
+                bytes
+            }
+        };
+        self.requests.borrow_mut().push(Recorded {
+            method: request.method,
+            url: request.url,
+            headers: request.headers,
+            body,
+        });
+        let (status, content_type, body, encoded) = self
+            .answers
+            .borrow_mut()
+            .pop_front()
+            .expect("the test scripted an answer for every request");
+        Ok(Response {
+            status,
+            content_type: content_type.to_owned(),
+            encoded,
+            body: Box::new(io::Cursor::new(body)),
+        })
+    }
+}
+
+fn base() -> BaseUrl {
+    BaseUrl::parse("https://toasty.sh/essam/project").unwrap()
+}
+
+/// A repository with one commit holding `contents` at `path`, bookmarked
+/// as `main`. Returns the commit.
+fn repo_with_main(dir: &std::path::Path, path: &str, contents: &str) -> (Repo, ObjectId) {
+    let mut repo = Repo::init(dir, None).unwrap();
+    std::fs::write(dir.join(path), contents).unwrap();
+    snapshot(&mut repo).unwrap();
+    let commit = repo.working_copy_commit_id().unwrap();
+    bookmark::set(&mut repo, "main", commit).unwrap();
+    (repo, commit)
+}
+
+/// A pack of everything `commit` needs, dependencies first, as a host
+/// would send it.
+fn pack_of(repo: &Repo, commit: &ObjectId) -> Vec<u8> {
+    let mut writer = PackWriter::new(Vec::new()).unwrap();
+    let commit_body: Commit = repo.read_commit(commit).unwrap();
+    let tree: Tree = repo.store().read(&commit_body.tree).unwrap();
+    for entry in tree.entries() {
+        let blob = repo.store().read_blob(&entry.id).unwrap();
+        writer.object(ObjectKind::Blob, &blob).unwrap();
+    }
+    writer.object(ObjectKind::Tree, &tree.encode()).unwrap();
+    writer
+        .object(ObjectKind::Commit, &commit_body.encode())
+        .unwrap();
+    writer.finish().unwrap()
+}
+
+fn bookmarks_json(main: &ObjectId) -> Value {
+    json!({"bookmarks": {"main": main.to_hex()}})
+}
+
+#[test]
+fn fetch_records_the_remotes_bookmarks_and_stores_their_commits() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (source, main) = repo_with_main(source_dir.path(), "README", "hello");
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = Repo::init(dir.path(), None).unwrap();
+
+    let script = Script::default()
+        .json(200, bookmarks_json(&main))
+        .pack(pack_of(&source, &main));
+    let client = Client::new(&script, base());
+    let fetched = fetch::fetch(&mut repo, "origin", &client).unwrap();
+    assert_eq!(fetched.moved.len(), 1);
+    assert_eq!(resolve(&repo, "main@origin").unwrap(), main);
+    assert!(
+        repo.view().bookmarks.is_empty(),
+        "local bookmarks never move"
+    );
+
+    let requests = script.requests.borrow();
+    assert_eq!(
+        requests[0].url,
+        "https://toasty.sh/essam/project/butter/v1/bookmarks"
+    );
+    assert_eq!(requests[1].method, "POST");
+    let sent: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(sent["wants"], json!([main.to_hex()]));
+    assert!(sent["haves"].as_array().unwrap().is_empty());
+    assert!(
+        !requests[1]
+            .headers
+            .iter()
+            .any(|(name, _)| *name == "Authorization")
+    );
+}
+
+#[test]
+fn fetch_refuses_hostile_answers_and_stores_nothing() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (source, main) = repo_with_main(source_dir.path(), "README", "hello");
+    let commit = source.read_commit(&main).unwrap();
+
+    // Objects nobody asked for.
+    let mut extra = PackWriter::new(Vec::new()).unwrap();
+    extra.object(ObjectKind::Blob, b"unrequested").unwrap();
+    let extra = {
+        let pack = pack_of(&source, &main);
+        let mut entries = Vec::new();
+        pack::read(pack.as_slice(), &Limits::default(), |entry| {
+            entries.push(entry);
+            Ok(())
+        })
+        .unwrap();
+        for entry in entries {
+            if let Entry::Object { kind, body, .. } = entry {
+                extra.object(kind, &body).unwrap();
+            }
+        }
+        extra.finish().unwrap()
+    };
+    // A commit whose tree isn't sent.
+    let mut missing = PackWriter::new(Vec::new()).unwrap();
+    missing
+        .object(ObjectKind::Commit, &commit.encode())
+        .unwrap();
+    let missing = missing.finish().unwrap();
+    // A timeline segment, which fetches never carry.
+    let mut timeline = PackWriter::new(Vec::new()).unwrap();
+    let event = timeline::edit_event(timeline::person(&source), commit.tree, commit.tree);
+    timeline.timeline(&commit.change_id, &[event]).unwrap();
+    let timeline = timeline.finish().unwrap();
+
+    for (pack, why) in [
+        (extra, "weren't asked for"),
+        (missing, "isn't earlier in the pack"),
+        (timeline, "can't hold timeline segments"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repo::init(dir.path(), None).unwrap();
+        let script = Script::default()
+            .json(200, bookmarks_json(&main))
+            .pack(pack);
+        let err = fetch::fetch(&mut repo, "origin", &Client::new(&script, base()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(why), "{err}");
+        assert!(!repo.store().contains(&main));
+        assert!(repo.view().remote_bookmarks.is_empty());
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = Repo::init(dir.path(), None).unwrap();
+    let duplicate = format!(
+        r#"{{"bookmarks": {{"main": "{0}", "main": "{0}"}}}}"#,
+        main.to_hex()
+    );
+    let answers = [
+        (
+            200,
+            "application/json",
+            duplicate.into_bytes(),
+            false,
+            "duplicate key",
+        ),
+        (302, "text/html", Vec::new(), false, "redirect"),
+        (200, "application/json", b"{}".to_vec(), true, "compressed"),
+        (
+            200,
+            "application/json",
+            br#"{"bookmarks": {"Bad Name": "00"}}"#.to_vec(),
+            false,
+            "invalid bookmark name",
+        ),
+    ];
+    for (status, content_type, body, encoded, why) in answers {
+        let script = Script::default().raw(status, content_type, body, encoded);
+        let err = fetch::fetch(&mut repo, "origin", &Client::new(&script, base()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(why), "{why}: {err}");
+    }
+}
+
+#[test]
+fn host_errors_keep_their_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = Repo::init(dir.path(), None).unwrap();
+    let script = Script::default().json(
+        404,
+        json!({"error": {"code": "not_found", "message": "no such\nrepository"}}),
+    );
+    let err = fetch::fetch(&mut repo, "origin", &Client::new(&script, base())).unwrap_err();
+    match &err {
+        crate::Error::Host { status, code, .. } => {
+            assert_eq!((*status, code.as_str()), (404, "not_found"));
+        }
+        other => panic!("{other}"),
+    }
+    assert!(
+        !err.to_string().contains('\n'),
+        "control characters are escaped"
+    );
+}
+
+#[test]
+fn sign_in_signs_exactly_the_statement_for_this_host_and_repository() {
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+    let public = key.public_key().to_openssh().unwrap();
+    let challenge = "q3X0lF3J1x2nYq8b6Hc1Qw8xP8l2eWb3vC6ZkT2s9mQ";
+    let script = Script::default()
+        .json(200, json!({"challenge": challenge, "expires_in": 60}))
+        .json(
+            200,
+            json!({"token": "tok", "expires_in": 600, "user": "essam"}),
+        );
+    let mut client = Client::new(&script, base());
+    let signed = RefCell::new(String::new());
+    client
+        .sign_in(&public, &|statement| {
+            signed.replace(statement.to_owned());
+            Ok(SshSig::sign(
+                &key,
+                super::auth::NAMESPACE,
+                HashAlg::Sha512,
+                statement.as_bytes(),
+            )
+            .unwrap()
+            .to_pem(LineEnding::LF)
+            .unwrap())
+        })
+        .unwrap();
+    assert!(client.is_signed_in());
+    let statement = signed.into_inner();
+    let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+    let expected_start = format!(
+        "butter host auth v1\nhost https://toasty.sh\nrepository /essam/project\nchallenge {challenge}\nkey {fingerprint}\ntime "
+    );
+    assert!(statement.starts_with(&expected_start), "{statement}");
+    let requests = script.requests.borrow();
+    let session: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(session["statement"], statement.as_str());
+    let mut bare = key.public_key().clone();
+    bare.set_comment("");
+    assert_eq!(session["key"], bare.to_openssh().unwrap().trim());
+    assert_eq!(session["key"].as_str().unwrap().split(' ').count(), 2);
+
+    // A malformed challenge is never signed.
+    for bad in [
+        "short",
+        "q3X0lF3J1x2nYq8b6Hc1Qw8xP8l2eWb3vC6ZkT2s9m\n",
+        "q3X0lF3J1x2nYq8b6Hc1Qw8xP8l2eWb3vC6ZkT2s9m=",
+    ] {
+        let script = Script::default().json(200, json!({"challenge": bad, "expires_in": 60}));
+        let mut client = Client::new(&script, base());
+        let err = client
+            .sign_in(&public, &|_| panic!("signed a bad challenge"))
+            .unwrap_err();
+        assert!(err.to_string().contains("malformed challenge"), "{err}");
+    }
+}
+
+fn info() -> Value {
+    json!({"protocol": 1, "limits": {
+        "max_object_bytes": 67108864, "max_push_bytes": 2147483648_u64,
+        "max_pack_objects": 10000000, "max_timeline_bytes": 16777216
+    }})
+}
+
+/// The header and entries of a recorded push.
+fn read_push(body: &[u8]) -> (Value, Vec<Entry>) {
+    let len = u32::from_be_bytes(body[..4].try_into().unwrap()) as usize;
+    let header: Value = serde_json::from_slice(&body[4..4 + len]).unwrap();
+    let mut entries = Vec::new();
+    pack::read(&body[4 + len..], &Limits::default(), |entry| {
+        entries.push(entry);
+        Ok(())
+    })
+    .unwrap();
+    (header, entries)
+}
+
+#[test]
+fn push_sends_objects_in_order_and_timelines_redacted_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, main) = repo_with_main(dir.path(), "README", "hello");
+    let change = repo.read_commit(&main).unwrap().change_id;
+    let token = ["ghp_8xZq2Lm4Rt7Vw1Ny5K", "b9Pc3Hd6Fj0Sg2Ue4A"].concat();
+    let prompt = timeline::event(
+        repo.scanner(),
+        timeline::person(&repo),
+        EventKind::Prompt {
+            text: format!("use {token}"),
+        },
+    );
+    timeline::record(&repo, &change, &[prompt]).unwrap();
+
+    let script = Script::default()
+        .json(200, info())
+        .json(200, bookmarks_json(&main));
+    let client = Client::new(&script, base());
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!(pushed.segments, 1);
+    assert_eq!(resolve(&repo, "main@origin").unwrap(), main);
+
+    let (header, entries) = {
+        let requests = script.requests.borrow();
+        assert_eq!(
+            requests[1].url,
+            "https://toasty.sh/essam/project/butter/v1/push"
+        );
+        read_push(&requests[1].body)
+    };
+    assert_eq!(
+        header,
+        json!({"bookmarks": [{"name": "main", "old": null, "new": main.to_hex()}]})
+    );
+    // Objects come dependencies first: blob, tree, commit.
+    let kinds: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Object { kind, .. } => Some(kind.name()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, ["blob", "tree", "commit"]);
+    let segment = entries
+        .iter()
+        .find_map(|entry| match entry {
+            Entry::Timeline { events, .. } => Some(events.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let text = format!("{segment:?}");
+    assert!(!text.contains(&token), "{text}");
+    assert!(text.contains("[auto-redacted: github-pat]"), "{text}");
+
+    // Pushing again sends only events recorded since.
+    let script = Script::default()
+        .json(200, info())
+        .json(200, bookmarks_json(&main));
+    let client = Client::new(&script, base());
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!((pushed.objects, pushed.segments), (0, 0));
+    let (header, _) = read_push(&script.requests.borrow()[1].body);
+    assert_eq!(header["bookmarks"][0]["old"], main.to_hex());
+}
+
+#[test]
+fn a_stale_bookmark_leaves_everything_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, main) = repo_with_main(dir.path(), "README", "hello");
+    let script = Script::default().json(200, info()).json(
+        409,
+        json!({"error": {"code": "stale_bookmark", "message": "main moved", "bookmarks": {"main": null}}}),
+    );
+    let err = push::push(
+        &mut repo,
+        "origin",
+        &Client::new(&script, base()),
+        &["main".to_owned()],
+    )
+    .unwrap_err();
+    assert!(matches!(&err, crate::Error::Host { code, .. } if code == "stale_bookmark"));
+    assert!(repo.view().remote_bookmarks.is_empty());
+    assert!(!repo.repo_dir().join("sync/origin.json").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(repo.repo_dir())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".pack"))
+        .collect();
+    assert!(leftovers.is_empty());
+    let _ = main;
+}
+
+#[test]
+fn a_reviewed_timeline_is_dropped_once_the_host_has_all_of_it() {
+    use crate::review::{self, test_support::SoftwareSecurityKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let key = SoftwareSecurityKey::new(11);
+    let global = dir.path().join("butter.toml");
+    std::fs::write(
+        &global,
+        format!(
+            "[user]\nname = \"Mohammad\"\nemail = \"m@example.com\"\n\
+             [[review.reviewers]]\nname = \"Mohammad\"\nkey = {:?}\n",
+            key.public_key().to_openssh().unwrap()
+        ),
+    )
+    .unwrap();
+    let mut repo = Repo::init(&root, Some(&global)).unwrap();
+    std::fs::write(root.join("README"), "hello").unwrap();
+    snapshot(&mut repo).unwrap();
+    let main = repo.working_copy_commit_id().unwrap();
+    bookmark::set(&mut repo, "main", main).unwrap();
+    let change = repo.read_commit(&main).unwrap().change_id;
+    assert!(!timeline::events(&repo, &change).unwrap().is_empty());
+
+    let payload = review::payload(&repo, &main).unwrap();
+    let signature = key.sign(payload.encode().as_bytes(), true);
+    review::record(&repo, &payload, &signature).unwrap();
+
+    let script = Script::default()
+        .json(200, info())
+        .json(200, bookmarks_json(&main));
+    let client = Client::new(&script, base());
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!((pushed.reviews, pushed.dropped_timelines), (1, 1));
+    assert!(timeline::events(&repo, &change).unwrap().is_empty());
+    let (_, entries) = read_push(&script.requests.borrow()[1].body);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| matches!(entry, Entry::Review(_)))
+    );
+}

@@ -40,6 +40,17 @@ pub struct Config {
     pub experimental: ExperimentalConfig,
     pub review: ReviewConfig,
     pub secrets: SecretsConfig,
+    pub sync: SyncConfig,
+}
+
+/// Settings for syncing with hosts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SyncConfig {
+    /// The SSH key to sign in to hosts with: a public key file, signed with
+    /// through ssh-agent, or a private key file. Defaults to
+    /// `~/.ssh/id_ed25519.pub`.
+    pub key: Option<PathBuf>,
 }
 
 /// Secret scanning rules, in the gitleaks format. Every config file can add

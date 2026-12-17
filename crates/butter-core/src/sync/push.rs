@@ -1,0 +1,431 @@
+//! Pushing: sending bookmarks, and the commits, reviews, and timeline
+//! segments that go with them, to a remote.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Seek};
+use std::path::PathBuf;
+
+use butter_store::durable::{random_name, write_atomic};
+use butter_store::object::{EntryKind, ObjectKind, StoredObject};
+use butter_store::pack::PackWriter;
+use butter_store::{ChangeId, Commit, Event, EventKind, ObjectId, Tree};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::client::Client;
+use super::fetch::remote_bookmarks;
+use crate::error::{Error, Result, io_error};
+use crate::repo::Repo;
+use crate::{redaction, review, timeline};
+
+/// What a push did.
+#[derive(Debug, Default)]
+pub struct Pushed {
+    /// Each bookmark sent: its name, where the remote had it, and where it
+    /// points now.
+    pub updates: Vec<(String, Option<ObjectId>, Option<ObjectId>)>,
+    pub objects: usize,
+    pub reviews: usize,
+    pub segments: usize,
+    /// Changes whose reviewed timelines were uploaded and dropped locally.
+    pub dropped_timelines: usize,
+    /// Events redacted locally after they were uploaded, which the host
+    /// still has: (change, event).
+    pub redacted_after_upload: Vec<(ChangeId, u64)>,
+}
+
+/// How much of each change's timeline has been uploaded to a remote.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SyncState {
+    /// Events uploaded, by change ID letters.
+    uploaded: BTreeMap<String, u64>,
+}
+
+fn state_path(repo: &Repo, remote: &str) -> PathBuf {
+    repo.repo_dir().join("sync").join(format!("{remote}.json"))
+}
+
+fn load_state(repo: &Repo, remote: &str) -> Result<SyncState> {
+    let path = state_path(repo, remote);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|err| Error::Sync(format!("{} isn't valid: {err}", path.display()))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(SyncState::default()),
+        Err(err) => Err(io_error(format!("reading {}", path.display()))(err)),
+    }
+}
+
+fn save_state(repo: &Repo, remote: &str, state: &SyncState) -> Result<()> {
+    let path = state_path(repo, remote);
+    let dir = path.parent().expect("has a parent");
+    crate::repo::create_private_dir_all(dir)?;
+    let bytes = serde_json::to_vec(state).map_err(|err| Error::Sync(err.to_string()))?;
+    write_atomic(&path, &bytes).map_err(io_error(format!("writing {}", path.display())))
+}
+
+/// Pushes the bookmarks named `names` to `remote`. A name with no local
+/// bookmark deletes the remote's.
+pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) -> Result<Pushed> {
+    let remote_marks = remote_bookmarks(repo, remote);
+    let mut updates = Vec::new();
+    for name in names {
+        let new = repo.view().bookmarks.get(name).copied();
+        let old = remote_marks.get(name).copied();
+        if new.is_none() && old.is_none() {
+            return Err(Error::UnknownBookmark(name.clone()));
+        }
+        updates.push((name.clone(), old, new));
+    }
+    if updates.is_empty() {
+        return Err(Error::Sync("name at least one bookmark to push".to_owned()));
+    }
+    let limits = client.info()?;
+
+    // Commits and objects the remote has published, as last fetched.
+    let known_commits = ancestors(repo, remote_marks.values())?;
+    let mut known_objects = HashSet::new();
+    for target in remote_marks.values() {
+        if repo.store().contains(target) {
+            let tree = repo.read_commit(target)?.tree;
+            collect_tree(repo, &tree, &mut known_objects)?;
+        }
+    }
+
+    let new_targets: Vec<ObjectId> = updates.iter().filter_map(|(_, _, new)| *new).collect();
+    let commits = commits_to_send(repo, &new_targets, &known_commits)?;
+
+    let pack_path = repo.repo_dir().join(format!("push-{}.pack", random_name()));
+    let written = write_pack(
+        repo,
+        remote,
+        &pack_path,
+        &commits,
+        &new_targets,
+        &known_objects,
+    );
+    let (summary, state) = match written {
+        Ok(result) => result,
+        Err(err) => {
+            let _ = fs::remove_file(&pack_path);
+            return Err(err);
+        }
+    };
+    let result = (|| {
+        let size = fs::metadata(&pack_path)
+            .map_err(io_error("reading the push pack"))?
+            .len();
+        if size > limits.max_push_bytes {
+            return Err(Error::Sync(format!(
+                "this push is {size} bytes, more than the host accepts ({}); push fewer commits at a time",
+                limits.max_push_bytes
+            )));
+        }
+        let header = json!({
+            "bookmarks": updates.iter().map(|(name, old, new)| json!({
+                "name": name,
+                "old": old.map(|id| id.to_hex()),
+                "new": new.map(|id| id.to_hex()),
+            })).collect::<Vec<_>>()
+        });
+        let mut file = File::open(&pack_path).map_err(io_error("reading the push pack"))?;
+        file.rewind().map_err(io_error("reading the push pack"))?;
+        client.push(&header, Box::new(file))
+    })();
+    let _ = fs::remove_file(&pack_path);
+    let after = result?;
+
+    repo.transact(format!("push to {remote}"), None, |view| {
+        if after.is_empty() {
+            view.remote_bookmarks.remove(remote);
+        } else {
+            view.remote_bookmarks
+                .insert(remote.to_owned(), after.clone());
+        }
+        Ok(())
+    })?;
+    save_state(repo, remote, &state)?;
+    let dropped = drop_reviewed_timelines(repo, remote, &summary.changes)?;
+    Ok(Pushed {
+        updates,
+        objects: summary.objects,
+        reviews: summary.reviews,
+        segments: summary.segments,
+        dropped_timelines: dropped,
+        redacted_after_upload: summary.redacted_after_upload,
+    })
+}
+
+/// Every commit reachable from `starts`, including them.
+fn ancestors<'a>(
+    repo: &Repo,
+    starts: impl Iterator<Item = &'a ObjectId>,
+) -> Result<HashSet<ObjectId>> {
+    let mut seen = HashSet::new();
+    let mut pending: Vec<ObjectId> = starts.copied().collect();
+    while let Some(id) = pending.pop() {
+        if id == ObjectId::ROOT || !repo.store().contains(&id) || !seen.insert(id) {
+            continue;
+        }
+        pending.extend(repo.read_commit(&id)?.parents);
+    }
+    Ok(seen)
+}
+
+/// Every tree and blob in `tree`, added to `seen`.
+fn collect_tree(repo: &Repo, tree: &ObjectId, seen: &mut HashSet<ObjectId>) -> Result<()> {
+    let mut pending = vec![*tree];
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let tree: Tree = repo.store().read(&id)?;
+        for entry in tree.entries() {
+            if entry.kind == EntryKind::Tree {
+                pending.push(entry.id);
+            } else {
+                seen.insert(entry.id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The commits to send, parents before children: those reachable from
+/// `targets` that the remote doesn't have.
+fn commits_to_send(
+    repo: &Repo,
+    targets: &[ObjectId],
+    known: &HashSet<ObjectId>,
+) -> Result<Vec<(ObjectId, Commit)>> {
+    let mut order = Vec::new();
+    let mut done = HashSet::new();
+    // An iterative post-order walk: a commit is emitted after its parents.
+    let mut stack: Vec<(ObjectId, bool)> = targets.iter().map(|id| (*id, false)).collect();
+    while let Some((id, expanded)) = stack.pop() {
+        if id == ObjectId::ROOT || known.contains(&id) || done.contains(&id) {
+            continue;
+        }
+        let commit = repo.read_commit(&id)?;
+        if expanded {
+            done.insert(id);
+            order.push((id, commit));
+        } else {
+            stack.push((id, true));
+            stack.extend(commit.parents.iter().map(|parent| (*parent, false)));
+        }
+    }
+    Ok(order)
+}
+
+struct Summary {
+    objects: usize,
+    reviews: usize,
+    segments: usize,
+    changes: Vec<ChangeId>,
+    redacted_after_upload: Vec<(ChangeId, u64)>,
+}
+
+/// Writes the push pack: objects in dependency order, then reviews, then
+/// timeline segments. Returns what's in it and the upload state to save
+/// once the push succeeds.
+fn write_pack(
+    repo: &Repo,
+    remote: &str,
+    path: &PathBuf,
+    commits: &[(ObjectId, Commit)],
+    targets: &[ObjectId],
+    known_objects: &HashSet<ObjectId>,
+) -> Result<(Summary, SyncState)> {
+    let file = File::create(path).map_err(io_error(format!("writing {}", path.display())))?;
+    let io = |err: io::Error| Error::Sync(format!("writing the push pack: {err}"));
+    let mut writer = PackWriter::new(file).map_err(io)?;
+    let mut sent = known_objects.clone();
+    let mut objects = 0;
+    for (id, commit) in commits {
+        objects += write_tree(repo, &mut writer, &commit.tree, &mut sent)?;
+        writer
+            .object(ObjectKind::Commit, &commit.encode())
+            .map_err(io)?;
+        sent.insert(*id);
+        objects += 1;
+    }
+
+    // Reviews and timelines for every pushed commit, and every bookmark
+    // target, even one already pushed, so a push can deliver just those.
+    let mut with_targets: Vec<(ObjectId, Commit)> = commits.to_vec();
+    for target in targets {
+        if !commits.iter().any(|(id, _)| id == target) {
+            with_targets.push((*target, repo.read_commit(target)?));
+        }
+    }
+    let mut reviews = 0;
+    let mut seen_reviews = HashSet::new();
+    for (_, commit) in &with_targets {
+        for file in review::files(repo, commit)? {
+            if seen_reviews.insert(file.clone()) {
+                writer.review(&file).map_err(io)?;
+                reviews += 1;
+            }
+        }
+    }
+
+    let mut state = load_state(repo, remote)?;
+    let mut changes = Vec::new();
+    let mut segments = 0;
+    let mut redacted_after_upload = Vec::new();
+    for (_, commit) in &with_targets {
+        let change = commit.change_id;
+        if changes.contains(&change) {
+            continue;
+        }
+        changes.push(change);
+        let letters = change.to_letters();
+        let start = state.uploaded.get(&letters).copied().unwrap_or(0);
+        let (events, total, late) = segment(repo, &change, start)?;
+        redacted_after_upload.extend(late.into_iter().map(|event| (change, event)));
+        if !events.is_empty() {
+            writer.timeline(&change, &events).map_err(io)?;
+            segments += 1;
+        }
+        if total > 0 {
+            state.uploaded.insert(letters, total);
+        }
+    }
+    writer.finish().map_err(io)?.sync_all().map_err(io)?;
+    Ok((
+        Summary {
+            objects,
+            reviews,
+            segments,
+            changes,
+            redacted_after_upload,
+        },
+        state,
+    ))
+}
+
+/// Writes a tree's objects the remote doesn't have, children first.
+/// Returns how many it wrote.
+fn write_tree(
+    repo: &Repo,
+    writer: &mut PackWriter<File>,
+    root: &ObjectId,
+    sent: &mut HashSet<ObjectId>,
+) -> Result<usize> {
+    let io = |err: io::Error| Error::Sync(format!("writing the push pack: {err}"));
+    let mut written = 0;
+    let mut stack: Vec<(ObjectId, bool)> = vec![(*root, false)];
+    while let Some((id, expanded)) = stack.pop() {
+        if sent.contains(&id) {
+            continue;
+        }
+        let tree: Tree = repo.store().read(&id)?;
+        if expanded {
+            writer
+                .object(ObjectKind::Tree, &tree.encode())
+                .map_err(io)?;
+            sent.insert(id);
+            written += 1;
+            continue;
+        }
+        stack.push((id, true));
+        for entry in tree.entries() {
+            if entry.kind == EntryKind::Tree {
+                stack.push((entry.id, false));
+            } else if sent.insert(entry.id) {
+                writer
+                    .object(ObjectKind::Blob, &repo.store().read_blob(&entry.id)?)
+                    .map_err(io)?;
+                written += 1;
+            }
+        }
+    }
+    Ok(written)
+}
+
+/// The events of `change`'s timeline from `start` on, redacted for upload:
+/// every finding replaced, except ones a reviewer unredacted, and no
+/// findings left. Redaction and unredaction events point within the
+/// segment; ones pointing at events uploaded earlier are left out and
+/// returned as the third value, since the host needs its own redaction for
+/// those. Also returns the timeline's length.
+fn segment(repo: &Repo, change: &ChangeId, start: u64) -> Result<(Vec<Event>, u64, Vec<u64>)> {
+    let events = timeline::events(repo, change)?;
+    let total = events.len() as u64;
+    if start >= total {
+        return Ok((Vec::new(), total, Vec::new()));
+    }
+    let marks = redaction::marks(repo, change, &events)?;
+    let target_of = |event: &Event| match event.kind {
+        EventKind::Redaction { event, .. } | EventKind::Unredaction { event, .. } => Some(event),
+        _ => None,
+    };
+    // Markers aimed at events uploaded earlier stay behind; every other
+    // event from `start` on goes, at a new position.
+    let mut late = Vec::new();
+    let mut positions = BTreeMap::new();
+    for (index, event) in events.iter().enumerate().skip(start as usize) {
+        match target_of(event) {
+            Some(target) if target < start => {
+                if matches!(event.kind, EventKind::Redaction { .. }) {
+                    late.push(target);
+                }
+            }
+            _ => {
+                positions.insert(index as u64, positions.len() as u64);
+            }
+        }
+    }
+    let mut segment = Vec::new();
+    for &index in positions.keys() {
+        let event = &events[index as usize];
+        let unredacted: Vec<(String, String)> = marks
+            .unredacted
+            .get(&index)
+            .into_iter()
+            .flatten()
+            .map(|(rule, hash, _)| (rule.clone(), hash.clone()))
+            .collect();
+        let (mut shown, _) = timeline::redact(repo.scanner(), event, &unredacted);
+        if let EventKind::Redaction { event: target, .. }
+        | EventKind::Unredaction { event: target, .. } = &mut shown.kind
+        {
+            match positions.get(target) {
+                Some(position) => *target = *position,
+                // It points at another marker or outside the timeline.
+                None => continue,
+            }
+        }
+        segment.push(shown);
+    }
+    Ok((segment, total, late))
+}
+
+/// Deletes the local timelines of `changes` that are fully uploaded to
+/// `remote` and reviewed: the host keeps them now. Returns how many.
+fn drop_reviewed_timelines(repo: &Repo, remote: &str, changes: &[ChangeId]) -> Result<usize> {
+    let mut state = load_state(repo, remote)?;
+    let commits = crate::revision::visible_commits(repo)?;
+    let mut dropped = 0;
+    for change in changes {
+        let letters = change.to_letters();
+        let total = timeline::events(repo, change)?.len() as u64;
+        if total == 0 || state.uploaded.get(&letters) != Some(&total) {
+            continue;
+        }
+        let reviewed = commits
+            .iter()
+            .filter(|(_, commit)| commit.change_id == *change)
+            .any(|(_, commit)| {
+                review::reviews(repo, commit).is_ok_and(|reviews| !reviews.is_empty())
+            });
+        if reviewed && timeline::forget(repo, change)? {
+            state.uploaded.remove(&letters);
+            dropped += 1;
+        }
+    }
+    save_state(repo, remote, &state)?;
+    Ok(dropped)
+}

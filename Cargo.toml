@@ -25,6 +25,7 @@ jiff = "1.1.1"
 proptest = "1.12.0"
 rayon = "1.12.0"
 regex = "1.13.2"
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 rustix = { version = "1.1.6", features = ["fs", "system"] }
 similar = "3.3.0"
 ssh-key = { version = "0.7.0", default-features = false, features = ["alloc", "ed25519", "p256"] }
@@ -33,6 +34,8 @@ serde_json = "1.0.157"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 toml = "1.2.3"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+url = "2.5.9"
 zstd = "0.14.5"
 
 [workspace.lints.rust]

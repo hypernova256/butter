@@ -23,6 +23,7 @@ similar.workspace = true
 ssh-key.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+url.workspace = true
 
 [features]
 # A software stand-in for a security key, for tests.

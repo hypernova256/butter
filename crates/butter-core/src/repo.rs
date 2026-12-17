@@ -609,6 +609,16 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
         .map_err(io_error(format!("creating {}", dir.display())))
 }
 
+/// Creates a directory, and any missing parents, only its owner can enter.
+pub(crate) fn create_private_dir_all(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(io_error(format!("creating {}", dir.display())))
+}
+
 /// Removes group and other access from a directory, if it has any.
 pub(crate) fn make_private(dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;

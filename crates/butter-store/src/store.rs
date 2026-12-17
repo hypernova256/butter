@@ -138,6 +138,14 @@ impl Store {
         self.staged.lock().unwrap_or_else(|err| err.into_inner())
     }
 
+    /// Drops every object staged since the last flush, such as ones from a
+    /// pack that turned out to be invalid, so they're never stored.
+    pub fn discard_staged(&self) {
+        for (_, tmp) in self.staged().drain() {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+
     /// This process's staging directory, created on first use.
     fn staging_dir(&self) -> Result<PathBuf> {
         let mut staging = self.staging.lock().unwrap_or_else(|err| err.into_inner());

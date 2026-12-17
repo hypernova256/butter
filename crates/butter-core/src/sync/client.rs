@@ -1,0 +1,361 @@
+//! The protocol's endpoints, as `docs/protocol.md` describes them.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+
+use butter_store::ObjectId;
+use butter_store::object::is_valid_bookmark_name;
+use serde::de::{DeserializeOwned, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+use ssh_key::{HashAlg, PublicKey};
+
+use super::auth::Statement;
+use super::remote::BaseUrl;
+use super::transport::{Body, Request, Response, Transport};
+use crate::error::{Error, Result};
+
+/// The most read from any JSON response.
+const MAX_JSON_BYTES: u64 = 64 << 20;
+
+/// The most bookmarks accepted from a host.
+pub const MAX_BOOKMARKS: usize = 100_000;
+
+/// Talks to one repository on a host.
+pub struct Client<'a> {
+    transport: &'a dyn Transport,
+    pub base: BaseUrl,
+    token: Option<String>,
+}
+
+/// A host's limits for pushes, from `info`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Limits {
+    pub max_object_bytes: u64,
+    pub max_push_bytes: u64,
+    pub max_pack_objects: u64,
+    pub max_timeline_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct Info {
+    protocol: u64,
+    limits: Limits,
+}
+
+#[derive(Deserialize)]
+struct Bookmarks {
+    bookmarks: StrictMap,
+}
+
+/// A JSON object of strings, refusing duplicate keys.
+struct StrictMap(BTreeMap<String, String>);
+
+impl<'de> Deserialize<'de> for StrictMap {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct StrictVisitor;
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = StrictMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object of strings")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<StrictMap, A::Error> {
+                let mut entries = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry::<String, String>()? {
+                    if entries.len() >= MAX_BOOKMARKS {
+                        return Err(serde::de::Error::custom("too many entries"));
+                    }
+                    if entries.insert(key.clone(), value).is_some() {
+                        return Err(serde::de::Error::custom(format!("duplicate key {key:?}")));
+                    }
+                }
+                Ok(StrictMap(entries))
+            }
+        }
+        deserializer.deserialize_map(StrictVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct Challenge {
+    challenge: String,
+}
+
+#[derive(Deserialize)]
+struct Session {
+    token: String,
+}
+
+/// Parses a bookmarks map from a host, checking every name and ID.
+fn parse_bookmarks(map: StrictMap) -> Result<BTreeMap<String, ObjectId>> {
+    let mut bookmarks = BTreeMap::new();
+    for (name, id) in map.0 {
+        if !is_valid_bookmark_name(&name) {
+            return Err(Error::Sync(format!(
+                "the host sent an invalid bookmark name {name:?}"
+            )));
+        }
+        bookmarks.insert(name, parse_commit_id(&id)?);
+    }
+    Ok(bookmarks)
+}
+
+/// A commit ID from a host: 64 lowercase hex digits, not all zeros.
+pub fn parse_commit_id(text: &str) -> Result<ObjectId> {
+    let lowercase = text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    match ObjectId::from_hex(text) {
+        Some(id) if lowercase && text.len() == 64 && id != ObjectId::ROOT => Ok(id),
+        _ => Err(Error::Sync(format!(
+            "the host sent an invalid commit ID {text:?}"
+        ))),
+    }
+}
+
+impl<'a> Client<'a> {
+    pub fn new(transport: &'a dyn Transport, base: BaseUrl) -> Self {
+        Client {
+            transport,
+            base,
+            token: None,
+        }
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.token.is_some()
+    }
+
+    fn send(
+        &self,
+        method: &'static str,
+        path: &str,
+        content_type: &str,
+        body: Body,
+    ) -> Result<Response> {
+        let mut headers = vec![(
+            "Accept",
+            "application/json, application/x-butter-pack".to_owned(),
+        )];
+        if !matches!(body, Body::Empty) {
+            headers.push(("Content-Type", content_type.to_owned()));
+        }
+        if let Some(token) = &self.token {
+            headers.push(("Authorization", format!("Butter-Session {token}")));
+        }
+        let response = self
+            .transport
+            .send(Request {
+                method,
+                url: self.base.endpoint(path),
+                headers,
+                body,
+            })
+            .map_err(|err| Error::Sync(format!("can't reach {}: {err}", self.base.url)))?;
+        if response.encoded {
+            return Err(Error::Sync(
+                "the host compressed its response, which the protocol forbids".to_owned(),
+            ));
+        }
+        if (300..400).contains(&response.status) {
+            return Err(Error::Sync(format!(
+                "the host redirected the request (HTTP {}); butter never follows redirects, so check the remote's URL",
+                response.status
+            )));
+        }
+        if response.status >= 400 {
+            return Err(host_error(response));
+        }
+        Ok(response)
+    }
+
+    fn json<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<T> {
+        let body = match body {
+            Some(value) => Body::Bytes(value.to_string().into_bytes()),
+            None => Body::Empty,
+        };
+        let response = self.send(method, path, "application/json", body)?;
+        if response.content_type != "application/json" {
+            return Err(Error::Sync(format!(
+                "the host answered {path} with {:?}, not JSON",
+                response.content_type
+            )));
+        }
+        let bytes = read_limited(response.body, MAX_JSON_BYTES)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|err| Error::Sync(format!("the host's answer to {path} isn't valid: {err}")))
+    }
+
+    /// The host's limits. Fails if it speaks another protocol version.
+    pub fn info(&self) -> Result<Limits> {
+        let info: Info = self.json("GET", "/butter/v1/info", None)?;
+        if info.protocol != 1 {
+            return Err(Error::Sync(format!(
+                "the host speaks protocol version {}; this butter speaks version 1",
+                info.protocol
+            )));
+        }
+        Ok(info.limits)
+    }
+
+    /// Every bookmark on the host.
+    pub fn bookmarks(&self) -> Result<BTreeMap<String, ObjectId>> {
+        let response: Bookmarks = self.json("GET", "/butter/v1/bookmarks", None)?;
+        parse_bookmarks(response.bookmarks)
+    }
+
+    /// Signs in with `key`, an OpenSSH public key line. `sign` makes an SSH
+    /// signature over a statement in the `butter-host-auth` namespace.
+    pub fn sign_in(&mut self, key: &str, sign: &dyn Fn(&str) -> Result<String>) -> Result<()> {
+        let public = PublicKey::from_openssh(key.trim()).map_err(|err| {
+            Error::Sync(format!("the sign-in key isn't an SSH public key: {err}"))
+        })?;
+        let key_line = {
+            let mut public = public.clone();
+            public.set_comment("");
+            public
+                .to_openssh()
+                .map_err(|err| Error::Sync(err.to_string()))?
+                .trim()
+                .to_owned()
+        };
+        self.token = None;
+        let challenge: Challenge = self.json(
+            "POST",
+            "/butter/v1/auth/challenge",
+            Some(json!({"key": key_line})),
+        )?;
+        let valid = challenge.challenge.len() == 43
+            && challenge
+                .challenge
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !valid {
+            return Err(Error::Sync(
+                "the host sent a malformed challenge".to_owned(),
+            ));
+        }
+        let statement = Statement {
+            origin: self.base.origin.clone(),
+            repository: self.base.path.clone(),
+            challenge: challenge.challenge,
+            key: public.fingerprint(HashAlg::Sha256).to_string(),
+            time: crate::repo::now().millis,
+        }
+        .encode();
+        let signature = sign(&statement)?;
+        let session: Session = self.json(
+            "POST",
+            "/butter/v1/auth/session",
+            Some(json!({"key": key_line, "statement": statement, "signature": signature})),
+        )?;
+        self.token = Some(session.token);
+        Ok(())
+    }
+
+    /// Fetches a pack holding `wants`, for the caller to check and store.
+    pub fn fetch(
+        &self,
+        wants: &[ObjectId],
+        haves: &[ObjectId],
+        reviews_for: &[String],
+    ) -> Result<Box<dyn Read + Send>> {
+        let body = json!({
+            "wants": wants.iter().map(ObjectId::to_hex).collect::<Vec<_>>(),
+            "haves": haves.iter().map(ObjectId::to_hex).collect::<Vec<_>>(),
+            "reviews_for": reviews_for,
+        });
+        let response = self.send(
+            "POST",
+            "/butter/v1/fetch",
+            "application/json",
+            Body::Bytes(body.to_string().into_bytes()),
+        )?;
+        if response.content_type != "application/x-butter-pack" {
+            return Err(Error::Sync(format!(
+                "the host answered a fetch with {:?}, not a pack",
+                response.content_type
+            )));
+        }
+        Ok(response.body)
+    }
+
+    /// Pushes bookmark updates with `pack`. `header` is the push header's
+    /// JSON. Returns the host's bookmarks after the push.
+    pub fn push(
+        &self,
+        header: &Value,
+        pack: Box<dyn Read + Send>,
+    ) -> Result<BTreeMap<String, ObjectId>> {
+        let header = header.to_string().into_bytes();
+        let mut body = (header.len() as u32).to_be_bytes().to_vec();
+        body.extend(header);
+        let body = std::io::Cursor::new(body).chain(pack);
+        let response = self.send(
+            "POST",
+            "/butter/v1/push",
+            "application/x-butter-push",
+            Body::Reader(Box::new(body)),
+        )?;
+        if response.content_type != "application/json" {
+            return Err(Error::Sync(
+                "the host's answer to a push isn't JSON".to_owned(),
+            ));
+        }
+        let bytes = read_limited(response.body, MAX_JSON_BYTES)?;
+        let result: Bookmarks = serde_json::from_slice(&bytes).map_err(|err| {
+            Error::Sync(format!("the host's answer to a push isn't valid: {err}"))
+        })?;
+        parse_bookmarks(result.bookmarks)
+    }
+}
+
+fn read_limited(body: Box<dyn Read + Send>, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    body.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| Error::Sync(format!("reading the host's answer: {err}")))?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::Sync("the host's answer is too large".to_owned()));
+    }
+    Ok(bytes)
+}
+
+/// The error a host reported.
+fn host_error(response: Response) -> Error {
+    let status = response.status;
+    let parsed = read_limited(response.body, 1 << 20)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let error = parsed.as_ref().and_then(|value| value.get("error"));
+    let field = |name: &str| {
+        error
+            .and_then(|error| error.get(name))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let missing = error
+        .and_then(|error| error.get("missing"))
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .take(100)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Error::Host {
+        status,
+        code: field("code"),
+        message: field("message"),
+        missing,
+    }
+}

@@ -419,6 +419,22 @@ pub fn rewrite(
     Ok(())
 }
 
+/// Deletes a change's timeline, and any old copies of it, such as once a
+/// host keeps it. Returns whether there was one.
+pub fn forget(repo: &Repo, change: &ChangeId) -> Result<bool> {
+    let path = journal_path(repo, change);
+    if !path.exists() {
+        return Ok(false);
+    }
+    // Locked, so an append in progress finishes first; appends that wait
+    // see the file is gone and start a new journal.
+    let (file, _) = open_locked(&path).map_err(io_error(format!("locking {}", path.display())))?;
+    fs::remove_file(&path).map_err(io_error(format!("removing {}", path.display())))?;
+    drop(file);
+    remove_copies(repo, change)?;
+    Ok(true)
+}
+
 /// Deletes the copies of a change's journal that hold old text: damaged
 /// journals kept for recovery, and temporary files left by a crash. Returns
 /// how many there were.

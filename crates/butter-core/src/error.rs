@@ -54,6 +54,16 @@ pub enum Error {
     UnknownWorkspace(String),
     #[error("{0}")]
     Review(String),
+    #[error("{0}")]
+    Sync(String),
+    #[error("{}", host_message(*.status, .code, .message))]
+    Host {
+        status: u16,
+        code: String,
+        message: String,
+        /// For `missing_objects`, the IDs the host listed.
+        missing: Vec<String>,
+    },
     #[error(
         "{0:?} isn't a valid bookmark name; use letters, digits, `.`, `_`, `-`, and `/`, \
          with no part starting with `.` or `-` or ending with `.` or `.lock`"
@@ -93,4 +103,20 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub(crate) fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> Error {
     let context = context.into();
     move |source| Error::Io { context, source }
+}
+
+/// How a host's error reads: its message, escaped, with its code.
+fn host_message(status: u16, code: &str, message: &str) -> String {
+    let message: String = message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(500)
+        .collect();
+    match (code.is_empty(), message.is_empty()) {
+        (true, _) => format!(
+            "the host answered HTTP {status} without a butter error; is the URL a butter repository?"
+        ),
+        (false, true) => format!("the host refused: {code}"),
+        _ => format!("the host refused ({code}): {message}"),
+    }
 }
