@@ -142,7 +142,19 @@ impl Store {
         std::mem::take(&mut *reused)
     }
 
-    fn note_reused(&self, kind: ObjectKind, id: ObjectId) {
+    /// Puts back blobs [`Store::take_reused_blobs`] returned, when the
+    /// operation that took them wasn't recorded.
+    pub fn restore_reused_blobs(&self, blobs: Vec<ObjectId>) {
+        let mut reused = self
+            .reused_blobs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        reused.extend(blobs);
+    }
+
+    /// Notes that something about to be recorded refers to `id`, already
+    /// stored, so the operation checks a removal didn't delete it.
+    pub fn note_reused(&self, kind: ObjectKind, id: ObjectId) {
         if kind == ObjectKind::Blob {
             let mut reused = self
                 .reused_blobs
@@ -152,9 +164,22 @@ impl Store {
         }
     }
 
-    /// Deletes a stored object for good, durably. Nothing visible may refer
-    /// to it; the caller checks. Does nothing if it's already gone.
-    pub fn remove(&self, id: &ObjectId) -> Result<()> {
+    /// Deletes a stored blob for good, durably. Nothing visible may refer
+    /// to it; the caller checks. Fails if it isn't a blob, and does nothing
+    /// if it's already gone.
+    pub fn remove_blob(&self, id: &ObjectId) -> Result<()> {
+        match self.kind(id) {
+            Ok(ObjectKind::Blob) => {}
+            Ok(kind) => {
+                return Err(StoreError::WrongKind {
+                    id: *id,
+                    expected: ObjectKind::Blob.name(),
+                    actual: kind.name(),
+                });
+            }
+            Err(StoreError::NotFound(_)) => return Ok(()),
+            Err(err) => return Err(err),
+        }
         let path = self.object_path(id);
         match fs::remove_file(&path) {
             Ok(()) => {}
@@ -333,6 +358,7 @@ impl Store {
             return Ok(id);
         }
         if self.object_path(&id).exists() && self.check(&id).is_ok_and(|found| found == kind) {
+            self.note_reused(kind, id);
             return Ok(id);
         }
         self.stage(id, kind, body)
@@ -472,7 +498,29 @@ impl Store {
         self.read_raw(id, ObjectKind::Blob)
     }
 
+    /// Reads a blob of at most `max` bytes, or returns `None` if it's
+    /// larger, without decompressing more than that.
+    pub fn read_blob_at_most(&self, id: &ObjectId, max: u64) -> Result<Option<Vec<u8>>> {
+        self.read_limited(id, ObjectKind::Blob, max.min(MAX_BLOB_SIZE))
+    }
+
     fn read_raw(&self, id: &ObjectId, expected: ObjectKind) -> Result<Vec<u8>> {
+        let max = max_size(expected);
+        self.read_limited(id, expected, max)?
+            .ok_or_else(|| StoreError::Corrupt {
+                id: *id,
+                reason: format!("larger than the {max}-byte limit for a {}", expected.name()),
+            })
+    }
+
+    /// Reads an object whose body is at most `max` bytes, or returns `None`
+    /// if it's larger.
+    fn read_limited(
+        &self,
+        id: &ObjectId,
+        expected: ObjectKind,
+        max: u64,
+    ) -> Result<Option<Vec<u8>>> {
         let path = self
             .staged()
             .get(id)
@@ -488,17 +536,13 @@ impl Store {
 
         let corrupt = |reason: String| StoreError::Corrupt { id: *id, reason };
         // The kind byte comes before the body.
-        let limit = max_size(expected) + 1;
+        let limit = max + 1;
         let mut data = Vec::new();
         zstd::Decoder::new(compressed.as_slice())
             .and_then(|decoder| decoder.take(limit + 1).read_to_end(&mut data))
             .map_err(|err| corrupt(format!("can't decompress: {err}")))?;
         if data.len() as u64 > limit {
-            return Err(corrupt(format!(
-                "larger than the {}-byte limit for a {}",
-                max_size(expected),
-                expected.name()
-            )));
+            return Ok(None);
         }
 
         let (&tag, body) = data
@@ -517,7 +561,7 @@ impl Store {
             });
         }
         data.remove(0);
-        Ok(data)
+        Ok(Some(data))
     }
 
     /// Makes every object written since the last flush durable and moves it

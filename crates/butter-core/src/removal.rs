@@ -7,8 +7,8 @@
 //! record in `.butter/removed/<object ID>` says who removed it.
 //!
 //! The record only explains an absence: an object that's present is always
-//! used. `butter verify` reports a missing file's contents as damage unless
-//! a trusted reviewer's record covers them.
+//! used. `butter verify` reports missing file contents as damage unless a
+//! trusted reviewer's record covers them and no visible commit holds them.
 //!
 //! Only contents no visible commit reaches can be removed. Removing holds
 //! the operation lock while it checks and deletes, and every operation
@@ -17,9 +17,13 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
-use butter_store::{ChangeId, Commit, EntryKind, EventKind, ObjectId, StoreError, Tree};
+use butter_store::object::ObjectKind;
+use butter_store::{
+    ChangeId, Commit, EntryKind, Event, EventKind, ObjectId, Store, StoreError, Tree,
+};
 
 use crate::error::{Error, Result, io_error};
 use crate::redaction::reviewer_name;
@@ -33,9 +37,15 @@ const HEADER: &str = "butter removal v1";
 
 const REMOVED_DIR: &str = "removed";
 
-/// A reviewer's statement removing a file's contents from the store.
+/// The largest file contents scanned for secrets.
+pub const MAX_SCANNED_LEN: u64 = 1 << 20;
+
+/// A reviewer's statement removing a file's contents from one repository's
+/// store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Removal {
+    /// The repository's ID, so a record can't be copied into another.
+    pub repository: String,
     pub object: ObjectId,
     pub reviewer_name: String,
     /// Milliseconds since the Unix epoch.
@@ -45,7 +55,8 @@ pub struct Removal {
 impl Removal {
     pub fn encode(&self) -> String {
         format!(
-            "{HEADER}\nobject {}\nreviewer {}\ntime {}\n",
+            "{HEADER}\nrepository {}\nobject {}\nreviewer {}\ntime {}\n",
+            self.repository,
             self.object.to_hex(),
             self.reviewer_name,
             self.time
@@ -59,10 +70,14 @@ impl Removal {
         }
         let mut field = |key: &str| lines.next()?.strip_prefix(key)?.strip_prefix(' ');
         let removal = Removal {
+            repository: field("repository")?.to_owned(),
             object: ObjectId::from_hex(field("object")?)?,
             reviewer_name: field("reviewer")?.to_owned(),
             time: field("time")?.parse().ok()?,
         };
+        if lines.next().is_some() {
+            return None;
+        }
         (removal.encode() == text).then_some(removal)
     }
 }
@@ -74,36 +89,47 @@ pub struct Removed {
     pub time: i64,
 }
 
-fn removed_dir(repo: &Repo) -> PathBuf {
-    repo.repo_dir().join(REMOVED_DIR)
+fn removed_dir(repo_dir: &Path) -> PathBuf {
+    repo_dir.join(REMOVED_DIR)
 }
 
-fn record_path(repo: &Repo, id: &ObjectId) -> PathBuf {
-    removed_dir(repo).join(id.to_hex())
+fn record_path(repo_dir: &Path, id: &ObjectId) -> PathBuf {
+    removed_dir(repo_dir).join(id.to_hex())
 }
 
 /// The objects with a removal record, valid or not.
-fn recorded(repo: &Repo) -> HashSet<ObjectId> {
-    let Ok(entries) = fs::read_dir(removed_dir(repo)) else {
-        return HashSet::new();
+fn recorded(repo_dir: &Path) -> Result<HashSet<ObjectId>> {
+    let dir = removed_dir(repo_dir);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(err) => return Err(io_error(format!("reading {}", dir.display()))(err)),
     };
-    entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| ObjectId::from_hex(entry.file_name().to_str()?))
-        .collect()
+    let mut ids = HashSet::new();
+    for entry in entries {
+        let entry = entry.map_err(io_error(format!("reading {}", dir.display())))?;
+        if let Some(id) = entry.file_name().to_str().and_then(ObjectId::from_hex) {
+            ids.insert(id);
+        }
+    }
+    Ok(ids)
 }
 
-/// The removal of `id`, if a trusted reviewer signed one.
+/// The removal of `id`, if a trusted reviewer signed one for this
+/// repository.
 pub fn removed(repo: &Repo, id: &ObjectId) -> Result<Option<Removed>> {
-    let Some(file) = read_signed_file(&record_path(repo, id)) else {
+    let Some(file) = read_signed_file(&record_path(repo.repo_dir(), id)) else {
         return Ok(None);
     };
     let Some((text, signature)) = split_signed(&file) else {
         return Ok(None);
     };
-    let Some(removal) = Removal::decode(text).filter(|removal| removal.object == *id) else {
+    let Some(removal) = Removal::decode(text) else {
         return Ok(None);
     };
+    if removal.object != *id || removal.repository != repo.repo_id()? {
+        return Ok(None);
+    }
     let (reviewers, _) = trusted_reviewers(repo)?;
     let verified = verify_signature(NAMESPACE, text, signature, &reviewers).is_ok();
     Ok(verified.then_some(Removed {
@@ -134,10 +160,7 @@ pub(crate) fn check_reused(repo: &Repo, reused: &[ObjectId]) -> Result<()> {
     if reused.is_empty() {
         return Ok(());
     }
-    let recorded = recorded(repo);
-    if recorded.is_empty() {
-        return Ok(());
-    }
+    let recorded = recorded(repo.repo_dir())?;
     let lost = reused
         .iter()
         .any(|id| recorded.contains(id) && !repo.store().contains(id));
@@ -147,25 +170,28 @@ pub(crate) fn check_reused(repo: &Repo, reused: &[ObjectId]) -> Result<()> {
     Ok(())
 }
 
-/// Fails if checking out `tree` would need contents a reviewer removed, so
-/// an operation never moves a workspace to files it can't write.
-pub(crate) fn check_tree(repo: &Repo, tree: &ObjectId) -> Result<()> {
-    let recorded = recorded(repo);
+/// Fails if checking out any of `trees` would need contents that were
+/// removed, so an operation never moves a workspace to files it can't
+/// write. Call it under the operation lock, so no removal comes between the
+/// check and the operation; the error is [`explain`]ed after.
+pub(crate) fn check_trees(repo_dir: &Path, trees: &[ObjectId]) -> Result<()> {
+    let recorded = recorded(repo_dir)?;
     if recorded.is_empty() {
         return Ok(());
     }
+    let store = Store::open(&repo_dir.join("store"));
     let mut seen = HashSet::new();
-    let mut pending = vec![*tree];
+    let mut pending = trees.to_vec();
     while let Some(tree_id) = pending.pop() {
         if !seen.insert(tree_id) {
             continue;
         }
-        let tree: Tree = repo.store().read(&tree_id)?;
+        let tree: Tree = store.read(&tree_id)?;
         for entry in tree.entries() {
             if entry.kind == EntryKind::Tree {
                 pending.push(entry.id);
-            } else if recorded.contains(&entry.id) && !repo.store().contains(&entry.id) {
-                return Err(explain(repo, StoreError::NotFound(entry.id).into()));
+            } else if recorded.contains(&entry.id) && !store.contains(&entry.id) {
+                return Err(StoreError::NotFound(entry.id).into());
             }
         }
     }
@@ -174,7 +200,7 @@ pub(crate) fn check_tree(repo: &Repo, tree: &ObjectId) -> Result<()> {
 
 /// Whether a commit the current view shows, or one of its ancestors,
 /// has `id` in its files.
-fn visible(repo: &Repo, id: &ObjectId) -> Result<bool> {
+pub(crate) fn visible(repo: &Repo, id: &ObjectId) -> Result<bool> {
     let view = repo.view();
     let mut pending_commits: Vec<ObjectId> = view
         .heads
@@ -215,18 +241,27 @@ fn visible(repo: &Repo, id: &ObjectId) -> Result<bool> {
     Ok(false)
 }
 
-/// What removing a file's contents would remove, for a reviewer to sign.
+/// What removing a file's contents would remove, for a reviewer to check
+/// and sign.
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub removal: Removal,
     /// The file's path in the event's trees.
     pub path: Vec<u8>,
+    /// The contents' size in bytes, if they're at most
+    /// [`MAX_SCANNED_LEN`].
+    pub size: Option<u64>,
+    /// The scanner rules that match the contents, if they were scanned.
+    pub rules: Vec<String>,
     /// The edit events in the change's timeline whose trees hold these
-    /// contents, by position.
+    /// contents at the path, by position.
     pub events: Vec<u64>,
     /// Tool calls near those events, by position, which may hold the same
     /// text, such as a call that wrote the file.
     pub tool_calls: Vec<u64>,
+    /// The operation the visibility check saw, so removing can skip it if
+    /// nothing has happened since.
+    checked_at: ObjectId,
 }
 
 /// A removal, by you, now, of the contents `path` had in edit event `index`
@@ -248,16 +283,25 @@ pub fn plan(repo: &Repo, change: &ChangeId, index: u64, path: &[u8]) -> Result<P
             .ok_or_else(|| Error::Review(format!("event #{index} has no file {shown}")))?,
     };
     let object = entry.id;
-    if !repo.store().contains(&object) {
-        return Err(match removed(repo, &object)? {
-            Some(removed) => Error::Review(format!(
-                "{shown} in event #{index} was already removed by {}",
-                removed.reviewer
-            )),
-            None => Error::Review(format!(
-                "{shown} in event #{index} is already missing from the store"
-            )),
-        });
+    match repo.store().kind(&object) {
+        Ok(ObjectKind::Blob) => {}
+        Ok(_) => {
+            return Err(Error::Review(format!(
+                "{shown} in event #{index} doesn't name file contents; the timeline may be damaged"
+            )));
+        }
+        Err(StoreError::NotFound(_)) => {
+            return Err(match removed(repo, &object)? {
+                Some(removed) => Error::Review(format!(
+                    "{shown} in event #{index} was already removed by {}",
+                    removed.reviewer
+                )),
+                None => Error::Review(format!(
+                    "{shown} in event #{index} is already missing from the store"
+                )),
+            });
+        }
+        Err(err) => return Err(err.into()),
     }
     if visible(repo, &object)? {
         return Err(Error::Review(format!(
@@ -265,6 +309,11 @@ pub fn plan(repo: &Repo, change: &ChangeId, index: u64, path: &[u8]) -> Result<P
              only contents just the timeline refers to can be"
         )));
     }
+    let contents = repo.store().read_blob_at_most(&object, MAX_SCANNED_LEN)?;
+    let size = contents.as_ref().map(|contents| contents.len() as u64);
+    let rules = contents
+        .map(|contents| rules_matching(repo, &contents))
+        .unwrap_or_default();
 
     let mut holding = Vec::new();
     for (position, event) in events.iter().enumerate() {
@@ -290,13 +339,17 @@ pub fn plan(repo: &Repo, change: &ChangeId, index: u64, path: &[u8]) -> Result<P
 
     Ok(Plan {
         removal: Removal {
+            repository: repo.repo_id()?,
             object,
             reviewer_name: reviewer_name(repo)?,
             time: repo.signature().timestamp.millis,
         },
         path: path.to_vec(),
+        size,
+        rules,
         events: holding,
         tool_calls,
+        checked_at: repo.op_id(),
     })
 }
 
@@ -305,39 +358,63 @@ fn tree_holds(repo: &Repo, tree: &ObjectId, path: &[u8], object: &ObjectId) -> R
     Ok(entry.is_some_and(|entry| entry.id == *object))
 }
 
-/// Checks the signature over `removal`, records it, and deletes the
+fn rules_matching(repo: &Repo, contents: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(contents);
+    let mut rules: Vec<String> = repo
+        .scanner()
+        .scan(&text)
+        .into_iter()
+        .map(|finding| finding.rule)
+        .collect();
+    rules.sort();
+    rules.dedup();
+    rules
+}
+
+/// Checks the signature over `plan`'s removal, records it, and deletes the
 /// contents, unless a visible commit has come to hold them. Returns the
 /// reviewer's name.
-pub fn remove(repo: &mut Repo, removal: &Removal, signature: &str) -> Result<String> {
+pub fn remove(repo: &mut Repo, plan: &Plan, signature: &str) -> Result<String> {
+    let removal = &plan.removal;
     let text = removal.encode();
+    if removal.repository != repo.repo_id()? {
+        return Err(Error::Review(
+            "the removal is for another repository".to_owned(),
+        ));
+    }
     let (reviewers, _) = trusted_reviewers(repo)?;
     let reviewer = verify_signature(NAMESPACE, &text, signature, &reviewers)
         .map_err(|why| Error::Review(format!("the signature {why}")))?;
 
     // Held while checking and deleting: an operation that makes the
     // contents visible either comes first, and the check sees it, or comes
-    // after, and sees the record.
+    // after, and sees the record. The check is the plan's, unless an
+    // operation happened since.
     let _lock = repo.lock_operations()?;
     repo.reload()?;
-    let dir = removed_dir(repo);
-    crate::repo::create_private_dir_all(&dir)?;
-    let path = record_path(repo, &removal.object);
-    let context = || format!("writing {}", path.display());
-    let file = format!("{text}{}\n", signature.trim_end());
-    butter_store::durable::write_atomic(&path, file.as_bytes()).map_err(io_error(context()))?;
-    butter_store::durable::sync_dir(&dir).map_err(io_error(context()))?;
-    if visible(repo, &removal.object)? {
-        let _ = fs::remove_file(&path);
+    if repo.op_id() != plan.checked_at && visible(repo, &removal.object)? {
         return Err(Error::Review(
             "a visible commit now holds these contents, so they can't be removed".to_owned(),
         ));
     }
-    repo.store().remove(&removal.object)?;
+    match repo.store().kind(&removal.object)? {
+        ObjectKind::Blob => {}
+        _ => return Err(Error::Review("that isn't file contents".to_owned())),
+    }
+
+    let dir = removed_dir(repo.repo_dir());
+    let context = || format!("writing {}", dir.display());
+    if !dir.exists() {
+        crate::repo::create_private_dir_all(&dir)?;
+        butter_store::durable::sync_dir(repo.repo_dir()).map_err(io_error(context()))?;
+    }
+    let path = record_path(repo.repo_dir(), &removal.object);
+    let file = format!("{text}{}\n", signature.trim_end());
+    butter_store::durable::write_atomic(&path, file.as_bytes()).map_err(io_error(context()))?;
+    butter_store::durable::sync_dir(&dir).map_err(io_error(context()))?;
+    repo.store().remove_blob(&removal.object)?;
     Ok(reviewer.name)
 }
-
-/// The largest file contents scanned for secrets.
-const MAX_SCANNED_LEN: usize = 1 << 20;
 
 /// File contents an edit event left that the change's commit doesn't have,
 /// in which the scanner found what may be a secret.
@@ -355,57 +432,48 @@ pub struct Leftover {
 #[derive(Debug, Default)]
 pub struct Scan {
     pub leftovers: Vec<Leftover>,
-    /// How many leftover files were too large to scan.
-    pub too_large: usize,
+    /// How many leftover files were too large to scan, or couldn't be read.
+    pub unscanned: usize,
 }
 
-/// Scans the files the edits in `events`, a change's timeline, from
-/// position `first` on, added or changed that `tree`, the change's files
-/// now, doesn't have at the same path. Only the timeline refers to those,
-/// and they're never pushed or reviewed with the commit, so a secret in one
-/// would go unseen.
-pub fn scan_leftovers(
-    repo: &Repo,
-    events: &[butter_store::Event],
-    first: usize,
-    tree: &ObjectId,
-) -> Result<Scan> {
+/// Scans the files the edits in `events`, a change's timeline, added or
+/// changed that `tree`, the change's files now, doesn't have anywhere. Only
+/// the timeline refers to those, and they're never pushed or reviewed with
+/// the commit, so a secret in one would go unseen.
+pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<Scan> {
     let mut scan = Scan::default();
     let mut seen = HashSet::new();
-    for (position, event) in events.iter().enumerate().skip(first) {
+    let mut kept: Option<HashSet<ObjectId>> = None;
+    for (position, event) in events.iter().enumerate() {
         let EventKind::Edit { before, after } = &event.kind else {
             continue;
         };
-        for change in crate::diff::diff_trees(repo.store(), before, after)? {
+        let Ok(changes) = crate::diff::diff_trees(repo.store(), before, after) else {
+            scan.unscanned += 1;
+            continue;
+        };
+        for change in changes {
             let Some(entry) = change.after else {
                 continue;
             };
             if !seen.insert(entry.id) || !repo.store().contains(&entry.id) {
                 continue;
             }
-            let kept = crate::tree::lookup(repo.store(), tree, &change.path)?;
-            if kept.is_some_and(|kept| kept.id == entry.id) {
+            if kept.is_none() {
+                let files = crate::tree::flatten(repo.store(), tree)?;
+                kept = Some(files.values().map(|file| file.id).collect());
+            }
+            if kept.as_ref().is_some_and(|kept| kept.contains(&entry.id)) {
                 continue;
             }
-            // Compressed contents are rarely larger than the original.
-            if repo.store().stored_size(&entry.id)? > MAX_SCANNED_LEN as u64 {
-                scan.too_large += 1;
-                continue;
-            }
-            let contents = repo.read_blob(&entry.id)?;
-            if contents.len() > MAX_SCANNED_LEN {
-                scan.too_large += 1;
-                continue;
-            }
-            let text = String::from_utf8_lossy(&contents);
-            let mut rules: Vec<String> = repo
-                .scanner()
-                .scan(&text)
-                .into_iter()
-                .map(|finding| finding.rule)
-                .collect();
-            rules.sort();
-            rules.dedup();
+            let contents = match repo.store().read_blob_at_most(&entry.id, MAX_SCANNED_LEN) {
+                Ok(Some(contents)) => contents,
+                Ok(None) | Err(_) => {
+                    scan.unscanned += 1;
+                    continue;
+                }
+            };
+            let rules = rules_matching(repo, &contents);
             if !rules.is_empty() {
                 scan.leftovers.push(Leftover {
                     event: position as u64,
@@ -423,18 +491,24 @@ pub fn scan_leftovers(
 mod tests {
     use super::*;
 
-    #[test]
-    fn statements_have_one_form() {
-        let removal = Removal {
+    fn removal() -> Removal {
+        Removal {
+            repository: "0123456789abcdef0123456789abcdef".to_owned(),
             object: ObjectId::from_bytes([0xab; 32]),
             reviewer_name: "Essam".to_owned(),
             time: 1_700_000_000_000,
-        };
+        }
+    }
+
+    #[test]
+    fn statements_have_one_form() {
+        let removal = removal();
         let text = removal.encode();
         assert_eq!(
             text,
             format!(
-                "butter removal v1\nobject {}\nreviewer Essam\ntime 1700000000000\n",
+                "butter removal v1\nrepository 0123456789abcdef0123456789abcdef\nobject {}\n\
+                 reviewer Essam\ntime 1700000000000\n",
                 "ab".repeat(32)
             )
         );
@@ -456,18 +530,37 @@ mod tests {
         // write them...
         assert_eq!(repo.store().write_blob(b"secret").unwrap(), blob);
         // ...when a reviewer removes them, before its operation.
-        crate::repo::create_private_dir_all(&removed_dir(&repo)).unwrap();
-        fs::write(record_path(&repo, &blob), "record").unwrap();
-        repo.store().remove(&blob).unwrap();
+        crate::repo::create_private_dir_all(&removed_dir(repo.repo_dir())).unwrap();
+        fs::write(record_path(repo.repo_dir(), &blob), "record").unwrap();
+        repo.store().remove_blob(&blob).unwrap();
 
         let result = repo.transact("snapshot", None, |_| Ok(()));
         assert!(
             matches!(result, Err(Error::RemovedWhileRunning)),
             "{result:?}"
         );
-        // The next try writes them again.
+        // The failed operation keeps checking until the contents are back.
+        let again = repo.transact("snapshot", None, |_| Ok(()));
+        assert!(
+            matches!(again, Err(Error::RemovedWhileRunning)),
+            "{again:?}"
+        );
         repo.store().write_blob(b"secret").unwrap();
+        repo.store().flush().unwrap();
         repo.transact("snapshot", None, |_| Ok(())).unwrap();
         assert!(repo.store().contains(&blob));
+    }
+
+    #[test]
+    fn only_blobs_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let op = repo.op_id();
+        let result = repo.store().remove_blob(&op);
+        assert!(
+            matches!(result, Err(StoreError::WrongKind { .. })),
+            "{result:?}"
+        );
+        assert!(repo.store().contains(&op));
     }
 }

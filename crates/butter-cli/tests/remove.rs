@@ -76,7 +76,7 @@ fn a_reviewer_removes_a_leftover_secret_file() {
     let object = plan.removal.object;
     assert!(object_path(&repo, &object).exists());
     let signature = key.sign_in(removal::NAMESPACE, plan.removal.encode().as_bytes(), true);
-    let reviewer = removal::remove(&mut core, &plan.removal, &signature).unwrap();
+    let reviewer = removal::remove(&mut core, &plan, &signature).unwrap();
     assert_eq!(reviewer, "Test User");
     assert!(!object_path(&repo, &object).exists());
 
@@ -178,11 +178,151 @@ fn remove_file_deletes_nothing_without_a_valid_signature() {
     assert_eq!(
         message,
         format!(
-            "butter removal v1\nobject {}\nreviewer Test User\ntime {}\n",
+            "butter removal v1\nrepository {}\nobject {}\nreviewer Test User\ntime {}\n",
+            core.repo_id().unwrap(),
             object.to_hex(),
             message.rsplit("time ").next().unwrap().trim_end()
         )
     );
     assert!(object_path(&repo, &object).exists());
     assert!(!repo.root.join(".butter/removed").exists());
+}
+
+/// Writes a removal record for `object` signed by `key`, as `remove` would,
+/// without deleting anything.
+fn write_record(
+    repo: &TestRepo,
+    key: &butter_core::review::test_support::SoftwareSecurityKey,
+    object: ObjectId,
+    named: ObjectId,
+) {
+    let core = repo.open();
+    let statement = removal::Removal {
+        repository: core.repo_id().unwrap(),
+        object,
+        reviewer_name: "Test User".to_owned(),
+        time: 1,
+    };
+    let signature = key.sign_in(removal::NAMESPACE, statement.encode().as_bytes(), true);
+    let dir = repo.root.join(".butter/removed");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(named.to_hex()),
+        format!("{}{}\n", statement.encode(), signature.trim_end()),
+    )
+    .unwrap();
+}
+
+fn verify_report(repo: &TestRepo) -> String {
+    let output = repo.command(&["verify"]).output().unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr)
+}
+
+#[test]
+fn a_signed_record_never_excuses_contents_a_visible_commit_holds() {
+    let repo = TestRepo::new();
+    let key = repo.add_review_key();
+    repo.write("kept.txt", "committed\n");
+    repo.butter(&["status"]);
+    let core = repo.open();
+    let tree = core
+        .read_commit(&core.working_copy_commit_id().unwrap())
+        .unwrap()
+        .tree;
+    let object = butter_core::tree::lookup(core.store(), &tree, b"kept.txt")
+        .unwrap()
+        .unwrap()
+        .id;
+
+    // A record a reviewer once signed, with the contents deleted behind it.
+    // Checked without a snapshot, which would store the file again.
+    write_record(&repo, &key, object, object);
+    std::fs::remove_file(object_path(&repo, &object)).unwrap();
+    let report = butter_core::verify::verify(&repo.open()).unwrap();
+    let missing = format!("{object} is missing");
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|problem| problem.contains(&missing)),
+        "{:?}",
+        report.problems
+    );
+}
+
+#[test]
+fn records_by_untrusted_keys_or_for_other_contents_dont_count() {
+    let repo = TestRepo::new();
+    let key = repo.add_review_key();
+    let event = made_and_deleted(&repo);
+    let core = repo.open();
+    let object = removal::plan(&core, &change(&core), event, b"secret.env")
+        .unwrap()
+        .removal
+        .object;
+    std::fs::remove_file(object_path(&repo, &object)).unwrap();
+
+    let stranger = butter_core::review::test_support::SoftwareSecurityKey::new(9);
+    for (signer, named) in [(&stranger, object), (&key, ObjectId::from_bytes([7; 32]))] {
+        write_record(&repo, signer, named, object);
+        assert!(
+            repo.butter(&["timeline"])
+                .contains("A secret.env [missing]")
+        );
+        let report = verify_report(&repo);
+        assert!(report.contains(&format!("{object} is missing")), "{report}");
+    }
+}
+
+#[test]
+fn only_file_contents_can_be_removed() {
+    let repo = TestRepo::new();
+    repo.add_review_key();
+    let core = repo.open();
+    // A forged edit whose file names the current operation.
+    let tree = butter_store::Tree::new(vec![butter_store::TreeEntry {
+        name: b"innocent.txt".to_vec(),
+        kind: butter_store::EntryKind::File,
+        id: core.op_id(),
+    }])
+    .unwrap();
+    let tree_id = core.store().write(&tree).unwrap();
+    core.store().flush().unwrap();
+    let edit = butter_core::timeline::edit_event(
+        butter_core::timeline::person(&core),
+        butter_store::Tree::empty_id(),
+        tree_id,
+    );
+    butter_core::timeline::record(&core, &change(&core), &[edit]).unwrap();
+    let event = added(&repo, "innocent.txt");
+
+    let error = removal::plan(&core, &change(&core), event, b"innocent.txt").unwrap_err();
+    assert!(
+        error.to_string().contains("doesn't name file contents"),
+        "{error}"
+    );
+}
+
+#[test]
+fn leftovers_too_large_to_scan_are_counted() {
+    let repo = TestRepo::new();
+    repo.write("big.bin", &"\0".repeat(3 << 20));
+    repo.butter(&["status"]);
+    std::fs::remove_file(repo.root.join("big.bin")).unwrap();
+    repo.butter(&["status"]);
+    let warnings = timeline_warnings(&repo);
+    assert!(
+        warnings.contains("1 files the timeline's edits left were too large"),
+        "{warnings}"
+    );
+}
+
+#[test]
+fn a_renamed_file_isnt_a_leftover() {
+    let repo = TestRepo::new();
+    repo.write("draft.env", &format!("TOKEN={}\n", token()));
+    repo.butter(&["status"]);
+    std::fs::rename(repo.root.join("draft.env"), repo.root.join("final.env")).unwrap();
+    repo.butter(&["status"]);
+    assert!(!timeline_warnings(&repo).contains("left"));
 }

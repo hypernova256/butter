@@ -505,12 +505,28 @@ impl Repo {
         edit: impl FnOnce(&mut View) -> Result<()>,
     ) -> Result<ObjectId> {
         self.check_locked("recording an operation")?;
+        let reused = self.store.take_reused_blobs();
+        let recorded = self.record_operation(&reused, description.into(), revert, edit);
+        if recorded.is_err() {
+            // A later try checks them again.
+            self.store.restore_reused_blobs(reused);
+        }
+        recorded
+    }
+
+    fn record_operation(
+        &mut self,
+        reused: &[ObjectId],
+        description: String,
+        revert: Option<Revert>,
+        edit: impl FnOnce(&mut View) -> Result<()>,
+    ) -> Result<ObjectId> {
         // Make the commits, trees, and files this operation refers to durable
         // before taking the lock, so other workspaces don't wait on it.
         self.store.flush()?;
         let _lock = self.lock_operations()?;
         self.reload()?;
-        crate::removal::check_reused(self, &self.store.take_reused_blobs())?;
+        crate::removal::check_reused(self, reused)?;
         let mut view = self.view.clone();
         edit(&mut view)?;
 
@@ -521,7 +537,7 @@ impl Repo {
             user: operation_user(&self.config),
             host: hostname(),
             workspace: self.workspace.clone(),
-            description: description.into(),
+            description,
             revert,
         };
         let op_id = self.store.write(&operation)?;

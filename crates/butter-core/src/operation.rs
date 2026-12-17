@@ -65,14 +65,19 @@ pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
 
     let before: View = repo.store().read(&parent.view)?;
     let after: View = repo.store().read(&target.view)?;
-    check_restorable(repo, &before, &after)?;
+    let restored = restored_trees(repo, &before, &after)?;
     let short_id = short(&target_id);
     let repo_dir = repo.repo_dir().to_owned();
     repo.transact(
         format!("undo operation {short_id}"),
         Some(Revert::Undo(target_id)),
-        |current| reverse(current, &after, &before, &target_id, &repo_dir),
-    )?;
+        |current| {
+            // Under the operation lock, so no removal comes in between.
+            crate::removal::check_trees(&repo_dir, &restored)?;
+            reverse(current, &after, &before, &target_id, &repo_dir)
+        },
+    )
+    .map_err(|err| crate::removal::explain(repo, err))?;
     working_copy::update_files(repo)?;
     Ok(target_id)
 }
@@ -87,14 +92,19 @@ pub fn redo(repo: &mut Repo) -> Result<ObjectId> {
 
     let before: View = repo.store().read(&parent.view)?;
     let after: View = repo.store().read(&undo.view)?;
-    check_restorable(repo, &before, &after)?;
+    let restored = restored_trees(repo, &before, &after)?;
     let short_id = short(&undo_id);
     let repo_dir = repo.repo_dir().to_owned();
     repo.transact(
         format!("redo operation {short_id}"),
         Some(Revert::Redo(undo_id)),
-        |current| reverse(current, &after, &before, &undo_id, &repo_dir),
-    )?;
+        |current| {
+            // Under the operation lock, so no removal comes in between.
+            crate::removal::check_trees(&repo_dir, &restored)?;
+            reverse(current, &after, &before, &undo_id, &repo_dir)
+        },
+    )
+    .map_err(|err| crate::removal::explain(repo, err))?;
     working_copy::update_files(repo)?;
     Ok(undo_id)
 }
@@ -168,16 +178,16 @@ fn is_revertible(operation: &Operation, workspace: &str) -> bool {
         && operation.description != working_copy::KEEP_EDITS_OPERATION
 }
 
-/// Fails if going back from `after` to `before` would check out files whose
-/// contents a reviewer removed, before anything is recorded.
-fn check_restorable(repo: &Repo, before: &View, after: &View) -> Result<()> {
+/// The trees going back from `after` to `before` would check out, which
+/// must all still be stored.
+fn restored_trees(repo: &Repo, before: &View, after: &View) -> Result<Vec<ObjectId>> {
+    let mut trees = Vec::new();
     for (name, workspace) in &before.workspaces {
         if after.workspaces.get(name) != Some(workspace) {
-            let tree = repo.read_commit(&workspace.commit)?.tree;
-            crate::removal::check_tree(repo, &tree)?;
+            trees.push(repo.read_commit(&workspace.commit)?.tree);
         }
     }
-    Ok(())
+    Ok(trees)
 }
 
 fn short(id: &ObjectId) -> String {

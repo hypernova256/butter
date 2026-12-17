@@ -297,6 +297,9 @@ pub(crate) fn receive(
                             let found = *stored_kinds
                                 .entry(*target)
                                 .or_insert_with(|| store.kind(target).ok());
+                            // Already stored, so a removal could delete it
+                            // before the fetch's operation refers to it.
+                            store.note_reused(*expected, *target);
                             found == Some(*expected)
                         }
                     };

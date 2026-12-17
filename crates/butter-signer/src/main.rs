@@ -99,7 +99,7 @@ const STATEMENTS: [Statement; 6] = [
         command: "sign-removal",
         namespace: "butter-remove",
         header: "butter removal v1",
-        keys: &["object", "reviewer", "time"],
+        keys: &["repository", "object", "reviewer", "time"],
         summary: &["object"],
     },
 ];
@@ -452,7 +452,10 @@ mod tests {
         assert!(!host_check([site[0], site[1], &change, "seg\n1", "3"]));
         assert!(!check("sign-redaction", &[&change, "3"], &host));
         let object = "ab".repeat(32);
-        let removal = format!("butter removal v1\nobject {object}\nreviewer M\ntime 1\n");
+        let removal = format!(
+            "butter removal v1\nrepository 0123456789abcdef0123456789abcdef\nobject {object}\n\
+             reviewer M\ntime 1\n"
+        );
         assert!(check("sign-removal", &[&object], &removal));
         assert!(!check("sign-removal", &[&"cd".repeat(32)], &removal));
         assert!(!check("sign-removal", &[&object.to_uppercase()], &removal));

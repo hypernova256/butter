@@ -235,8 +235,16 @@ pub fn remove_file(global: &ui::Global, args: RemoveFileArgs) -> Result<()> {
         .iter()
         .map(|event| format!("#{event}"))
         .collect();
+    let size = match plan.size {
+        Some(size) => format!("{size} bytes"),
+        None => format!("over {} bytes, not scanned", removal::MAX_SCANNED_LEN),
+    };
+    let found = match plan.rules.as_slice() {
+        [] => "the scanner found no secret in them".to_owned(),
+        rules => format!("the scanner found {}", rules.join(", ")),
+    };
     eprintln!(
-        "This removes {path} as edit events {} have it, contents {}.",
+        "This removes {path} as edit events {} have it: contents {} ({size}); {found}.",
         events.join(", "),
         ui::short_commit_id(&plan.removal.object)
     );
@@ -259,7 +267,7 @@ pub fn remove_file(global: &ui::Global, args: RemoveFileArgs) -> Result<()> {
         &[&object],
         plan.removal.encode().as_bytes(),
     )?;
-    let reviewer = removal::remove(&mut repo, &plan.removal, &signature)?;
+    let reviewer = removal::remove(&mut repo, &plan, &signature)?;
     println!(
         "Removed {path} from the store as {}",
         ui::printable(&reviewer)

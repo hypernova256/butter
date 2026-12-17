@@ -89,7 +89,7 @@ pub enum Error {
     Checkout(String),
     #[error("file contents {object} were removed by {reviewer}, a reviewer")]
     Removed { object: ObjectId, reviewer: String },
-    #[error("a reviewer removed file contents this command stored while it ran; run it again")]
+    #[error("file contents this command stored were removed while it ran; run it again")]
     RemovedWhileRunning,
     #[error(
         "the path {0} is too long or too deeply nested; butter tracks paths of up to \

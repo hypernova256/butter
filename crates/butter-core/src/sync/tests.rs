@@ -635,6 +635,70 @@ fn a_reviewed_timeline_is_dropped_only_once_the_host_shows_all_of_it() {
 }
 
 #[test]
+fn a_push_warns_about_a_leftover_secret_file_and_keeps_its_timeline() {
+    use crate::review::{self, test_support::SoftwareSecurityKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let key = SoftwareSecurityKey::new(11);
+    let global = dir.path().join("butter.toml");
+    std::fs::write(
+        &global,
+        format!(
+            "[user]\nname = \"Mohammad\"\nemail = \"m@example.com\"\n\
+             [[review.reviewers]]\nname = \"Mohammad\"\nkey = {:?}\n",
+            key.public_key().to_openssh().unwrap()
+        ),
+    )
+    .unwrap();
+    let mut repo = Repo::init(&root, Some(&global)).unwrap();
+    std::fs::write(root.join("README"), "hello").unwrap();
+    let token = ["ghp_8xZq2Lm4Rt7Vw1Ny5K", "b9Pc3Hd6Fj0Sg2Ue4A"].concat();
+    std::fs::write(root.join("secret.env"), format!("TOKEN={token}\n")).unwrap();
+    snapshot(&mut repo).unwrap();
+    std::fs::remove_file(root.join("secret.env")).unwrap();
+    snapshot(&mut repo).unwrap();
+    let main = repo.working_copy_commit_id().unwrap();
+    bookmark::set(&mut repo, "main", main).unwrap();
+    let change = repo.read_commit(&main).unwrap().change_id;
+    let payload = review::payload(&repo, &main).unwrap();
+    let signature = key.sign(payload.encode().as_bytes(), true);
+    review::record(&repo, &payload, &signature).unwrap();
+
+    // The host shows every event, so the reviewed timeline could go.
+    let local = timeline::events(&repo, &change).unwrap();
+    let script = Script::default()
+        .json(200, info())
+        .json(200, bookmarks_json(&main))
+        .raw(
+            200,
+            "application/x-butter-timeline",
+            timeline_response("mohammad", &local),
+            false,
+        );
+    let client = signed_in(&script, "mohammad");
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!(pushed.leftovers.len(), 1, "{:?}", pushed.leftovers);
+    let (warned, leftover) = &pushed.leftovers[0];
+    assert_eq!(
+        (warned, leftover.path.as_slice()),
+        (&change, b"secret.env".as_slice())
+    );
+    assert_eq!(pushed.dropped_timelines, 0);
+    assert_eq!(timeline::events(&repo, &change).unwrap(), local);
+    // The file's contents never went to the host.
+    let sent = script.requests.borrow();
+    let pack = sent
+        .iter()
+        .find(|request| request.url.ends_with("/push"))
+        .map(|request| object_ids(&request.body))
+        .expect("a push was sent");
+    assert!(!pack.is_empty());
+    assert!(!pack.contains(&leftover.object));
+}
+
+#[test]
 fn a_push_answer_that_misplaces_a_bookmark_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (mut repo, main) = repo_with_main(dir.path(), "README", "hello");

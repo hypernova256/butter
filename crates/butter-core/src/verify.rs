@@ -79,8 +79,7 @@ pub fn verify(repo: &Repo) -> Result<Report> {
                 pending_trees.push(entry.id);
             } else if seen.insert(entry.id)
                 && !store.contains(&entry.id)
-                // Contents a reviewer removed are meant to be gone.
-                && crate::removal::removed(repo, &entry.id)?.is_none()
+                && !removed_on_purpose(repo, &entry.id)?
             {
                 problems.push(format!(
                     "file {} in tree {tree_id}: object {} is missing",
@@ -97,6 +96,12 @@ pub fn verify(repo: &Repo) -> Result<Report> {
         objects: ids.len(),
         problems,
     })
+}
+
+/// Whether a reviewer removed `id`, and no visible commit needs it, which
+/// a record can't excuse.
+fn removed_on_purpose(repo: &Repo, id: &ObjectId) -> Result<bool> {
+    Ok(crate::removal::removed(repo, id)?.is_some() && !crate::removal::visible(repo, id)?)
 }
 
 #[cfg(test)]

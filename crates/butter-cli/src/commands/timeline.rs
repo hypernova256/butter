@@ -105,7 +105,7 @@ fn warn_about_leftovers(
     events: &[Event],
     tree: &butter_store::ObjectId,
 ) -> Result<()> {
-    let scan = removal::scan_leftovers(repo, events, 0, tree)?;
+    let scan = removal::scan_leftovers(repo, events, tree)?;
     for leftover in &scan.leftovers {
         let path = ui::printable(&String::from_utf8_lossy(&leftover.path));
         eprintln!(
@@ -117,26 +117,38 @@ fn warn_about_leftovers(
             leftover.event,
         );
     }
-    if scan.too_large > 0 {
+    if scan.unscanned > 0 {
         eprintln!(
-            "warning: {} files the timeline's edits left were too large to scan for secrets",
-            scan.too_large
+            "warning: {} files the timeline's edits left were too large or too damaged to scan \
+             for secrets",
+            scan.unscanned
         );
     }
     Ok(())
 }
 
-/// Says who removed a changed file's contents, if a reviewer did.
-fn removed_note(repo: &Repo, change: &butter_core::diff::Change) -> Result<String> {
+/// Whether a changed file's contents are gone from the store, and if so,
+/// which reviewer removed them, if one did.
+fn contents_gone(
+    repo: &Repo,
+    change: &butter_core::diff::Change,
+) -> Result<Option<Option<String>>> {
     let Some(entry) = change.after.or(change.before) else {
-        return Ok(String::new());
+        return Ok(None);
     };
     if repo.store().contains(&entry.id) {
-        return Ok(String::new());
+        return Ok(None);
     }
-    Ok(match removal::removed(repo, &entry.id)? {
-        Some(removed) => format!(" [removed by {}]", removed.reviewer),
-        None => " [missing]".to_owned(),
+    let removed = removal::removed(repo, &entry.id)?;
+    Ok(Some(removed.map(|removed| removed.reviewer)))
+}
+
+/// Says who removed a changed file's contents, if a reviewer did.
+fn removed_note(repo: &Repo, change: &butter_core::diff::Change) -> Result<String> {
+    Ok(match contents_gone(repo, change)? {
+        None => String::new(),
+        Some(Some(reviewer)) => format!(" [removed by {}]", ui::printable(&reviewer)),
+        Some(None) => " [missing]".to_owned(),
     })
 }
 
@@ -268,6 +280,12 @@ enum JsonActor {
 struct JsonFile {
     path: String,
     status: &'static str,
+    /// Whether the file's contents are missing from the store.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    missing: bool,
+    /// Who removed the file's contents, if a reviewer did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed_by: Option<String>,
 }
 
 /// Who removed event `event`, if a checked redaction says.
@@ -329,17 +347,20 @@ fn json_event(
         }
         EventKind::Edit { before, after } => {
             entry.kind = "edit";
-            let files = diff_trees(repo.store(), before, after)?
-                .iter()
-                .map(|change| JsonFile {
+            let mut files = Vec::new();
+            for change in diff_trees(repo.store(), before, after)? {
+                let gone = contents_gone(repo, &change)?;
+                files.push(JsonFile {
                     path: String::from_utf8_lossy(&change.path).into_owned(),
                     status: match change.status_letter() {
                         'A' => "added",
                         'D' => "deleted",
                         _ => "modified",
                     },
-                })
-                .collect();
+                    missing: gone.is_some(),
+                    removed_by: gone.flatten(),
+                });
+            }
             entry.files = Some(files);
         }
     }
