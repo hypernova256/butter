@@ -268,7 +268,9 @@ its user may read the repository:
 - Removing a key from a user ends its sessions.
 
 Clients keep the token in memory for one command and never write it to disk.
-On a 401 a client gets a new session and retries once.
+On a 401 a client gets a new session and retries once. Butter also gets one
+before streaming a push within two minutes of the session's end, and gets
+a new session at most once a minute.
 
 ## Bookmarks
 
@@ -545,9 +547,10 @@ butter client splits one:
 
 A host treats `butter-upload/` bookmarks as ordinary bookmarks, but SHOULD
 NOT run checks or notifications on them, and MAY hide them from people
-browsing the repository. A client whose push is cut off keeps the parts the
-host accepted and resumes from them in its next push; one whose push the
-host refuses with a 4xx deletes them.
+browsing the repository. A client whose push is cut off, or finds a
+bookmark moved, keeps the parts the host accepted and resumes from them in
+its next push. One whose push the host refuses as `bad_pack`, `too_large`,
+`forbidden`, `protected_bookmark`, or `missing_objects` deletes them.
 
 ### Timeline segments
 

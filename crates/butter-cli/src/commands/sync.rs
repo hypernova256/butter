@@ -29,6 +29,9 @@ enum RemoteCommand {
     List,
     /// Remove a remote and its bookmarks.
     Remove { name: String },
+    /// Delete the temporary bookmarks an interrupted push left on a remote,
+    /// which hold commits it sent.
+    Clean { name: String },
 }
 
 /// Fetch a remote's bookmarks, with their commits and reviews.
@@ -72,6 +75,20 @@ pub fn remote(global: &ui::Global, args: RemoteArgs) -> Result<()> {
                 println!("{} {}", ui::printable(&name), ui::printable(&config.url));
             }
         }
+        RemoteCommand::Clean { name } => {
+            let repo = ui::open_repo(global)?;
+            let https = https_for(&repo, &name)?;
+            let client = connect(&repo, &name, &https, true)?;
+            let left = push::clean_uploads(&repo, &name, &client)?;
+            if left == 0 {
+                println!("No temporary bookmarks left on {}.", ui::printable(&name));
+            } else {
+                bail!(
+                    "{left} temporary bookmarks on {} couldn't be deleted; try again later",
+                    ui::printable(&name)
+                );
+            }
+        }
         RemoteCommand::Remove { name } => {
             let mut repo = ui::open_repo(global)?;
             let leftover = remote::remove(&mut repo, &name)?;
@@ -79,7 +96,8 @@ pub fn remote(global: &ui::Global, args: RemoteArgs) -> Result<()> {
             if !leftover.is_empty() {
                 eprintln!(
                     "warning: an interrupted push left {} temporary bookmarks on it, which hold \
-                     commits you pushed; delete them on the host:",
+                     commits you pushed; delete them on the host, or next time run \
+                     `butter remote clean` before removing a remote:",
                     leftover.len()
                 );
                 for upload in &leftover {
@@ -131,7 +149,21 @@ pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
     let https = https_for(&repo, &args.remote)?;
     let client = connect(&repo, &args.remote, &https, true)?;
     // The client signs in again by itself if the session expires.
-    let pushed = match push::push(&mut repo, &args.remote, &client, &args.bookmarks) {
+    let attempt = push::push(&mut repo, &args.remote, &client, &args.bookmarks);
+    if attempt.is_err() {
+        let left =
+            push::leftover_uploads(&repo, &args.remote, &client.base.url).unwrap_or_default();
+        if !left.is_empty() {
+            eprintln!(
+                "warning: {} temporary bookmarks on {} hold commits this push sent; your next \
+                 push there resumes from them, or `butter remote clean {}` deletes them",
+                left.len(),
+                ui::printable(&args.remote),
+                ui::printable(&args.remote)
+            );
+        }
+    }
+    let pushed = match attempt {
         Err(butter_core::Error::Host { code, .. }) if code == "stale_bookmark" => bail!(
             "a bookmark on {} moved since you last fetched; run `butter fetch {}`, then push again",
             args.remote,
@@ -188,9 +220,19 @@ pub(crate) fn connect<'a>(
         let key = key_file(repo, config.key.as_deref())?;
         let public = std::fs::read_to_string(public_key_path(&key))
             .with_context(|| format!("reading your SSH key {}", public_key_path(&key).display()))?;
+        let origin = client.base.origin.clone();
+        let first = std::cell::Cell::new(true);
         client.keep_signed_in(
             &public,
             Box::new(move |statement| {
+                // Later calls sign in again mid-command, which may ask for
+                // a touch or a passphrase; say why.
+                if !first.replace(false) {
+                    eprintln!(
+                        "Your session with {} expired; signing in again.",
+                        ui::printable(&origin)
+                    );
+                }
                 sign(&key, statement).map_err(|err| butter_core::Error::Sync(err.to_string()))
             }),
         )?;

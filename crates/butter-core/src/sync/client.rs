@@ -1,8 +1,9 @@
 //! The protocol's endpoints, as `docs/protocol.md` describes them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::time::{Duration, Instant};
 
 use butter_store::ObjectId;
 use butter_store::object::is_valid_bookmark_name;
@@ -34,7 +35,20 @@ pub struct Client<'a> {
     user: RefCell<Option<String>>,
     /// The key and signer to sign in again with when a session expires.
     renew: Option<(String, SignIn<'a>)>,
+    /// When the session ends, as the host said.
+    expires: Cell<Option<Instant>>,
+    /// When the client last signed in again.
+    renewed: Cell<Option<Instant>>,
 }
+
+/// The least time between signing in again, so a host answering 401 to
+/// everything gets at most one signature a minute.
+const RENEW_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long before a session ends a streamed request signs in again
+/// first. A host checks the session when a request starts, but answers 401
+/// before reading the body, which can look like a broken connection.
+const RENEW_AHEAD: Duration = Duration::from_secs(120);
 
 /// Makes a request body. Called again to resend a request after signing in
 /// again, so a streamed body is opened anew.
@@ -100,6 +114,8 @@ struct Challenge {
 struct Session {
     token: String,
     user: String,
+    #[serde(default)]
+    expires_in: Option<u64>,
 }
 
 /// Parses a bookmarks map from a host, checking every name and ID.
@@ -135,7 +151,27 @@ impl<'a> Client<'a> {
             token: RefCell::new(None),
             user: RefCell::new(None),
             renew: None,
+            expires: Cell::new(None),
+            renewed: Cell::new(None),
         }
+    }
+
+    /// Signs in again, unless there's no signer or the client did so less
+    /// than [`RENEW_INTERVAL`] ago. Returns whether it did.
+    fn renew(&self) -> Result<bool> {
+        let Some((key, sign)) = &self.renew else {
+            return Ok(false);
+        };
+        if self
+            .renewed
+            .get()
+            .is_some_and(|at| at.elapsed() < RENEW_INTERVAL)
+        {
+            return Ok(false);
+        }
+        self.renewed.set(Some(Instant::now()));
+        self.sign_in_with(key, sign)?;
+        Ok(true)
     }
 
     pub fn is_signed_in(&self) -> bool {
@@ -152,12 +188,17 @@ impl<'a> Client<'a> {
         body: MakeBody,
     ) -> Result<Response> {
         let signed_in = self.is_signed_in();
-        match self.send_once(method, path, content_type, body()?) {
-            Err(Error::Host { status: 401, .. })
-                if signed_in && self.renew.is_some() && !path.starts_with("/butter/v1/auth/") =>
-            {
-                let (key, sign) = self.renew.as_ref().expect("checked above");
-                self.sign_in_with(key, sign)?;
+        let auth = path.starts_with("/butter/v1/auth/");
+        let first = body()?;
+        let ending = self
+            .expires
+            .get()
+            .is_some_and(|at| at.saturating_duration_since(Instant::now()) < RENEW_AHEAD);
+        if signed_in && !auth && ending && matches!(first, Body::Reader(_)) {
+            self.renew()?;
+        }
+        match self.send_once(method, path, content_type, first) {
+            Err(Error::Host { status: 401, .. }) if signed_in && !auth && self.renew()? => {
                 self.send_once(method, path, content_type, body()?)
             }
             other => other,
@@ -324,6 +365,9 @@ impl<'a> Client<'a> {
         }
         self.token.replace(Some(session.token));
         self.user.replace(Some(session.user));
+        let lifetime = session.expires_in.unwrap_or(600).min(3600);
+        self.expires
+            .set(Instant::now().checked_add(Duration::from_secs(lifetime)));
         Ok(())
     }
 

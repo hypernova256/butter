@@ -168,8 +168,9 @@ pub fn forget_remote(repo: &Repo, remote: &str) -> Result<Vec<String>> {
 
 /// Removes `change` from every remote's upload state, once its local
 /// timeline is gone, so a new timeline for it starts from its first event.
-/// `held` is the remote whose lock the caller holds.
-fn forget_change_everywhere(repo: &Repo, letters: &str, held: &str) -> Result<()> {
+/// Takes each remote's lock in turn, so the caller must hold none: holding
+/// one while waiting for another could deadlock with a push elsewhere.
+fn forget_change_everywhere(repo: &Repo, letters: &str) -> Result<()> {
     let dir = repo.repo_dir().join("sync");
     let Ok(entries) = fs::read_dir(&dir) else {
         return Ok(());
@@ -182,11 +183,7 @@ fn forget_change_everywhere(repo: &Repo, letters: &str, held: &str) -> Result<()
         let Some(remote) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        let _lock = if remote == held {
-            None
-        } else {
-            Some(lock_state(repo, remote)?)
-        };
+        let _lock = lock_state(repo, remote)?;
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
@@ -217,12 +214,16 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
             "a push can move at most {MAX_UPDATES} bookmarks"
         )));
     }
+    if let Some(name) = names.iter().find(|name| name.starts_with(UPLOAD_PREFIX)) {
+        return Err(Error::ReservedBookmarkName(name.clone()));
+    }
+    // Locked before reading what the remote has, which a push from another
+    // workspace may have just changed.
+    let lock = lock_state(repo, remote)?;
+    repo.reload()?;
     let remote_marks = remote_bookmarks(repo, remote);
     let mut updates: Vec<Update> = Vec::new();
     for name in names {
-        if name.starts_with(UPLOAD_PREFIX) {
-            return Err(Error::ReservedBookmarkName(name.clone()));
-        }
         let new = repo.view().bookmarks.get(name).copied();
         let old = remote_marks.get(name).copied();
         if new.is_none() && old.is_none() {
@@ -235,7 +236,6 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
     }
     let limits = client.info()?;
     let url = client.base.url.clone();
-    let _lock = lock_state(repo, remote)?;
     remove_stale_packs(repo);
 
     // Commits and objects the remote has published, as last fetched, and
@@ -265,7 +265,14 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
     let mut listed: HashSet<ObjectId> = commits.iter().map(|(id, _)| *id).collect();
     let mut also: Vec<ObjectId> = new_targets.clone();
     // Left over from an earlier push, if still published; these need a
-    // bookmark to push with.
+    // bookmark to push with, so a push that only deletes keeps them for
+    // later. One no longer published was never delivered, and goes with
+    // the push that sends it again.
+    let carried = if new_targets.is_empty() {
+        state.pending.clone()
+    } else {
+        Vec::new()
+    };
     if !new_targets.is_empty() {
         also.extend(
             state
@@ -281,7 +288,15 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
         }
     }
     let extras = plan_extras(repo, &state, &with_extras)?;
-    let plan = plan_packs(&parts, &extras.items, &limits)?;
+    let reserve = header(&updates).to_string().len() as u64 + 4;
+    let plan = plan_packs(&parts, &extras.items, &limits, reserve)?;
+    if !extras.items.is_empty() {
+        // Before anything moves, so a crash after leaves them for the next
+        // push.
+        let mut hexes = carried.clone();
+        hexes.extend(with_extras.iter().map(|(id, _)| id.to_hex()));
+        update_state(repo, remote, &url, |state| state.pending = hexes)?;
+    }
 
     let mut pushed = Pushed {
         redacted_after_upload: extras.redacted_after_upload.clone(),
@@ -345,17 +360,18 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
     let answered = match sent {
         Ok(answered) => answered,
         Err(err) => {
-            // A host that refused the push won't take it on a retry as it
-            // is, so its uploads go now rather than staying published. A
-            // push cut off by the network keeps them, and the next one
-            // resumes from them.
-            if matches!(
-                err,
-                Error::Host {
-                    status: 400..500,
-                    ..
-                }
-            ) {
+            // A host that refused what was sent won't take it on a retry,
+            // so its uploads go now rather than staying published. Other
+            // failures, such as the network or a bookmark that moved, keep
+            // them, and the next push resumes from them.
+            let refused = matches!(
+                &err,
+                Error::Host { code, .. } if matches!(
+                    code.as_str(),
+                    "bad_pack" | "too_large" | "forbidden" | "protected_bookmark" | "missing_objects"
+                )
+            );
+            if refused {
                 delete_uploads(repo, remote, &url, client, &uploads);
             }
             return Err(err);
@@ -384,8 +400,6 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
     delete_uploads(repo, remote, &url, client, &uploads);
 
     if !plan.later.is_empty() {
-        let hexes: Vec<String> = with_extras.iter().map(|(id, _)| id.to_hex()).collect();
-        update_state(repo, remote, &url, |state| state.pending = hexes)?;
         let unmoved: Vec<Update> = updates
             .iter()
             .filter_map(|(name, _, new)| new.map(|new| (name.clone(), Some(new), Some(new))))
@@ -410,7 +424,8 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
             pushed.segments += segments;
         }
     }
-    update_state(repo, remote, &url, |state| state.pending.clear())?;
+    update_state(repo, remote, &url, |state| state.pending = carried)?;
+    drop(lock);
 
     // A change with an event that still needs redacting on the host keeps
     // its timeline, which `butter redact --remote` needs to find the event.
@@ -455,6 +470,21 @@ fn header(updates: &[Update]) -> serde_json::Value {
             "new": new.map(|id| id.to_hex()),
         })).collect::<Vec<_>>()
     })
+}
+
+/// The upload bookmarks interrupted pushes left on `remote`, as recorded.
+pub fn leftover_uploads(repo: &Repo, remote: &str, url: &str) -> Result<Vec<String>> {
+    let _lock = lock_state(repo, remote)?;
+    Ok(load_state(repo, remote, url)?.uploads.into_keys().collect())
+}
+
+/// Deletes the upload bookmarks interrupted pushes left on `remote`, each
+/// only where it was made. Returns how many are still recorded.
+pub fn clean_uploads(repo: &Repo, remote: &str, client: &Client) -> Result<usize> {
+    let _lock = lock_state(repo, remote)?;
+    let url = &client.base.url;
+    resume_uploads(repo, remote, url, client, &[], &HashSet::new())?;
+    Ok(load_state(repo, remote, url)?.uploads.len())
 }
 
 /// The upload bookmarks an interrupted split push left that this push can
@@ -574,7 +604,9 @@ fn send_pack(
         writer.finish().map_err(io)?.sync_all().map_err(io)?;
         let size = fs::metadata(&path)
             .map_err(io_error("reading the push pack"))?
-            .len();
+            .len()
+            + header(updates).to_string().len() as u64
+            + 4;
         if size > limits.max_push_bytes {
             return Err(Error::Sync(format!(
                 "a part of this push came to {size} bytes, more than the host accepts ({})",
@@ -771,12 +803,16 @@ struct Plan {
     later: Vec<Vec<usize>>,
 }
 
+/// The most a bookmark update takes in a push header, for upload names.
+const UPDATE_BYTES: u64 = 256;
+
 /// Packs parts and extras into pushes that each fit the host's limits, in
 /// order, so every push's commits have their parents in it or in earlier
-/// pushes. Leaves a tenth of the host's size limit as a margin. Refuses up
+/// pushes. Leaves a tenth of the host's size limit as a margin, and
+/// `reserve` bytes for the real update's header in every push. Refuses up
 /// front, before anything is sent, if a single commit or segment can't fit.
-fn plan_packs(parts: &[Part], extras: &[Extra], limits: &Limits) -> Result<Plan> {
-    let budget = limits.max_push_bytes / 10 * 9;
+fn plan_packs(parts: &[Part], extras: &[Extra], limits: &Limits, reserve: u64) -> Result<Plan> {
+    let budget = (limits.max_push_bytes / 10 * 9).saturating_sub(reserve + UPDATE_BYTES);
     let max_objects = limits.max_pack_objects.max(1);
     for part in parts {
         if part.size > budget {
@@ -802,19 +838,32 @@ fn plan_packs(parts: &[Part], extras: &[Extra], limits: &Limits) -> Result<Plan>
         )));
     }
 
-    // Objects, cut where a push would exceed the size budget, the object
-    // limit, or as many commits as it can hold bookmarks for.
+    // Objects, cut where a push would exceed the size budget with its
+    // header, or the object limit, or need more bookmarks than one push
+    // can make.
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut current: Vec<usize> = Vec::new();
+    let mut tips: HashSet<ObjectId> = HashSet::new();
     let (mut size, mut objects) = (0, 0);
     for (index, part) in parts.iter().enumerate() {
-        let full = size + part.size > budget
+        let joined = part
+            .parents
+            .iter()
+            .filter(|parent| tips.contains(*parent))
+            .count();
+        let tips_after = (tips.len() - joined + 1) as u64;
+        let full = size + part.size + tips_after * UPDATE_BYTES > budget
             || objects + part.objects.len() as u64 > max_objects
-            || current.len() == MAX_UPDATES;
+            || tips_after > MAX_UPDATES as u64;
         if full && !current.is_empty() {
             groups.push(std::mem::take(&mut current));
+            tips.clear();
             (size, objects) = (0, 0);
         }
+        for parent in &part.parents {
+            tips.remove(parent);
+        }
+        tips.insert(part.id);
         current.push(index);
         size += part.size;
         objects += part.objects.len() as u64;
@@ -1078,9 +1127,54 @@ fn drop_reviewed_timelines(
             continue;
         }
         if timeline::forget_if_length(repo, change, total)? {
-            forget_change_everywhere(repo, &letters, remote)?;
+            forget_change_everywhere(repo, &letters)?;
             dropped += 1;
         }
     }
     Ok(dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits(max_push_bytes: u64) -> Limits {
+        Limits {
+            max_object_bytes: 1 << 20,
+            max_push_bytes,
+            max_pack_objects: 10_000_000,
+            max_timeline_bytes: 1 << 20,
+        }
+    }
+
+    /// `count` one-object commits, each the child of the one before if
+    /// `linear`.
+    fn commits(count: u8, linear: bool) -> Vec<Part> {
+        let id = |n: u32| ObjectId::from_bytes(*blake3::hash(&n.to_be_bytes()).as_bytes());
+        (0..u32::from(count) * 10)
+            .map(|n| Part {
+                id: id(n),
+                parents: if linear && n > 0 {
+                    vec![id(n - 1)]
+                } else {
+                    Vec::new()
+                },
+                objects: vec![(id(n), ObjectKind::Commit)],
+                size: 1,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn upload_parts_are_cut_by_how_many_bookmarks_they_need_not_by_commits() {
+        // 1,500 commits in a line need one bookmark: no split.
+        let plan = plan_packs(&commits(150, true), &[], &limits(1 << 30), 100).unwrap();
+        assert!(plan.uploads.is_empty());
+        assert_eq!(plan.last.len(), 1500);
+        // 1,500 unrelated commits need a bookmark each: 1,000 at most.
+        let plan = plan_packs(&commits(150, false), &[], &limits(1 << 30), 100).unwrap();
+        assert_eq!(plan.uploads.len(), 1);
+        assert_eq!(plan.uploads[0].len(), MAX_UPDATES);
+        assert_eq!(plan.last.len(), 500);
+    }
 }

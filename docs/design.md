@@ -614,11 +614,9 @@ descendants, which nothing depends on, since sync uses bookmarks.
   temporary `butter-upload/` bookmarks, so the real bookmarks move once.
   A single commit that adds more than the limit can't be pushed. A push
   cut off by the network leaves its parts published under those bookmarks
-  until the next push resumes from them, and `butter remote remove` only
-  warns about ones left.
-- A push's sync state is locked per remote, but its record of remote
-  bookmarks isn't: two workspaces pushing the same bookmark at once get
-  `stale_bookmark`, and one of them fetches and pushes again.
+  until the next push resumes from them or `butter remote clean` deletes
+  them; `butter remote remove` only warns about ones left, and changing a
+  remote's URL in `remotes.toml` forgets them.
 - A host that sends one byte just under every two minutes keeps a command,
   and its workspace's lock, waiting. Butter checks for stalls, not slow
   throughput.

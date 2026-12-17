@@ -1182,7 +1182,8 @@ fn a_refused_split_push_deletes_the_uploads_it_made() {
 #[test]
 fn a_split_push_signs_in_again_when_its_session_expires() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut repo, main) = repo_with_history(dir.path(), 5, 4000);
+    // One commit per part: two uploads, then the real update.
+    let (mut repo, main) = repo_with_history(dir.path(), 3, 4000);
     let challenge =
         json!({"challenge": "q3X0lF3J1x2nYq8b6Hc1Qw8xP8l2eWb3vC6ZkT2s9mQ", "expires_in": 60});
     let session = |token: &str| json!({"token": token, "expires_in": 600, "user": "mohammad"});
@@ -1230,7 +1231,14 @@ fn a_split_push_signs_in_again_when_its_session_expires() {
     assert_eq!(requests[7].body, requests[4].body);
     assert_eq!(token(4).as_deref(), Some("Butter-Session first"));
     assert_eq!(token(7).as_deref(), Some("Butter-Session second"));
-    assert_eq!(updates_of(&requests[8].body)[0]["new"], main.to_hex());
+    let moved = requests
+        .iter()
+        .filter(|request| request.url.ends_with("/push"))
+        .any(|request| {
+            updates_of(&request.body)
+                == [json!({"name": "main", "old": null, "new": main.to_hex()})]
+        });
+    assert!(moved);
 }
 
 #[test]
@@ -1355,4 +1363,145 @@ fn bookmarks_cant_use_the_upload_prefix() {
         "{err}"
     );
     assert!(script.requests.borrow().is_empty());
+}
+
+const CHALLENGE: &str = "q3X0lF3J1x2nYq8b6Hc1Qw8xP8l2eWb3vC6ZkT2s9mQ";
+
+/// A client that signs in, and again whenever it needs to, with answers
+/// the test scripted.
+fn renewing(script: &Script) -> Client<'_> {
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+    let public = key.public_key().to_openssh().unwrap();
+    let mut client = Client::new(script, base());
+    client
+        .keep_signed_in(
+            &public,
+            Box::new(move |statement| {
+                Ok(SshSig::sign(
+                    &key,
+                    super::auth::NAMESPACE,
+                    HashAlg::Sha512,
+                    statement.as_bytes(),
+                )
+                .unwrap()
+                .to_pem(LineEnding::LF)
+                .unwrap())
+            }),
+        )
+        .unwrap();
+    client
+}
+
+fn session_for(token: &str, expires_in: u64) -> Value {
+    json!({"token": token, "expires_in": expires_in, "user": "mohammad"})
+}
+
+fn authorization(request: &Recorded) -> Option<String> {
+    request
+        .headers
+        .iter()
+        .find(|(name, _)| *name == "Authorization")
+        .map(|(_, value)| value.clone())
+}
+
+#[test]
+fn a_push_signs_in_again_first_when_its_session_is_about_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, _) = repo_with_main(dir.path(), "a.txt", "a");
+    let script = Script::default()
+        .json(200, json!({"challenge": CHALLENGE, "expires_in": 60}))
+        .json(200, session_for("short", 30))
+        .json(200, info())
+        .json(200, json!({"challenge": CHALLENGE, "expires_in": 60}))
+        .json(200, session_for("fresh", 600))
+        .echo_push();
+    let client = renewing(&script);
+    push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    let requests = script.requests.borrow();
+    assert_eq!(
+        authorization(&requests[2]).as_deref(),
+        Some("Butter-Session short")
+    );
+    assert!(requests[5].url.ends_with("/push"));
+    assert_eq!(
+        authorization(&requests[5]).as_deref(),
+        Some("Butter-Session fresh")
+    );
+}
+
+#[test]
+fn a_host_answering_401_gets_at_most_one_new_sign_in_a_minute() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, _) = repo_with_main(dir.path(), "a.txt", "a");
+    let script = Script::default()
+        .json(200, json!({"challenge": CHALLENGE, "expires_in": 60}))
+        .json(200, session_for("first", 600))
+        .json(401, host_failure("unauthenticated"))
+        .json(200, json!({"challenge": CHALLENGE, "expires_in": 60}))
+        .json(200, session_for("second", 600))
+        .json(200, info())
+        .json(401, host_failure("unauthenticated"));
+    let client = renewing(&script);
+    let err = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap_err();
+    assert!(
+        matches!(err, crate::Error::Host { status: 401, .. }),
+        "{err}"
+    );
+    let challenges = script
+        .requests
+        .borrow()
+        .iter()
+        .filter(|request| request.url.ends_with("/auth/challenge"))
+        .count();
+    assert_eq!(challenges, 2);
+}
+
+#[test]
+fn a_moved_bookmark_keeps_the_uploads_for_the_next_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, _) = repo_with_history(dir.path(), 3, 4000);
+    let script = Script::default()
+        .json(200, info_with_limit(10_000))
+        .echo_push()
+        .json(409, host_failure("stale_bookmark"));
+    let client = Client::new(&script, base());
+    let err = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap_err();
+    assert!(
+        matches!(err, crate::Error::Host { status: 409, .. }),
+        "{err}"
+    );
+    let requests = script.requests.borrow();
+    assert_eq!(requests.len(), 3, "nothing was deleted");
+    let made = updates_of(&requests[1].body).len();
+    assert_eq!(
+        sync_state(&repo)["uploads"].as_object().unwrap().len(),
+        made
+    );
+}
+
+#[test]
+fn a_push_that_only_deletes_keeps_what_an_earlier_push_still_owes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, main) = repo_with_main(dir.path(), "a.txt", "a");
+    bookmark::set(&mut repo, "old", main).unwrap();
+    let script = Script::default().json(200, info()).echo_push();
+    let client = Client::new(&script, base());
+    push::push(
+        &mut repo,
+        "origin",
+        &client,
+        &["main".to_owned(), "old".to_owned()],
+    )
+    .unwrap();
+
+    let mut state = sync_state(&repo);
+    state["pending"] = json!([main.to_hex()]);
+    std::fs::write(repo.repo_dir().join("sync/origin.json"), state.to_string()).unwrap();
+    bookmark::delete(&mut repo, "old").unwrap();
+    let script = Script::default()
+        .json(200, info())
+        .json(200, json!({"bookmarks": {"main": main.to_hex()}}));
+    let client = Client::new(&script, base());
+    push::push(&mut repo, "origin", &client, &["old".to_owned()]).unwrap();
+    assert_eq!(sync_state(&repo)["pending"], json!([main.to_hex()]));
 }
