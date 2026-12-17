@@ -48,6 +48,9 @@ pub struct Pushed {
     /// Events redacted locally after they were uploaded, which the host
     /// still has: (change, event).
     pub redacted_after_upload: Vec<(ChangeId, u64)>,
+    /// Files the uploaded events' edits left that the commits don't have,
+    /// with what may be a secret. They aren't uploaded, but stay here.
+    pub leftovers: Vec<(ChangeId, crate::removal::Leftover)>,
 }
 
 /// How much of each change's timeline has been uploaded to a remote, and
@@ -300,6 +303,7 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
 
     let mut pushed = Pushed {
         redacted_after_upload: extras.redacted_after_upload.clone(),
+        leftovers: extras.leftovers.clone(),
         ..Pushed::default()
     };
     let parts_of = |group: &[usize]| group.iter().map(|index| &parts[*index]).collect::<Vec<_>>();
@@ -740,6 +744,7 @@ struct Extras {
     items: Vec<Extra>,
     changes: Vec<ChangeId>,
     redacted_after_upload: Vec<(ChangeId, u64)>,
+    leftovers: Vec<(ChangeId, crate::removal::Leftover)>,
 }
 
 /// The reviews of `commits` and the timeline segments of their changes.
@@ -755,6 +760,7 @@ fn plan_extras(repo: &Repo, state: &SyncState, commits: &[(ObjectId, Commit)]) -
     }
     let mut changes = Vec::new();
     let mut redacted_after_upload = Vec::new();
+    let mut leftovers = Vec::new();
     for (_, commit) in commits {
         let change = commit.change_id;
         if changes.contains(&change) {
@@ -775,6 +781,16 @@ fn plan_extras(repo: &Repo, state: &SyncState, commits: &[(ObjectId, Commit)]) -
                 .filter(|event| !done.contains(event))
                 .map(|event| (change, event)),
         );
+        if !events.is_empty() {
+            let local = timeline::events(repo, &change)?;
+            let first = usize::try_from(start).unwrap_or(usize::MAX);
+            let scan = crate::removal::scan_leftovers(repo, &local, first, &commit.tree)?;
+            leftovers.extend(
+                scan.leftovers
+                    .into_iter()
+                    .map(|leftover| (change, leftover)),
+            );
+        }
         if !events.is_empty() || total > start {
             items.push(Extra::Segment {
                 change,
@@ -787,6 +803,7 @@ fn plan_extras(repo: &Repo, state: &SyncState, commits: &[(ObjectId, Commit)]) -
         items,
         changes,
         redacted_after_upload,
+        leftovers,
     })
 }
 
@@ -913,7 +930,7 @@ fn write_objects(repo: &Repo, writer: &mut PackWriter<File>, parts: &[&Part]) ->
     for part in parts {
         for (id, kind) in &part.objects {
             let body = match kind {
-                ObjectKind::Blob => repo.store().read_blob(id)?,
+                ObjectKind::Blob => repo.read_blob(id)?,
                 ObjectKind::Tree => repo.store().read::<Tree>(id)?.encode(),
                 _ => repo.read_commit(id)?.encode(),
             };
@@ -1124,6 +1141,19 @@ fn drop_reviewed_timelines(
         };
         let local = timeline::events(repo, change)?;
         if !host_has_all(&local, &on_host) {
+            continue;
+        }
+        // Its edits may have left files with secrets, which only the local
+        // timeline can name for `butter remove-file`.
+        let tree = commits
+            .iter()
+            .find(|(_, commit)| commit.change_id == *change)
+            .map(|(_, commit)| commit.tree);
+        if let Some(tree) = tree
+            && !crate::removal::scan_leftovers(repo, &local, 0, &tree)?
+                .leftovers
+                .is_empty()
+        {
             continue;
         }
         if timeline::forget_if_length(repo, change, total)? {
