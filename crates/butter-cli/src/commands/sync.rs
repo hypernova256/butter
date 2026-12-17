@@ -76,7 +76,7 @@ pub fn remote(global: &ui::Global, args: RemoteArgs) -> Result<()> {
             }
         }
         RemoteCommand::Clean { name } => {
-            let repo = ui::open_repo(global)?;
+            let repo = ui::open_repo_to_read(global)?;
             let https = https_for(&repo, &name)?;
             let client = connect(&repo, &name, &https, true)?;
             let left = push::clean_uploads(&repo, &name, &client)?;
@@ -90,7 +90,7 @@ pub fn remote(global: &ui::Global, args: RemoteArgs) -> Result<()> {
             }
         }
         RemoteCommand::Remove { name } => {
-            let mut repo = ui::open_repo(global)?;
+            let mut repo = ui::open_repo_to_read(global)?;
             let leftover = remote::remove(&mut repo, &name)?;
             println!("Removed {}", ui::printable(&name));
             if !leftover.is_empty() {
@@ -110,7 +110,7 @@ pub fn remote(global: &ui::Global, args: RemoteArgs) -> Result<()> {
 }
 
 pub fn fetch(global: &ui::Global, args: FetchArgs) -> Result<()> {
-    let mut repo = ui::open_repo(global)?;
+    let mut repo = ui::open_repo_to_read(global)?;
     let https = https_for(&repo, &args.remote)?;
     // Public repositories need no sign-in; others answer 401.
     let client = connect(&repo, &args.remote, &https, false)?;
@@ -145,7 +145,7 @@ pub fn fetch(global: &ui::Global, args: FetchArgs) -> Result<()> {
 }
 
 pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
-    let mut repo = ui::open_repo(global)?;
+    let mut repo = ui::open_repo_to_read(global)?;
     let https = https_for(&repo, &args.remote)?;
     let client = connect(&repo, &args.remote, &https, true)?;
     // The client signs in again by itself if the session expires.
