@@ -403,6 +403,8 @@ fixed before sync brings in other people's trees.
   provide reliably. Repositories and workspaces must be on local disks.
 - Undo and redo read the whole operation log each time. That will get slow
   for long-lived repositories.
+- A view's heads can include commits that have visible descendants, such as
+  after an undo. Nothing depends on heads being minimal yet, but sync will.
 - Checkout relies on name checks to stay out of `.butter`. It should also
   refuse to enter any directory with the same device and inode as `.butter`.
 
