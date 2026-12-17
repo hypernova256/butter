@@ -1,6 +1,7 @@
 use std::io::Write;
 
 use anyhow::Result;
+use butter_core::review;
 use butter_core::revision::visible_commits;
 use butter_store::ObjectId;
 
@@ -36,7 +37,19 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
         } else {
             ""
         };
-        writeln!(out, "│  {empty}{}", ui::title(commit))?;
+        let mut reviewers: Vec<String> = Vec::new();
+        for review in review::reviews(&repo, commit)? {
+            let name = ui::printable(&review.reviewer.name);
+            if !reviewers.contains(&name) {
+                reviewers.push(name);
+            }
+        }
+        let reviewed = if reviewers.is_empty() {
+            String::new()
+        } else {
+            format!(" (reviewed by {})", reviewers.join(", "))
+        };
+        writeln!(out, "│  {empty}{}{reviewed}", ui::title(commit))?;
     }
     if commits.len() < limit {
         writeln!(out, "◆  {}", ui::commit_line(&repo, &ObjectId::ROOT)?)?;

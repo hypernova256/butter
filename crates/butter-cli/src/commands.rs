@@ -9,6 +9,7 @@ pub mod note;
 pub mod op;
 pub mod peek;
 pub mod redo;
+pub mod review;
 pub mod shell;
 pub mod status;
 pub mod timeline;

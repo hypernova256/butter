@@ -94,6 +94,11 @@ impl TestRepo {
         String::from_utf8(output.stderr).unwrap()
     }
 
+    /// The global config file butter reads.
+    pub fn global_config(&self) -> PathBuf {
+        self.config_home.join("butter/butter.toml")
+    }
+
     /// Adds `text` to the global config file.
     pub fn add_global_config(&self, text: &str) {
         let path = self.config_home.join("butter/butter.toml");

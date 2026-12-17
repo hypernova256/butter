@@ -1,0 +1,144 @@
+mod common;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+use butter_core::repo::Repo;
+use butter_core::review::{self, test_support::SoftwareSecurityKey};
+use butter_core::revision::resolve;
+use common::TestRepo;
+
+/// Makes a software stand-in for a security key your review key.
+fn with_review_key(repo: &TestRepo) -> SoftwareSecurityKey {
+    let key = SoftwareSecurityKey::new(3);
+    let path = repo.home.join("id_ed25519_sk");
+    fs::write(
+        path.with_extension("pub"),
+        key.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+    repo.add_global_config(&format!("[review]\nkey = {:?}\n", path));
+    key
+}
+
+/// Signs a review of `revision` the way `butter review` does, but with the
+/// software key instead of ssh-keygen.
+fn sign_review(repo: &TestRepo, key: &SoftwareSecurityKey, revision: &str) {
+    let core = Repo::open_for_reading(&repo.root, Some(&repo.global_config())).unwrap();
+    let id = resolve(&core, revision).unwrap();
+    let payload = review::payload(&core, &id).unwrap();
+    let signature = key.sign(payload.encode().as_bytes(), true);
+    review::record(&core, &payload, &signature).unwrap();
+}
+
+fn reviewed_line(repo: &TestRepo) -> String {
+    repo.butter(&["log", "-n", "1"])
+        .lines()
+        .nth(1)
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn review_needs_a_configured_security_key() {
+    let repo = TestRepo::new();
+    let stderr = repo.butter_fails(&["review"]);
+    assert!(stderr.contains("set your security key first"), "{stderr}");
+
+    fs::write(
+        repo.home.join("id_ed25519.pub"),
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtkHRpKJjvL9GaoIgN86V9wP3Q6YyoD8y6R1z3wF0wK\n",
+    )
+    .unwrap();
+    repo.add_global_config("[review]\nkey = \"~/id_ed25519\"\n");
+    let stderr = repo.butter_fails(&["review"]);
+    assert!(stderr.contains("isn't a security key"), "{stderr}");
+}
+
+#[test]
+fn review_rejects_whatever_ssh_keygen_returns_unless_it_verifies() {
+    let repo = TestRepo::new();
+    with_review_key(&repo);
+    repo.write("a", "one");
+
+    // A stand-in ssh-keygen that records how it was called.
+    let bin = repo.home.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let fake = bin.join("ssh-keygen");
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho \"$@\" > {0}/args\ncat > {0}/message\necho forged\n",
+            repo.home.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let output = repo
+        .command(&["review"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("isn't an SSH signature"), "{stderr}");
+
+    let args = fs::read_to_string(repo.home.join("args")).unwrap();
+    assert!(args.contains("-Y sign -n butter-review -f"), "{args}");
+    assert!(args.trim_end().ends_with("/home/id_ed25519_sk"), "{args}");
+    let message = fs::read_to_string(repo.home.join("message")).unwrap();
+    assert!(
+        message.starts_with("butter review v1\nchange "),
+        "{message}"
+    );
+    assert!(message.contains("\nreviewer Test User\n"), "{message}");
+    assert!(!reviewed_line(&repo).contains("reviewed by"));
+}
+
+#[test]
+fn log_shows_who_reviewed_until_the_change_is_edited() {
+    let repo = TestRepo::new();
+    let key = with_review_key(&repo);
+    repo.write("a", "one");
+    repo.butter(&["status"]);
+    sign_review(&repo, &key, "@");
+    assert!(
+        reviewed_line(&repo).ends_with("(reviewed by Test User)"),
+        "{}",
+        reviewed_line(&repo)
+    );
+
+    repo.write("a", "two");
+    assert!(!reviewed_line(&repo).contains("reviewed by"));
+}
+
+#[test]
+fn reviews_from_keys_not_in_the_global_config_dont_count() {
+    let repo = TestRepo::new();
+    let key = with_review_key(&repo);
+    repo.write("a", "one");
+    repo.butter(&["status"]);
+    sign_review(&repo, &key, "@");
+
+    // Swapping in another key, as an agent editing the config might,
+    // doesn't make the old review count for it, and vice versa.
+    let other = SoftwareSecurityKey::new(4);
+    fs::write(
+        repo.home.join("id_ed25519_sk.pub"),
+        other.public_key().to_openssh().unwrap(),
+    )
+    .unwrap();
+    assert!(!reviewed_line(&repo).contains("reviewed by"));
+
+    // A repository's own config can't add reviewers.
+    repo.write(
+        ".butter.override.toml",
+        &format!(
+            "[[review.reviewers]]\nname = \"Agent\"\nkey = \"{}\"\n",
+            key.public_key().to_openssh().unwrap()
+        ),
+    );
+    assert!(!reviewed_line(&repo).contains("reviewed by"));
+}
