@@ -241,12 +241,22 @@ pub fn scan_scope(
         .filter(|file| file.links > 1)
         .map(|file| file.inode)
         .collect();
+    // A linked name removed, or replaced by another file, as by an editor
+    // saving through a rename, leaves its old inode's other names behind.
     linked.extend(
         removed
             .iter()
             .filter_map(|path| known.get(path))
             .filter(|file| file.linked)
             .map(|file| file.inode),
+    );
+    linked.extend(
+        found
+            .iter()
+            .chain(&still_tracked)
+            .filter_map(|file| known.get(&file.path).map(|known| (known, file.inode)))
+            .filter(|(known, inode)| known.linked && known.inode != *inode)
+            .map(|(known, _)| known.inode),
     );
     for path in &scope.changed {
         if seen.contains(path) || known.contains_key(path) {
@@ -1027,6 +1037,26 @@ mod tests {
             scope(&["c.txt", "hidden.log"]),
         )
         .unwrap();
+        let full = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
+        assert_eq!(partial.tree_id, full.tree_id);
+    }
+
+    #[test]
+    fn replacing_a_hard_linked_name_after_editing_it_is_seen_through_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let root = repo.root().to_owned();
+        write(&root, "a.txt", "shared");
+        fs::hard_link(root.join("a.txt"), root.join("b.txt")).unwrap();
+        let previous = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
+
+        // Edited through `a.txt`, then `a.txt` replaced, as an editor saving
+        // through a rename does.
+        write(&root, "a.txt", "shared, edited");
+        write(&root, "tmp", "replacement");
+        fs::rename(root.join("tmp"), root.join("a.txt")).unwrap();
+        let partial =
+            partial_scan(repo.store(), &root, previous, scope(&["a.txt", "tmp"])).unwrap();
         let full = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
         assert_eq!(partial.tree_id, full.tree_id);
     }

@@ -28,10 +28,12 @@ use butter_store::{EntryKind, ObjectId};
 use crate::error::{Error, Result, io_error};
 use crate::tree::MAX_PATH_LEN;
 
-const FORMAT_VERSION: u8 = 3;
+/// Version 3 was a development form with another layout, which no longer
+/// loads.
+const FORMAT_VERSION: u8 = 4;
 
 /// Version 2 kept every entry in `state` itself. It still loads, and the
-/// next save writes version 3.
+/// next save writes the current form.
 const FORMAT_VERSION_WHOLE: u8 = 2;
 
 /// Version 1 had no change times either. Its entries load with a change
@@ -100,7 +102,7 @@ struct Header {
     changes: BTreeMap<Vec<u8>, Option<FileState>>,
 }
 
-/// `state` in either form: a version 3 header, or an older whole state.
+/// `state` in either form: a header, or an older whole state.
 enum Saved {
     Header(Header),
     Whole(State),
@@ -252,10 +254,12 @@ fn decode_saved(data: &[u8]) -> std::result::Result<Saved, DecodeError> {
             let mut files = BTreeMap::new();
             for _ in 0..count {
                 let path = r.bytes()?.to_vec();
-                if !is_valid_path(&path) {
-                    return Err(DecodeError::new("an invalid path"));
+                let file = read_file_state(&mut r, version)?;
+                // Names reserved or limited since: no scan finds them, so
+                // they're no longer tracked, as a rebuilt tree would have it.
+                if is_valid_path(&path) {
+                    files.insert(path, file);
                 }
-                files.insert(path, read_file_state(&mut r, version)?);
             }
             Saved::Whole(State {
                 commit_id,

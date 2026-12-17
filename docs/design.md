@@ -578,7 +578,9 @@ changed paths, rewrites only the trees on the way to them, and saves only
 the small file. After 4,096 changed entries, a save writes a new base. The
 base carries a hash of its contents, checked whenever it's read whole, and
 a full scan with a watcher rebuilds the tree from every file, in case
-partial updates ever drift from them.
+partial updates ever drift from them. That roughly doubles the full scan,
+to about 150 ms on 100,000 files, every five minutes and after an ignore
+file changes.
 
 Creating a workspace doesn't use copy-on-write clones yet. It writes every
 file from the store and syncs it to disk, which takes about 1.8 seconds for
@@ -704,7 +706,10 @@ descendants, which nothing depends on, since sync uses bookmarks.
 - The watcher inherits any open files the command that started it didn't
   mark close-on-exec.
 - An edit to a hard-linked file reads the whole table of the working-copy
-  state to find its other names, about 13 ms on 100,000 files.
+  state to find its other names, about 13 ms on 100,000 files. An edit
+  through a link made and removed between two commands, such as
+  `ln a t; echo x >> t; rm t`, waits for the next full scan, since nothing
+  left says which file `t` was.
 - If butter stops between recording a snapshot's commit and saving the
   working-copy state, and the files are then changed back exactly, the next
   command takes them for an unfinished checkout and redoes the edit. The
