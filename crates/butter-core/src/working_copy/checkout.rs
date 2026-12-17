@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -70,8 +70,7 @@ pub(crate) fn checkout(
     expect: Expect,
 ) -> Result<BTreeMap<Vec<u8>, FileState>> {
     let changes = diff_trees(store, from, to)?;
-    let root_dir = rustix::fs::open(root, DIR_FLAGS, Mode::empty())
-        .map_err(|err| checkout_error(root.as_os_str().as_bytes(), "open", err))?;
+    let root_dir = Root::open(root, repo_dir)?;
     let tmp_path = repo_dir.join(CHECKOUT_TMP_DIR);
     match std::fs::create_dir(&tmp_path) {
         Ok(()) => {}
@@ -145,7 +144,7 @@ fn written_files_synced() -> bool {
 /// Writes one file into place and returns its new state.
 fn write_file(
     store: &Store,
-    root_dir: &OwnedFd,
+    root_dir: &Root,
     tmp_dir: &OwnedFd,
     path: &[u8],
     entry: FileEntry,
@@ -177,7 +176,7 @@ fn write_file(
 /// it changes anything.
 fn preflight(
     store: &Store,
-    root_dir: &OwnedFd,
+    root_dir: &Root,
     tmp_dir: &OwnedFd,
     to: &ObjectId,
     changes: &[Change],
@@ -253,7 +252,7 @@ fn preflight(
 /// Checks that the file on disk at a changed path is one checkout expects,
 /// so it never overwrites or deletes anything it can't restore.
 fn check_on_disk(
-    root_dir: &OwnedFd,
+    root_dir: &Root,
     change: &Change,
     files: &BTreeMap<Vec<u8>, FileState>,
     expect: Expect,
@@ -304,7 +303,7 @@ fn check_on_disk(
 
 /// Hashes the file at `path` as a blob, noting whether it's a symlink.
 fn read_on_disk(
-    root_dir: &OwnedFd,
+    root_dir: &Root,
     path: &[u8],
     file_type: FileType,
 ) -> io::Result<Option<(bool, ObjectId)>> {
@@ -333,7 +332,7 @@ fn read_on_disk(
 }
 
 /// `lstat` of `path` below the root, or `None` if it doesn't exist.
-fn stat_at(root_dir: &OwnedFd, path: &[u8]) -> Result<Option<Stat>> {
+fn stat_at(root_dir: &Root, path: &[u8]) -> Result<Option<Stat>> {
     let (parent, name) = split_parent(path);
     let dir = match open_dir(root_dir, parent, false) {
         Ok(Some(dir)) => dir,
@@ -393,6 +392,12 @@ fn inode(stat: &Stat) -> u64 {
     stat.st_ino as u64
 }
 
+/// A file's device and inode. The field types differ between platforms.
+#[allow(clippy::unnecessary_cast)]
+fn identity(stat: &Stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
 fn split_parent(path: &[u8]) -> (&[u8], &[u8]) {
     match path.iter().rposition(|&byte| byte == b'/') {
         Some(index) => (&path[..index], &path[index + 1..]),
@@ -400,10 +405,41 @@ fn split_parent(path: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
+/// The working copy's root directory, and the `.butter` directories checkout
+/// must never write into.
+pub(crate) struct Root {
+    fd: OwnedFd,
+    /// The device and inode of this workspace's `.butter` and the shared
+    /// one. Names can't reach them, since trees can't hold `.butter`, but a
+    /// hard link or a renamed directory could, so checkout also compares
+    /// identities.
+    forbidden: Vec<(u64, u64)>,
+}
+
+impl Root {
+    fn open(root: &Path, repo_dir: &Path) -> Result<Root> {
+        let fd = rustix::fs::open(root, DIR_FLAGS, Mode::empty())
+            .map_err(|err| checkout_error(root.as_os_str().as_bytes(), "open", err))?;
+        let forbidden = [root.join(crate::repo::REPO_DIR), repo_dir.to_owned()]
+            .iter()
+            .filter_map(|dir| rustix::fs::stat(dir).ok())
+            .map(|stat| identity(&stat))
+            .collect();
+        Ok(Root { fd, forbidden })
+    }
+}
+
+impl AsFd for Root {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
 /// Opens the directory at `path` below `root` without following symlinks.
-/// Returns `None` if it doesn't exist and `create` is false.
-fn open_dir(root: &OwnedFd, path: &[u8], create: bool) -> Result<Option<OwnedFd>> {
-    let mut dir = rustix::io::dup(root).map_err(|err| checkout_error(b".", "open", err))?;
+/// Returns `None` if it doesn't exist and `create` is false. Refuses to
+/// open a `.butter` directory, by identity as well as by name.
+fn open_dir(root: &Root, path: &[u8], create: bool) -> Result<Option<OwnedFd>> {
+    let mut dir = rustix::io::dup(&root.fd).map_err(|err| checkout_error(b".", "open", err))?;
     if path.is_empty() {
         return Ok(Some(dir));
     }
@@ -431,6 +467,18 @@ fn open_dir(root: &OwnedFd, path: &[u8], create: bool) -> Result<Option<OwnedFd>
             }
             Err(err) => return Err(checkout_error(path, "open directory", err)),
         };
+        let stat =
+            rustix::fs::fstat(&dir).map_err(|err| checkout_error(path, "open directory", err))?;
+        if root
+            .forbidden
+            .contains(&(stat.st_dev as u64, stat.st_ino as u64))
+        {
+            return Err(checkout_error(
+                path,
+                "use directory",
+                "it's butter's own directory",
+            ));
+        }
     }
     Ok(Some(dir))
 }
@@ -457,4 +505,28 @@ fn write_tmp(dir: &impl AsFd, name: &str, kind: EntryKind, contents: &[u8]) -> i
         file.sync_all()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_enters_a_directory_that_is_butters_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("alias/inner")).unwrap();
+        std::fs::create_dir(root.join("fine")).unwrap();
+        let mut root_dir = Root::open(root, &root.join("missing")).unwrap();
+        // Stands in for a bind mount or other alias of `.butter`.
+        let stat = rustix::fs::stat(root.join("alias")).unwrap();
+        root_dir.forbidden.push(identity(&stat));
+
+        assert!(open_dir(&root_dir, b"fine", false).unwrap().is_some());
+        for path in [&b"alias"[..], b"alias/inner", b"alias/new"] {
+            let err = open_dir(&root_dir, path, true).unwrap_err().to_string();
+            assert!(err.contains("butter's own directory"), "{err}");
+        }
+        assert!(!root.join("alias/new").exists());
+    }
 }
