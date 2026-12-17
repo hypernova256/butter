@@ -83,13 +83,28 @@ pub fn short_commit_id(id: &ObjectId) -> String {
 pub fn printable(text: &str) -> String {
     text.chars()
         .map(|c| {
-            if c.is_control() && c != '\t' {
+            if (c.is_control() && c != '\t') || is_invisible_format(c) {
                 c.escape_unicode().to_string()
             } else {
                 c.to_string()
             }
         })
         .collect()
+}
+
+/// Characters that change how text around them is shown without showing
+/// themselves: bidirectional overrides, which can make text read in a
+/// different order than it is stored, and zero-width characters.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 /// A path from a tree, ready to print.
@@ -186,5 +201,8 @@ mod tests {
         assert_eq!(printable("plain\ttext"), "plain\ttext");
         assert_eq!(printable("evil\u{1b}[2J"), "evil\\u{1b}[2J");
         assert_eq!(printable_path(b"a\nb"), "a\\u{a}b");
+        assert_eq!(printable("safe\u{202e}txt.exe"), "safe\\u{202e}txt.exe");
+        assert_eq!(printable("zero\u{200b}width"), "zero\\u{200b}width");
+        assert_eq!(printable("café ✓"), "café ✓");
     }
 }
