@@ -273,17 +273,44 @@ pub fn scan_scope(
     // An edit through a name recorded as linked, with all of the file's
     // names listed, needn't read every entry to find the others: the
     // inode's names, and how many the file has now.
+    // Vouching must be unanimous: inode numbers repeat across devices, so
+    // anything else asking about the same number, such as a new name or a
+    // removed one, may be another file's, which only reading every entry
+    // finds.
     let mut vouched: HashMap<u64, u64> = HashMap::new();
+    let mut unvouched: HashSet<u64> = HashSet::new();
     for file in found.iter().chain(&still_tracked) {
-        if file.links > 1
-            && known
-                .get(&file.path)
-                .is_some_and(|known| known.linked && known.inode == file.inode)
+        let known = known.get(&file.path);
+        if let Some(known) = known
+            && known.linked
+            && known.inode != file.inode
         {
-            let names = vouched.entry(file.inode).or_default();
-            *names = (*names).max(file.links);
+            unvouched.insert(known.inode);
+        }
+        if file.links > 1 {
+            if known.is_some_and(|known| known.linked && known.inode == file.inode) {
+                let names = vouched.entry(file.inode).or_default();
+                *names = (*names).max(file.links);
+            } else {
+                unvouched.insert(file.inode);
+            }
         }
     }
+    unvouched.extend(
+        removed
+            .iter()
+            .filter_map(|path| known.get(path))
+            .map(|file| file.inode),
+    );
+    for path in &scope.changed {
+        if seen.contains(path) || known.contains_key(path) {
+            continue;
+        }
+        if let Ok(metadata) = fs::symlink_metadata(root.join(OsStr::from_bytes(path))) {
+            unvouched.insert(metadata.ino());
+        }
+    }
+    vouched.retain(|inode, _| !unvouched.contains(inode));
     if !linked.is_empty() {
         for (path, file) in previous.with_inodes(&linked, &vouched)? {
             if scope.covers(&path) {
@@ -1296,5 +1323,56 @@ mod tests {
         ];
         share_links(&mut found);
         assert!(found.iter().all(|file| file.links == 2));
+    }
+
+    /// The same inode number on two devices: a name newly linked on one is
+    /// never vouched for by a linked file on the other. Needs mounts, so it
+    /// runs only as `unshare -Urm cargo test -- --ignored two_devices`.
+    #[test]
+    #[ignore = "needs tmpfs mounts; run under unshare -Urm"]
+    fn the_same_inode_number_on_two_devices_is_never_taken_for_one_file() {
+        use std::os::unix::fs::MetadataExt;
+        for same_batch in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let repo = Repo::init(dir.path(), None).unwrap();
+            let root = repo.root().to_owned();
+            for mount in ["m1", "m2"] {
+                fs::create_dir(root.join(mount)).unwrap();
+                let mounted = std::process::Command::new("mount")
+                    .args(["-t", "tmpfs", "tmpfs"])
+                    .arg(root.join(mount))
+                    .status()
+                    .unwrap();
+                assert!(mounted.success());
+            }
+            write(&root, "m1/p", "p");
+            fs::hard_link(root.join("m1/p"), root.join("m1/p2")).unwrap();
+            rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT))
+                .save(workspace.path())
+                .unwrap();
+            // Recorded alone by a scan that sees only it.
+            write(&root, "m2/q", "q");
+            let inode = |path: &str| fs::metadata(root.join(path)).unwrap().ino();
+            assert_eq!(inode("m1/p"), inode("m2/q"), "inode numbers collide");
+            indexed_scan(&repo, workspace.path(), &["m2/q"]);
+
+            fs::hard_link(root.join("m2/q"), root.join("m2/q2")).unwrap();
+            if same_batch {
+                fs::write(root.join("m1/p"), "p, edited").unwrap();
+                indexed_scan(&repo, workspace.path(), &["m2/q2", "m1/p"]);
+            } else {
+                indexed_scan(&repo, workspace.path(), &["m2/q2"]);
+            }
+            fs::write(root.join("m2/q2"), "q, edited").unwrap();
+            let partial = indexed_scan(&repo, workspace.path(), &["m2/q2"]);
+            let full = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
+            assert_eq!(partial, full.tree_id, "same batch: {same_batch}");
+            for mount in ["m1", "m2"] {
+                let _ = std::process::Command::new("umount")
+                    .arg(root.join(mount))
+                    .status();
+            }
+        }
     }
 }
