@@ -42,7 +42,12 @@ impl TestRepo {
     }
 
     pub fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::cargo_bin("butter").unwrap();
+        Command::from_std(self.std_command(args))
+    }
+
+    /// A command to spawn and control directly, such as to kill it.
+    pub fn std_command(&self, args: &[&str]) -> std::process::Command {
+        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin!("butter"));
         command
             .args(args)
             .current_dir(&self.root)
