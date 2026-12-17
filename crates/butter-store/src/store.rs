@@ -170,6 +170,76 @@ impl Store {
         self.write_raw(ObjectKind::Blob, data)
     }
 
+    /// Stores a blob read from `reader`, hashing and compressing it in
+    /// chunks so a large file never has to fit in memory.
+    pub fn write_blob_from(&self, mut reader: impl Read) -> Result<ObjectId> {
+        let tmp = self
+            .staging_dir()?
+            .join(format!("incoming-{}", random_suffix()));
+        let result = (|| -> Result<ObjectId> {
+            let context = || format!("writing {}", tmp.display());
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(io_error(context()))?;
+            let mut encoder =
+                zstd::Encoder::new(file, COMPRESSION_LEVEL).map_err(io_error(context()))?;
+            encoder
+                .write_all(&[ObjectKind::Blob.tag()])
+                .map_err(io_error(context()))?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(ObjectKind::Blob.name().as_bytes());
+            hasher.update(&[0]);
+
+            let mut buffer = vec![0; 256 * 1024];
+            let mut size: u64 = 0;
+            loop {
+                let read = match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(io_error("reading a file to store")(err)),
+                };
+                size += read as u64;
+                if size > MAX_BLOB_SIZE {
+                    return Err(StoreError::TooLarge {
+                        kind: ObjectKind::Blob.name(),
+                        size,
+                        max: MAX_BLOB_SIZE,
+                    });
+                }
+                hasher.update(&buffer[..read]);
+                encoder
+                    .write_all(&buffer[..read])
+                    .map_err(io_error(context()))?;
+            }
+            encoder.finish().map_err(io_error(context()))?;
+            Ok(ObjectId::from_bytes(*hasher.finalize().as_bytes()))
+        })();
+
+        let id = match result {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+        };
+        if self.contains(&id) {
+            let _ = fs::remove_file(&tmp);
+            return Ok(id);
+        }
+        match self.staged().entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(tmp);
+            }
+            Entry::Occupied(_) => {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        Ok(id)
+    }
+
     fn write_raw(&self, kind: ObjectKind, body: &[u8]) -> Result<ObjectId> {
         let size = body.len() as u64;
         if size > max_size(kind) {
@@ -512,6 +582,21 @@ mod tests {
             store.check(&blob),
             Err(StoreError::Corrupt { .. })
         ));
+    }
+
+    #[test]
+    fn streamed_blobs_match_blobs_written_whole() {
+        let (_dir, store) = store();
+        let contents: Vec<u8> = (0..1_000_000u32).flat_map(|n| n.to_le_bytes()).collect();
+        let streamed = store.write_blob_from(contents.as_slice()).unwrap();
+        assert_eq!(streamed, ObjectId::hash(ObjectKind::Blob, &contents));
+        assert_eq!(store.write_blob(&contents).unwrap(), streamed);
+        store.flush().unwrap();
+        assert_eq!(store.read_blob(&streamed).unwrap(), contents);
+        assert_eq!(
+            store.write_blob_from(&b""[..]).unwrap(),
+            ObjectId::hash(ObjectKind::Blob, b"")
+        );
     }
 
     #[test]
