@@ -490,6 +490,29 @@ impl Repo {
         Ok(())
     }
 
+    /// Records an operation like [`Repo::transact`], taking the workspace's
+    /// lock back for it if this gave the lock up, and giving it up again
+    /// after. For commands that let go of the workspace while they wait on
+    /// a host, so hooks and other commands can use it meanwhile.
+    ///
+    /// The lock is waited for while the caller may hold a remote's lock, so
+    /// nothing may wait for a remote's lock while holding a workspace's.
+    pub fn transact_relocking(
+        &mut self,
+        description: impl Into<String>,
+        revert: Option<Revert>,
+        edit: impl FnOnce(&mut View) -> Result<()>,
+    ) -> Result<ObjectId> {
+        if self.workspace_lock.is_some() {
+            return self.transact(description, revert, edit);
+        }
+        let lock_path = self.workspace_dir.join(WORKSPACE_LOCK_FILE);
+        self.workspace_lock = Some(lock_file(&lock_path, &mut || {})?);
+        let recorded = self.transact(description, revert, edit);
+        self.workspace_lock = None;
+        recorded
+    }
+
     /// Takes the repository-wide lock held while an operation is recorded.
     pub(crate) fn lock_operations(&self) -> Result<File> {
         lock_file(&self.repo_dir.join(OP_LOCK_FILE), &mut || {})
@@ -934,6 +957,30 @@ mod tests {
         assert!(matches!(
             Repo::open(dir.path(), None, &mut || {}),
             Err(Error::NotARepository(_))
+        ));
+    }
+
+    #[test]
+    fn relocking_takes_the_lock_only_to_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repo::init(dir.path(), None).unwrap();
+        repo.unlock_workspace();
+        let other = Repo::try_open(dir.path(), None).unwrap().unwrap();
+        // Another command has the workspace, so recording waits for it.
+        let waiter = std::thread::spawn(move || {
+            repo.transact_relocking("test", None, |_| Ok(())).unwrap();
+            repo
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!waiter.is_finished());
+        drop(other);
+        let repo = waiter.join().unwrap();
+        assert_eq!(repo.operation().description, "test");
+        // And it's let go again after.
+        assert!(Repo::try_open(dir.path(), None).unwrap().is_some());
+        assert!(matches!(
+            repo.check_locked("writing"),
+            Err(Error::NotLocked(_))
         ));
     }
 

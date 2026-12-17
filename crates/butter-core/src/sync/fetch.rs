@@ -172,7 +172,7 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
         }
     }
     if !fetched.moved.is_empty() {
-        repo.transact(format!("fetch from {remote}"), None, |view| {
+        repo.transact_relocking(format!("fetch from {remote}"), None, |view| {
             if bookmarks.is_empty() {
                 view.remote_bookmarks.remove(remote);
             } else {

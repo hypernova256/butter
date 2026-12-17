@@ -194,7 +194,7 @@ pub fn remove(repo: &mut Repo, name: &str) -> Result<Vec<String>> {
     save(repo, remotes)?;
     let leftover = super::push::forget_remote(repo, name)?;
     if repo.view().remote_bookmarks.contains_key(name) {
-        repo.transact(format!("remove remote {name}"), None, |view| {
+        repo.transact_relocking(format!("remove remote {name}"), None, |view| {
             view.remote_bookmarks.remove(name);
             Ok(())
         })?;

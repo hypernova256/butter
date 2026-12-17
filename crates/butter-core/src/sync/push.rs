@@ -389,7 +389,7 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
         .filter(|(name, _)| !name.starts_with(UPLOAD_PREFIX))
         .filter(|(_, target)| matches!(repo.store().kind(target), Ok(ObjectKind::Commit)))
         .collect();
-    repo.transact(format!("push to {remote}"), None, |view| {
+    repo.transact_relocking(format!("push to {remote}"), None, |view| {
         if after.is_empty() {
             view.remote_bookmarks.remove(remote);
         } else {
