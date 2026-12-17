@@ -15,6 +15,10 @@ use crate::error::{Error, Result, io_error};
 
 const FORMAT_VERSION: u8 = 2;
 
+/// Version 1 had no change times. Its entries load with a change time of
+/// zero, which never matches, so the next snapshot rereads every file once.
+const FORMAT_VERSION_WITHOUT_CTIME: u8 = 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileState {
     pub kind: EntryKind,
@@ -93,7 +97,15 @@ impl State {
 
     fn decode(data: &[u8]) -> std::result::Result<Self, DecodeError> {
         let mut r = Reader::new(data);
-        r.version(FORMAT_VERSION)?;
+        let has_ctime = match r.u8()? {
+            FORMAT_VERSION => true,
+            FORMAT_VERSION_WITHOUT_CTIME => false,
+            version => {
+                return Err(DecodeError::new(format!(
+                    "unsupported format version {version}"
+                )));
+            }
+        };
         let commit_id = r.object_id()?;
         let tree_id = r.object_id()?;
         let snapshot_time_ns = r.i64()?;
@@ -107,7 +119,7 @@ impl State {
                 kind,
                 size: r.u64()?,
                 mtime_ns: r.i64()?,
-                ctime_ns: r.i64()?,
+                ctime_ns: if has_ctime { r.i64()? } else { 0 },
                 inode: r.u64()?,
                 id: r.object_id()?,
             };
@@ -145,6 +157,24 @@ mod tests {
         );
         state.save(dir.path()).unwrap();
         assert_eq!(State::load(dir.path()).unwrap(), state);
+
+        // A version 1 state, which had no change times, still loads.
+        let mut old = Writer::default();
+        old.u8(FORMAT_VERSION_WITHOUT_CTIME);
+        old.object_id(&state.commit_id);
+        old.object_id(&state.tree_id);
+        old.i64(state.snapshot_time_ns);
+        old.length(1);
+        old.bytes(b"src/main.rs");
+        old.u8(EntryKind::Executable.tag());
+        old.u64(42);
+        old.i64(-5);
+        old.u64(9);
+        old.object_id(&ObjectId::from_bytes([3; 32]));
+        fs::write(state_path(dir.path()), old.into_bytes()).unwrap();
+        let loaded = State::load(dir.path()).unwrap();
+        assert_eq!(loaded.files[&b"src/main.rs".to_vec()].ctime_ns, 0);
+        assert_eq!(loaded.files[&b"src/main.rs".to_vec()].size, 42);
 
         fs::write(state_path(dir.path()), b"garbage").unwrap();
         assert!(matches!(State::load(dir.path()), Err(Error::Damaged(_))));
