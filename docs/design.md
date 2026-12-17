@@ -387,8 +387,6 @@ workspaces run at the same time.
 A security review of milestone 1 found these remaining items. Each should be
 fixed before sync brings in other people's trees.
 
-- Snapshots read whole files into memory, several at a time. Large files
-  should stream through hashing and compression instead.
 - The store skips writing an object whose file already exists, so a damaged
   object is never repaired. `butter verify` finds damaged and missing
   objects, but sync must also verify objects before storing them.

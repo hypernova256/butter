@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -111,7 +111,7 @@ pub fn scan(store: &Store, root: &Path, previous: State) -> Result<Scan> {
         .filter(|file| !unchanged(file))
         .map(|file| {
             let full_path = root.join(OsStr::from_bytes(&file.path));
-            let Some(contents) = read_contents(&full_path, file.kind)? else {
+            let Some(id) = store_contents(store, &full_path, file.kind)? else {
                 // Deleted since the walk found it.
                 return Ok((file.path, None));
             };
@@ -121,7 +121,7 @@ pub fn scan(store: &Store, root: &Path, previous: State) -> Result<Scan> {
                 mtime_ns: file.mtime_ns,
                 ctime_ns: file.ctime_ns,
                 inode: file.inode,
-                id: store.write_blob(&contents)?,
+                id,
             };
             Ok((file.path, Some(state)))
         })
@@ -236,40 +236,53 @@ fn describe(path: Vec<u8>, metadata: &Metadata) -> Option<Found> {
     })
 }
 
-/// Reads a file's contents, or a symlink's target. Returns `None` if the
+/// Stores a file's contents, or a symlink's target. Returns `None` if the
 /// file is gone or is no longer the kind the walk saw; the next scan will
 /// see it as it is then.
-fn read_contents(path: &Path, kind: EntryKind) -> Result<Option<Vec<u8>>> {
-    let result = match kind {
+fn store_contents(store: &Store, path: &Path, kind: EntryKind) -> Result<Option<ObjectId>> {
+    let opened = match kind {
         EntryKind::Symlink => {
-            fs::read_link(path).map(|target| Some(target.as_os_str().as_bytes().to_vec()))
+            fs::read_link(path).map(|target| Contents::Symlink(target.into_os_string()))
         }
-        _ => read_regular_file(path),
+        _ => open_regular_file(path).map(|file| match file {
+            Some(file) => Contents::File(file),
+            None => Contents::Gone,
+        }),
     };
-    match result {
-        Ok(contents) => Ok(contents),
-        Err(err) if is_missing(&err) || err.raw_os_error() == Some(Errno::LOOP.raw_os_error()) => {
-            Ok(None)
-        }
-        Err(err) => Err(io_error(format!("reading {}", path.display()))(err)),
-    }
+    let contents = match opened {
+        Ok(contents) => contents,
+        Err(err) if is_gone(&err) => Contents::Gone,
+        Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
+    };
+    Ok(match contents {
+        Contents::Symlink(target) => Some(store.write_blob(target.as_bytes())?),
+        Contents::File(file) => Some(store.write_blob_from(file)?),
+        Contents::Gone => None,
+    })
 }
 
-/// Reads a regular file without following a symlink or blocking on a FIFO
-/// that replaced it since the walk.
-fn read_regular_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+enum Contents {
+    Symlink(std::ffi::OsString),
+    File(fs::File),
+    Gone,
+}
+
+/// Whether reading a path failed because it's gone or became a symlink.
+fn is_gone(err: &io::Error) -> bool {
+    is_missing(err) || err.raw_os_error() == Some(Errno::LOOP.raw_os_error())
+}
+
+/// Opens a regular file without following a symlink or blocking on a FIFO
+/// that replaced it since the walk. Returns `None` if it isn't a regular
+/// file anymore.
+fn open_regular_file(path: &Path) -> io::Result<Option<fs::File>> {
     let fd = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let mut file = fs::File::from(fd);
-    if !file.metadata()?.is_file() {
-        return Ok(None);
-    }
-    let mut contents = Vec::new();
-    file.read_to_end(&mut contents)?;
-    Ok(Some(contents))
+    let file = fs::File::from(fd);
+    Ok(file.metadata()?.is_file().then_some(file))
 }
 
 fn walk(root: &Path) -> Result<(Vec<Found>, Vec<Skipped>)> {
