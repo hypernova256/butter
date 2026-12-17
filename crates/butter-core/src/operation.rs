@@ -32,29 +32,9 @@ pub fn log(repo: &Repo) -> Result<Vec<(ObjectId, Operation)>> {
 /// updates the files on disk. Returns the operation that was undone.
 pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
     let log = log(repo)?;
-    let workspace = repo.workspace_name();
-    let mut undone = HashSet::new();
-    let mut redone = HashSet::new();
-    let mut target = None;
-    for (id, operation) in &log {
-        match operation.revert {
-            Some(Revert::Redo(undo)) => {
-                redone.insert(undo);
-            }
-            Some(Revert::Undo(undone_id)) => {
-                if !redone.contains(id) {
-                    undone.insert(undone_id);
-                }
-                continue;
-            }
-            None => {}
-        }
-        if operation.workspace == workspace && !undone.contains(id) {
-            target = Some((*id, operation.clone()));
-            break;
-        }
-    }
-    let (target_id, target) = target.ok_or(Error::NothingToUndo)?;
+    let stacks = Stacks::replay(&log, repo.workspace_name());
+    let target_id = *stacks.undoable.last().ok_or(Error::NothingToUndo)?;
+    let target: Operation = repo.store().read(&target_id)?;
     let parent_id = *target.parents.first().ok_or(Error::NothingToUndo)?;
     let parent: Operation = repo.store().read(&parent_id)?;
 
@@ -75,27 +55,9 @@ pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
 /// the workspace since. Returns the undo operation that was reversed.
 pub fn redo(repo: &mut Repo) -> Result<ObjectId> {
     let log = log(repo)?;
-    let workspace = repo.workspace_name();
-    let mut redone = HashSet::new();
-    let mut target = None;
-    for (id, operation) in &log {
-        if operation.workspace != workspace {
-            continue;
-        }
-        match operation.revert {
-            Some(Revert::Redo(undo)) => {
-                redone.insert(undo);
-            }
-            Some(Revert::Undo(_)) if !redone.contains(id) => {
-                target = Some((*id, operation.clone()));
-                break;
-            }
-            Some(Revert::Undo(_)) => {}
-            // Anything else done after the undos ends what can be redone.
-            None => break,
-        }
-    }
-    let (undo_id, undo) = target.ok_or(Error::NothingToRedo)?;
+    let stacks = Stacks::replay(&log, repo.workspace_name());
+    let undo_id = *stacks.redoable.last().ok_or(Error::NothingToRedo)?;
+    let undo: Operation = repo.store().read(&undo_id)?;
     let parent_id = *undo.parents.first().ok_or(Error::NothingToRedo)?;
     let parent: Operation = repo.store().read(&parent_id)?;
 
@@ -110,6 +72,54 @@ pub fn redo(repo: &mut Repo) -> Result<ObjectId> {
     )?;
     working_copy::update_files(repo)?;
     Ok(undo_id)
+}
+
+/// What undo and redo can act on in one workspace, like an editor's undo
+/// and redo stacks.
+struct Stacks {
+    /// Operations whose effect is in place, newest last. A redo counts, and
+    /// undoing it undoes what it redid.
+    undoable: Vec<ObjectId>,
+    /// Undo operations that can be redone, newest last.
+    redoable: Vec<ObjectId>,
+}
+
+impl Stacks {
+    /// Replays the workspace's operations from `log`, which is newest first.
+    fn replay(log: &[(ObjectId, Operation)], workspace: &str) -> Self {
+        let mut stacks = Stacks {
+            undoable: Vec::new(),
+            redoable: Vec::new(),
+        };
+        let mine = log
+            .iter()
+            .rev()
+            .filter(|(_, op)| op.workspace == workspace && !op.parents.is_empty());
+        for (id, operation) in mine {
+            match operation.revert {
+                None => {
+                    stacks.undoable.push(*id);
+                    // New work ends what can be redone.
+                    stacks.redoable.clear();
+                }
+                Some(Revert::Undo(undone)) => {
+                    remove_last(&mut stacks.undoable, &undone);
+                    stacks.redoable.push(*id);
+                }
+                Some(Revert::Redo(undo)) => {
+                    remove_last(&mut stacks.redoable, &undo);
+                    stacks.undoable.push(*id);
+                }
+            }
+        }
+        stacks
+    }
+}
+
+fn remove_last(ids: &mut Vec<ObjectId>, id: &ObjectId) {
+    if let Some(index) = ids.iter().rposition(|candidate| candidate == id) {
+        ids.remove(index);
+    }
 }
 
 fn short(id: &ObjectId) -> String {

@@ -111,3 +111,30 @@ fn undo_refuses_to_remove_a_workspace() {
     let error = repo.butter_fails(&["undo"]);
     assert!(error.contains("workspace forget agent"), "{error}");
 }
+
+#[test]
+fn undoing_redos_keeps_the_history_straight() {
+    let repo = TestRepo::new();
+    repo.butter(&["new", "-m", "one"]);
+    repo.butter(&["new", "-m", "two"]);
+    let full = repo.butter(&["log"]);
+
+    repo.butter(&["undo"]);
+    repo.butter(&["undo"]);
+    repo.butter(&["redo"]);
+    repo.butter(&["redo"]);
+    assert_eq!(repo.butter(&["log"]).lines().count(), full.lines().count());
+
+    let output = repo.butter(&["undo"]);
+    assert!(output.contains("redo operation"), "{output}");
+    repo.butter(&["undo"]);
+    assert!(!repo.butter(&["log"]).contains("one"));
+    let error = repo.butter_fails(&["undo"]);
+    assert!(error.contains("no earlier operation to undo"), "{error}");
+
+    // And both can be redone again.
+    repo.butter(&["redo"]);
+    repo.butter(&["redo"]);
+    let log = repo.butter(&["log"]);
+    assert!(log.contains("(empty) one") && log.contains("(empty) two"), "{log}");
+}
