@@ -653,8 +653,9 @@ descendants, which nothing depends on, since sync uses bookmarks.
 - Butter relies on file locks, which network filesystems such as NFS don't
   provide reliably. Repositories and workspaces must be on local disks.
 - Undo and redo read back through the operation log only as far as their
-  target, but with nothing left to undo in a workspace, `butter undo` reads
-  back to the start of the log before it can say so.
+  target. With nothing left to undo in a workspace, or nothing to redo and
+  no work recorded in it, they read back to the start of the log before
+  they can say so.
 - Timeline events aren't authenticated. Any local process can run
   `butter hook`, and an edit an agent makes through a shell command between
   hooks can be credited to the person. Review must never treat a person in a
