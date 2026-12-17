@@ -362,6 +362,28 @@ locking in milestone 2.
 - BLAKE3 for hashing, zstd for compression.
 - `aho-corasick` and `regex-automata` for the secret scanner.
 
+## Known gaps
+
+A security review of milestone 1 found these remaining items. Each should be
+fixed before sync brings in other people's trees.
+
+- Snapshots read whole files into memory, several at a time. Large files
+  should stream through hashing and compression instead.
+- The store skips writing an object whose file already exists, so a damaged
+  object is never repaired. Sync must verify objects before storing them, and
+  butter needs a command that verifies the whole store.
+- Snapshots compare size, modification time, and inode. They should also
+  compare the change time, which a process can't set back.
+- Checkout doesn't sync new files to disk before saving its state, so after a
+  power loss a file can be empty and get recorded as an edit. The previous
+  contents remain in the operation log.
+- On macOS, checkout detects names that differ only in case, but not names
+  that differ only in Unicode normalization.
+- Checkout relies on name checks to stay out of `.butter`. It should also
+  refuse to enter any directory with the same device and inode as `.butter`.
+- Trees may contain empty subtrees, so the same files can have more than one
+  tree ID.
+
 ## Milestones
 
 1. **Local core.** `butter init`, a crash-safe object store, working-copy
