@@ -188,6 +188,18 @@ pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
             ui::printable(&args.remote)
         );
     }
+    for (change, leftover) in &pushed.leftovers {
+        let short = &change.to_letters()[..8];
+        let path = ui::printable(&String::from_utf8_lossy(&leftover.path));
+        eprintln!(
+            "warning: event #{} of change {short} left {path}, which wasn't pushed, with what \
+             may be a secret ({}); it's still stored here, and a reviewer can remove it with \
+             `butter remove-file -r {short} {} {path}`",
+            leftover.event,
+            leftover.rules.join(", "),
+            leftover.event
+        );
+    }
     for (change, event) in &pushed.redacted_after_upload {
         let short = &change.to_letters()[..8];
         eprintln!(

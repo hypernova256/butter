@@ -60,7 +60,7 @@ pub fn write_changes(
 fn write_file_diff(out: &mut impl Write, repo: &Repo, change: &Change, path: &str) -> Result<()> {
     let read = |entry: &Option<FileEntry>| -> Result<Vec<u8>> {
         match entry {
-            Some(entry) => Ok(repo.store().read_blob(&entry.id)?),
+            Some(entry) => Ok(repo.read_blob(&entry.id)?),
             None => Ok(Vec::new()),
         }
     };

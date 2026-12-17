@@ -1,6 +1,6 @@
 use anyhow::Result;
-use butter_core::redaction;
 use butter_core::revision::resolve;
+use butter_core::{redaction, removal};
 
 use crate::commands::review::Signer;
 use crate::ui;
@@ -198,6 +198,71 @@ pub fn unredact(global: &ui::Global, args: UnredactArgs) -> Result<()> {
         ui::printable(&args.rule),
         args.event,
         ui::printable(&reviewer.name)
+    );
+    Ok(())
+}
+
+/// Remove a file's contents that only a timeline refers to, as a reviewer.
+///
+/// For a file an agent made and deleted, or changed again, before anything
+/// was committed, such as one holding a secret `butter timeline` warned
+/// about. The contents are deleted from the store, and a signed record of
+/// who removed them is kept; the timeline still shows the file's name.
+/// Contents a visible commit holds can't be removed.
+#[derive(clap::Args)]
+pub struct RemoveFileArgs {
+    /// The commit whose change's timeline has the edit.
+    #[arg(short, long, default_value = "@")]
+    revision: String,
+
+    /// The edit event's number, as `butter timeline` shows it.
+    event: u64,
+
+    /// The file's path in the repository.
+    path: String,
+}
+
+pub fn remove_file(global: &ui::Global, args: RemoveFileArgs) -> Result<()> {
+    let mut repo = ui::open_repo_for_reading(global)?;
+    let change = repo
+        .read_commit(&resolve(&repo, &args.revision)?)?
+        .change_id;
+    let signer = Signer::check(&repo)?;
+    let plan = removal::plan(&repo, &change, args.event, args.path.as_bytes())?;
+    let path = ui::printable(&args.path);
+    let events: Vec<String> = plan
+        .events
+        .iter()
+        .map(|event| format!("#{event}"))
+        .collect();
+    eprintln!(
+        "This removes {path} as edit events {} have it, contents {}.",
+        events.join(", "),
+        ui::short_commit_id(&plan.removal.object)
+    );
+    if !plan.tool_calls.is_empty() {
+        let calls: Vec<String> = plan
+            .tool_calls
+            .iter()
+            .map(|event| format!("#{event}"))
+            .collect();
+        eprintln!(
+            "Tool calls {} may hold the same text; check them, and remove it with \
+             `butter redact`.",
+            calls.join(", ")
+        );
+    }
+    let object = plan.removal.object.to_hex();
+    eprintln!("{} the removal of {path}.", signer.prompt());
+    let signature = signer.sign(
+        removal::NAMESPACE,
+        &[&object],
+        plan.removal.encode().as_bytes(),
+    )?;
+    let reviewer = removal::remove(&mut repo, &plan.removal, &signature)?;
+    println!(
+        "Removed {path} from the store as {}",
+        ui::printable(&reviewer)
     );
     Ok(())
 }

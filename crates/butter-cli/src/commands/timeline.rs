@@ -4,6 +4,7 @@ use anyhow::Result;
 use butter_core::Repo;
 use butter_core::diff::diff_trees;
 use butter_core::redaction::{self, Marks, REDACTED_TEXT};
+use butter_core::removal;
 use butter_core::revision::resolve;
 use butter_core::timeline::{contributors, events, redact};
 use butter_store::{Actor, Event, EventKind};
@@ -51,6 +52,7 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     for warning in repo.scanner_warnings() {
         eprintln!("warning: {warning}");
     }
+    warn_about_leftovers(&repo, &args.revision, &recorded, &commit.tree)?;
     let mut out = ui::stdout();
 
     if args.json {
@@ -93,6 +95,49 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     }
     out.flush()?;
     Ok(())
+}
+
+/// Warns about secrets in files the timeline's edits left that the commit
+/// doesn't have, which nothing else would show.
+fn warn_about_leftovers(
+    repo: &Repo,
+    revision: &str,
+    events: &[Event],
+    tree: &butter_store::ObjectId,
+) -> Result<()> {
+    let scan = removal::scan_leftovers(repo, events, 0, tree)?;
+    for leftover in &scan.leftovers {
+        let path = ui::printable(&String::from_utf8_lossy(&leftover.path));
+        eprintln!(
+            "warning: event #{} left {path}, which the commit doesn't have, with what may be a \
+             secret ({}); a reviewer can remove it with `butter remove-file -r {} {} {path}`",
+            leftover.event,
+            leftover.rules.join(", "),
+            ui::printable(revision),
+            leftover.event,
+        );
+    }
+    if scan.too_large > 0 {
+        eprintln!(
+            "warning: {} files the timeline's edits left were too large to scan for secrets",
+            scan.too_large
+        );
+    }
+    Ok(())
+}
+
+/// Says who removed a changed file's contents, if a reviewer did.
+fn removed_note(repo: &Repo, change: &butter_core::diff::Change) -> Result<String> {
+    let Some(entry) = change.after.or(change.before) else {
+        return Ok(String::new());
+    };
+    if repo.store().contains(&entry.id) {
+        return Ok(String::new());
+    }
+    Ok(match removal::removed(repo, &entry.id)? {
+        Some(removed) => format!(" [removed by {}]", removed.reviewer),
+        None => " [missing]".to_owned(),
+    })
 }
 
 fn person(name: &str, email: &str) -> butter_store::Signature {
@@ -155,16 +200,15 @@ fn describe(
         EventKind::Marker { label } => ("marker", label.clone()),
         EventKind::ToolCall { tool, input } => ("tool", format!("{tool} {input}")),
         EventKind::Edit { before, after } => {
-            let files: Vec<String> = diff_trees(repo.store(), before, after)?
-                .iter()
-                .map(|change| {
-                    format!(
-                        "{} {}",
-                        change.status_letter(),
-                        String::from_utf8_lossy(&change.path)
-                    )
-                })
-                .collect();
+            let mut files = Vec::new();
+            for change in diff_trees(repo.store(), before, after)? {
+                files.push(format!(
+                    "{} {}{}",
+                    change.status_letter(),
+                    String::from_utf8_lossy(&change.path),
+                    removed_note(repo, &change)?
+                ));
+            }
             ("edit", files.join(", "))
         }
     })
