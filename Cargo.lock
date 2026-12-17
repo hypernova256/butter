@@ -176,6 +176,7 @@ dependencies = [
  "butter-core",
  "butter-store",
  "clap",
+ "jiff",
  "tempfile",
 ]
 

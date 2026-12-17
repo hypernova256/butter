@@ -75,3 +75,29 @@ pub fn commit_line(repo: &Repo, id: &ObjectId) -> Result<String> {
         title(&commit)
     ))
 }
+
+/// Formats a timestamp in the time zone it was recorded in, such as
+/// `2026-12-17 14:05`.
+pub fn format_time(timestamp: &butter_store::Timestamp) -> String {
+    use jiff::tz::{Offset, TimeZone};
+
+    let Ok(instant) = jiff::Timestamp::from_millisecond(timestamp.millis) else {
+        return "(invalid time)".to_owned();
+    };
+    let offset =
+        Offset::from_seconds(i32::from(timestamp.tz_offset_minutes) * 60).unwrap_or(Offset::UTC);
+    instant
+        .to_zoned_datetime(TimeZone::fixed(offset))
+        .strftime("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+/// `Name <email>`, or a placeholder when neither is set.
+pub fn author(signature: &butter_store::Signature) -> String {
+    match (signature.name.as_str(), signature.email.as_str()) {
+        ("", "") => "(no author)".to_owned(),
+        (name, "") => name.to_owned(),
+        ("", email) => format!("<{email}>"),
+        (name, email) => format!("{name} <{email}>"),
+    }
+}
