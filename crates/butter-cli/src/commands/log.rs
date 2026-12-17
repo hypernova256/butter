@@ -27,7 +27,7 @@ fn trusted_agents(
         return Ok(None);
     }
     let events = timeline::events(repo, &commit.change_id)?;
-    Ok(trust::trusted_agents(&events, grants)
+    Ok(trust::trusted_agents(&events, grants, &commit.tree)
         .map(|agents| agents.iter().map(|agent| ui::printable(agent)).collect()))
 }
 
@@ -38,6 +38,7 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     let limit = args.limit.unwrap_or(usize::MAX);
     let grants = trust::grants(&repo, &trust::default_dir()?)?;
     let mut out = ui::stdout();
+    let mut marked = false;
 
     for (id, commit) in commits.iter().take(limit) {
         let marker = if *id == working_copy { '@' } else { '○' };
@@ -71,11 +72,23 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
         } else {
             String::new()
         };
+        marked |= !reviewed.is_empty();
         writeln!(out, "│  {empty}{}{reviewed}", ui::title(commit))?;
     }
     if commits.len() < limit {
         writeln!(out, "◆  {}", ui::commit_line(&repo, &ObjectId::ROOT)?)?;
     }
     out.flush()?;
+    match review::trust_root() {
+        review::TrustRoot::Insecure(why) => {
+            eprintln!("warning: no reviews or grants count: {why}");
+        }
+        review::TrustRoot::User if marked => eprintln!(
+            "warning: reviews and grants are checked against reviewers in your own config, \
+             which agents running as you can change; list them in {}",
+            review::SYSTEM_CONFIG
+        ),
+        _ => {}
+    }
     Ok(())
 }

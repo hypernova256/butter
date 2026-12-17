@@ -118,6 +118,12 @@ pub fn record(repo: &Repo, dir: &Path, grant: &Grant, signature: &str) -> Result
     let (reviewers, _) = trusted_reviewers(repo)?;
     let issuer = verify_signature(NAMESPACE, &text, signature, &reviewers)
         .map_err(|why| Error::Review(format!("the grant's signature {why}")))?;
+    if !issuer.grants {
+        return Err(Error::Review(format!(
+            "{} can't grant trust; set `grants = true` on their reviewer entry",
+            issuer.name
+        )));
+    }
     let mut file = text.into_bytes();
     file.extend_from_slice(signature.trim_end().as_bytes());
     file.push(b'\n');
@@ -164,7 +170,9 @@ pub fn grants(repo: &Repo, dir: &Path) -> Result<Vec<TrustedGrant>> {
         if entry.file_name().to_str() != Some(grant.id.as_str()) {
             continue;
         }
-        if let Ok(issuer) = verify_signature(NAMESPACE, text, signature, &reviewers) {
+        if let Ok(issuer) = verify_signature(NAMESPACE, text, signature, &reviewers)
+            && issuer.grants
+        {
             found.push(TrustedGrant { grant, issuer });
         }
     }
@@ -194,9 +202,22 @@ pub fn revoke(dir: &Path, agent: &str) -> Result<usize> {
     Ok(revoked)
 }
 
-/// If every edit in `events` was made by an agent with a grant, and there's
-/// at least one, the names of those agents.
-pub fn trusted_agents(events: &[Event], grants: &[TrustedGrant]) -> Option<Vec<String>> {
+/// If every edit in `events` was made by an agent with a grant, there's at
+/// least one, and the last one produced `tree`, the names of those agents.
+/// Content that arrived without an edit event, or after the last one, isn't
+/// trusted.
+pub fn trusted_agents(
+    events: &[Event],
+    grants: &[TrustedGrant],
+    tree: &butter_store::ObjectId,
+) -> Option<Vec<String>> {
+    let last_edit = events.iter().rev().find_map(|event| match &event.kind {
+        EventKind::Edit { after, .. } => Some(after),
+        _ => None,
+    });
+    if last_edit != Some(tree) {
+        return None;
+    }
     let mut agents: Vec<String> = Vec::new();
     for event in events {
         if !matches!(event.kind, EventKind::Edit { .. }) {

@@ -133,7 +133,7 @@ impl TestRepo {
         )
         .unwrap();
         self.add_global_config(&format!(
-            "[review]\nkey = {:?}\n[[review.reviewers]]\nname = \"Test User\"\nkey = {:?}\n",
+            "[review]\nkey = {:?}\n[[review.reviewers]]\nname = \"Test User\"\nkey = {:?}\ngrants = true\n",
             path,
             key.public_key().to_openssh().unwrap()
         ));

@@ -55,6 +55,8 @@ const MAX_ATTESTATIONS: usize = 1000;
 pub struct Reviewer {
     pub name: String,
     pub key: PublicKey,
+    /// Whether this reviewer's trust grants count on this machine.
+    pub grants: bool,
 }
 
 /// What a person signs when they review a change.
@@ -375,44 +377,69 @@ pub fn trust_root() -> TrustRoot {
 fn trust_root_at(system: &Path) -> TrustRoot {
     use std::os::unix::fs::MetadataExt;
 
-    let dir = system.parent().unwrap_or(Path::new("/"));
-    let file = match fs::symlink_metadata(system) {
-        Ok(metadata) => metadata,
+    match fs::symlink_metadata(system) {
+        Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return TrustRoot::User,
         Err(err) => return TrustRoot::Insecure(format!("can't read {}: {err}", system.display())),
+    }
+    // NixOS links /etc files into the Nix store, so follow links and check
+    // the real file, and every directory on the way to it and to the link.
+    let real = match fs::canonicalize(system) {
+        Ok(real) => real,
+        Err(err) => return TrustRoot::Insecure(format!("can't read {}: {err}", system.display())),
     };
-    for (path, metadata) in [(system, Ok(file)), (dir, fs::metadata(dir))] {
-        let safe = metadata.is_ok_and(|metadata| {
-            metadata.uid() == 0
-                && metadata.mode() & 0o022 == 0
-                && !metadata.file_type().is_symlink()
+    let insecure = |path: &Path| {
+        TrustRoot::Insecure(format!(
+            "{} must be owned by root and writable only by root",
+            path.display()
+        ))
+    };
+    match fs::metadata(&real) {
+        Ok(metadata) if metadata.uid() == 0 && metadata.mode() & 0o022 == 0 => {}
+        _ => return insecure(&real),
+    }
+    let dirs = real
+        .ancestors()
+        .skip(1)
+        .chain(system.ancestors().skip(1))
+        .filter(|dir| !dir.as_os_str().is_empty());
+    for dir in dirs {
+        // Sticky directories, such as /nix/store, only let owners replace
+        // their own entries.
+        let safe = fs::metadata(dir).is_ok_and(|metadata| {
+            metadata.uid() == 0 && (metadata.mode() & 0o022 == 0 || metadata.mode() & 0o1000 != 0)
         });
         if !safe {
-            return TrustRoot::Insecure(format!(
-                "{} must be owned by root and writable only by root",
-                path.display()
-            ));
+            return insecure(dir);
         }
     }
     TrustRoot::System
 }
 
-/// The trusted reviewers, and where they came from. With an insecure system
-/// config, nobody is trusted.
+/// The trusted reviewers, and where they came from. With an insecure or
+/// unreadable system config, nobody is trusted.
 pub fn trusted_reviewers(repo: &Repo) -> Result<(Vec<Reviewer>, TrustRoot)> {
-    let root = trust_root();
+    let mut root = trust_root();
     let configs = match &root {
-        TrustRoot::System => {
-            let text = fs::read_to_string(SYSTEM_CONFIG)
-                .map_err(io_error(format!("reading {SYSTEM_CONFIG}")))?;
-            let config: SystemConfig = toml::from_str(&text)
-                .map_err(|err| Error::Review(format!("{SYSTEM_CONFIG} isn't valid: {err}")))?;
-            config.review.reviewers
-        }
+        TrustRoot::System => match read_system_config(Path::new(SYSTEM_CONFIG)) {
+            Ok(reviewers) => reviewers,
+            Err(why) => {
+                root = TrustRoot::Insecure(why);
+                Vec::new()
+            }
+        },
         TrustRoot::User => repo.config().review.reviewers.clone(),
         TrustRoot::Insecure(_) => Vec::new(),
     };
     Ok((parse_reviewers(&configs), root))
+}
+
+fn read_system_config(path: &Path) -> std::result::Result<Vec<ReviewerConfig>, String> {
+    let text =
+        fs::read_to_string(path).map_err(|err| format!("can't read {}: {err}", path.display()))?;
+    let config: SystemConfig =
+        toml::from_str(&text).map_err(|err| format!("{} isn't valid: {err}", path.display()))?;
+    Ok(config.review.reviewers)
 }
 
 /// Reviewers whose keys parse. A bad entry is skipped rather than failing
@@ -425,6 +452,7 @@ fn parse_reviewers(configs: &[ReviewerConfig]) -> Vec<Reviewer> {
             Some(Reviewer {
                 name: reviewer.name.clone(),
                 key,
+                grants: reviewer.grants,
             })
         })
         .collect()
@@ -674,6 +702,7 @@ mod tests {
         let reviewers = [Reviewer {
             name: "Essam".to_owned(),
             key: private.public_key().clone(),
+            grants: false,
         }];
         let text = Payload::sample().encode();
         let sig = SshSig::sign(
@@ -785,6 +814,10 @@ mod tests {
         // Tests don't run as root, so a file they make is never trusted.
         fs::write(&system, "").unwrap();
         assert!(matches!(trust_root_at(&system), TrustRoot::Insecure(_)));
+        // A link to a file others can write is just as insecure.
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&system, &link).unwrap();
+        assert!(matches!(trust_root_at(&link), TrustRoot::Insecure(_)));
     }
 
     #[test]
@@ -793,6 +826,7 @@ mod tests {
             ReviewerConfig {
                 name: "Broken".to_owned(),
                 key: "not a key".to_owned(),
+                grants: false,
             },
             ReviewerConfig {
                 name: "Essam".to_owned(),
@@ -800,6 +834,7 @@ mod tests {
                     .public_key()
                     .to_openssh()
                     .unwrap(),
+                grants: false,
             },
         ]);
         assert_eq!(reviewers.len(), 1);

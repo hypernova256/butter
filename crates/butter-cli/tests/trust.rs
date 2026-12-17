@@ -118,3 +118,66 @@ fn trusting_needs_a_trusted_security_key() {
     let stderr = repo.butter_fails(&["trust", "add", "Docs bot"]);
     assert!(stderr.contains("set your security key first"), "{stderr}");
 }
+
+#[test]
+fn only_reviewers_allowed_to_grant_can_trust_agents() {
+    let repo = TestRepo::new();
+    let key = repo.add_review_key();
+    // Essam is a trusted reviewer, but his grants don't count here.
+    let essam = SoftwareSecurityKey::new(6);
+    repo.add_global_config(&format!(
+        "[[review.reviewers]]\nname = \"Essam\"\nkey = {:?}\n",
+        essam.public_key().to_openssh().unwrap()
+    ));
+    agent_writes(&repo, "Docs bot", "README");
+    let core = repo.open();
+    let attempt = trust::grant(&core, "Docs bot").unwrap();
+    let signature = essam.sign_in(trust::NAMESPACE, attempt.encode().as_bytes(), true);
+    let err = trust::record(&core, &trust_dir(&repo), &attempt, &signature).unwrap_err();
+    assert!(err.to_string().contains("can't grant trust"), "{err}");
+
+    // A copy of his grant placed by hand is ignored too.
+    let dir = trust_dir(&repo);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(&attempt.id),
+        format!("{}{signature}", attempt.encode()),
+    )
+    .unwrap();
+    assert!(!log_line(&repo).contains("trusted"));
+
+    grant(&repo, &key, "Docs bot");
+    assert!(log_line(&repo).contains("(trusted: Docs bot)"));
+}
+
+#[test]
+fn files_changed_after_the_last_agent_edit_arent_trusted() {
+    let repo = TestRepo::new();
+    let key = repo.add_review_key();
+    agent_writes(&repo, "Docs bot", "README");
+    grant(&repo, &key, "Docs bot");
+    assert!(log_line(&repo).contains("(trusted: Docs bot)"));
+
+    // Remove the person's edit from the journal, as an agent could.
+    repo.write("other", "person's work");
+    repo.butter(&["status"]);
+    let journals = repo.root.join(".butter/timelines");
+    for entry in fs::read_dir(&journals).unwrap() {
+        let path = entry.unwrap().path();
+        let core = repo.open();
+        let change = core
+            .read_commit(&core.working_copy_commit_id().unwrap())
+            .unwrap()
+            .change_id;
+        if path.file_name().unwrap().to_str() == Some(&change.to_letters()) {
+            let events = butter_core::timeline::events(&core, &change).unwrap();
+            let kept: Vec<_> = events
+                .into_iter()
+                .filter(|event| matches!(event.actor, butter_store::Actor::Agent(_)))
+                .collect();
+            fs::remove_file(&path).unwrap();
+            butter_core::timeline::record(&core, &change, &kept).unwrap();
+        }
+    }
+    assert!(!log_line(&repo).contains("trusted"), "{}", log_line(&repo));
+}

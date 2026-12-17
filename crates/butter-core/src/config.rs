@@ -56,6 +56,10 @@ pub struct ReviewerConfig {
     pub name: String,
     /// The public key, in OpenSSH format.
     pub key: String,
+    /// Whether this reviewer's trust grants count. Off by default, so
+    /// someone else's grant copied to this machine doesn't count.
+    #[serde(default)]
+    pub grants: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
