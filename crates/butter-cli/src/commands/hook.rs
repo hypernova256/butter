@@ -187,9 +187,13 @@ fn tool_input(tool: &str, input: Option<Value>) -> String {
 /// Shrinks `input` until its JSON fits the timeline's limit for tool input:
 /// first by cutting strings shorter, then by dropping trailing array items.
 fn fit(mut input: Value) -> String {
+    // Some secrets are recognized only with their key, such as
+    // `"API_KEY": "..."`, so find them in the whole input before any string
+    // is cut, and never cut through one.
+    let secrets = butter_core::timeline::secrets_in_json(&input.to_string());
     let limit = butter_core::timeline::MAX_TOOL_INPUT_LEN;
     for max_string in [MAX_INPUT_STRING_LEN, 512, 128, 32] {
-        cut_strings(&mut input, max_string);
+        cut_strings(&mut input, max_string, &secrets);
         let text = input.to_string();
         if text.len() <= limit {
             return text;
@@ -294,14 +298,18 @@ fn patch_paths(input: &Value) -> Value {
     serde_json::json!({"files": files, "patch": format!("<{} bytes>", patch.len())})
 }
 
-/// Cuts every string in `value` to `max` bytes.
-fn cut_strings(value: &mut Value, max: usize) {
+/// Cuts every string in `value` to `max` bytes, never through `secrets`.
+fn cut_strings(value: &mut Value, max: usize, secrets: &[String]) {
     match value {
         Value::String(text) => {
-            *text = butter_core::timeline::truncate(std::mem::take(text), max);
+            *text = butter_core::timeline::truncate_avoiding(std::mem::take(text), max, secrets);
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| cut_strings(item, max)),
-        Value::Object(map) => map.values_mut().for_each(|item| cut_strings(item, max)),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| cut_strings(item, max, secrets)),
+        Value::Object(map) => map
+            .values_mut()
+            .for_each(|item| cut_strings(item, max, secrets)),
         _ => {}
     }
 }

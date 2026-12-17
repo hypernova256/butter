@@ -4,7 +4,7 @@ use anyhow::Result;
 use butter_core::Repo;
 use butter_core::diff::diff_trees;
 use butter_core::revision::resolve;
-use butter_core::timeline::{contributors, events};
+use butter_core::timeline::{contributors, events, redact};
 use butter_store::{Actor, Event, EventKind};
 use serde::Serialize;
 
@@ -31,16 +31,16 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     let commit = repo.read_commit(&id)?;
     // Secrets the scanner found are never shown; the originals stay in the
     // local timeline.
-    let events: Vec<Event> = events(&repo, &commit.change_id)?
+    let shown: Vec<(Event, Vec<String>)> = events(&repo, &commit.change_id)?
         .iter()
-        .map(Event::redacted)
+        .map(redact)
         .collect();
     let mut out = ui::stdout();
 
     if args.json {
-        let entries = events
+        let entries = shown
             .iter()
-            .map(|event| json_event(&repo, event))
+            .map(|(event, rules)| json_event(&repo, event, rules))
             .collect::<Result<Vec<_>>>()?;
         serde_json::to_writer_pretty(&mut out, &entries)?;
         writeln!(out)?;
@@ -49,6 +49,7 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     }
 
     writeln!(out, "Change {}", ui::commit_line(&repo, &id)?)?;
+    let events: Vec<Event> = shown.into_iter().map(|(event, _)| event).collect();
     let who = contributors(&events);
     for (name, email) in &who.people {
         writeln!(out, "Person: {}", ui::author(&person(name, email)))?;
@@ -172,7 +173,7 @@ struct JsonFile {
     status: &'static str,
 }
 
-fn json_event(repo: &Repo, event: &Event) -> Result<JsonEvent> {
+fn json_event(repo: &Repo, event: &Event, rules: &[String]) -> Result<JsonEvent> {
     let actor = match &event.actor {
         Actor::Person { name, email } => JsonActor::Person {
             name: name.clone(),
@@ -194,11 +195,7 @@ fn json_event(repo: &Repo, event: &Event) -> Result<JsonEvent> {
         tool: None,
         input: None,
         files: None,
-        redacted: event
-            .findings
-            .iter()
-            .map(|finding| finding.rule.clone())
-            .collect(),
+        redacted: rules.to_vec(),
     };
     match &event.kind {
         EventKind::Prompt { text } => (entry.kind, entry.text) = ("prompt", Some(text.clone())),

@@ -41,36 +41,104 @@ pub const MAX_TOOL_INPUT_LEN: usize = 16 * 1024;
 
 const TRUNCATED: &str = "… (truncated)";
 
-/// How far past a cut [`truncate`] looks for a secret crossing it.
-const SECRET_WINDOW: usize = 4096;
-
 /// Cuts `text` to at most `max` bytes, on a character boundary, and says so.
 ///
 /// A cut never splits a secret: if one crosses the cut, the text is cut
 /// before it, so a secret is either kept whole, where the scanner finds and
 /// redacts it, or left out.
-pub fn truncate(mut text: String, max: usize) -> String {
+pub fn truncate(text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let secrets: Vec<String> = Scanner::default_rules()
+        .scan(&text)
+        .into_iter()
+        .map(|finding| text[finding.start..finding.end].to_owned())
+        .collect();
+    truncate_avoiding(text, max, &secrets)
+}
+
+/// Cuts `text` like [`truncate`], but never through any of `secrets`, which
+/// were found in a larger text that `text` is part of, such as a tool's
+/// whole input.
+pub fn truncate_avoiding(mut text: String, max: usize, secrets: &[String]) -> String {
     if text.len() <= max {
         return text;
     }
     let mut end = max.saturating_sub(TRUNCATED.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    // Secrets are short, so scanning a little past the cut finds any that
-    // cross it.
-    let mut window = (end + SECRET_WINDOW).min(text.len());
-    while !text.is_char_boundary(window) {
-        window -= 1;
-    }
-    for finding in Scanner::default_rules().scan(&text[..window]) {
-        if finding.start < end && finding.end > end {
-            end = finding.start;
+    loop {
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let crossing = secrets
+            .iter()
+            .filter(|secret| !secret.is_empty())
+            .flat_map(|secret| {
+                text.match_indices(secret.as_str())
+                    .map(|(at, found)| (at, at + found.len()))
+            })
+            .filter(|(start, stop)| *start < end && *stop > end)
+            .map(|(start, _)| start)
+            .min();
+        match crossing {
+            Some(start) => end = start,
+            None => break,
         }
     }
     text.truncate(end);
     text.push_str(TRUNCATED);
     text
+}
+
+/// The secrets in a tool's JSON input, as they appear in its decoded string
+/// values, so cutting those strings can avoid them.
+pub fn secrets_in_json(input: &str) -> Vec<String> {
+    Scanner::default_rules()
+        .scan_json(input)
+        .into_iter()
+        .map(|finding| {
+            let raw = &input[finding.start..finding.end];
+            serde_json::from_str::<String>(&format!("\"{raw}\"")).unwrap_or_else(|_| raw.to_owned())
+        })
+        .collect()
+}
+
+/// The secrets in an event's text, as findings.
+fn scan(kind: &EventKind) -> Vec<Finding> {
+    let scanner = Scanner::default_rules();
+    let found = match kind {
+        EventKind::ToolCall { input, .. } => scanner.scan_json(input),
+        _ => kind
+            .text()
+            .map(|text| scanner.scan(text))
+            .unwrap_or_default(),
+    };
+    found
+        .into_iter()
+        .map(|finding| Finding {
+            rule: finding.rule,
+            // Stored text is at most 64 KiB, so offsets fit.
+            start: finding.start as u32,
+            end: finding.end as u32,
+        })
+        .collect()
+}
+
+/// An event ready to show: every secret replaced by `[auto-redacted: <rule>]`,
+/// and the rules that matched. Findings stored when the event was recorded
+/// are combined with a scan using the current rules, since stored findings
+/// can be missing from older events or removed by anyone who can write the
+/// journal.
+pub fn redact(event: &Event) -> (Event, Vec<String>) {
+    let mut findings = event.findings.clone();
+    findings.extend(scan(&event.kind));
+    let mut rules: Vec<String> = Vec::new();
+    for finding in &findings {
+        if !rules.contains(&finding.rule) {
+            rules.push(finding.rule.clone());
+        }
+    }
+    (event.redacted_with(&findings), rules)
 }
 
 /// An event happening now. Text is truncated to its limit and scanned for
@@ -95,18 +163,7 @@ pub fn event(actor: Actor, kind: EventKind) -> Event {
         },
         other => other,
     };
-    let findings = kind
-        .text()
-        .map(|text| Scanner::default_rules().scan(text))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|finding| Finding {
-            rule: finding.rule,
-            // Text is at most 64 KiB, so offsets fit.
-            start: finding.start as u32,
-            end: finding.end as u32,
-        })
-        .collect();
+    let findings = scan(&kind);
     Event {
         time: now(),
         actor,
@@ -334,10 +391,18 @@ mod tests {
             unreachable!()
         };
         assert_eq!(&text[finding.start as usize..finding.end as usize], TOKEN);
-        let EventKind::Summary { text } = event.redacted().kind else {
-            unreachable!()
-        };
-        assert_eq!(text, "use [auto-redacted: github-pat] for the API");
+        let (shown, rules) = redact(&event);
+        assert_eq!(
+            shown.kind.text(),
+            Some("use [auto-redacted: github-pat] for the API")
+        );
+        assert_eq!(rules, ["github-pat"]);
+        assert!(shown.findings.is_empty());
+
+        // Showing rescans, so removing stored findings doesn't reveal it.
+        let mut stripped = event.clone();
+        stripped.findings.clear();
+        assert_eq!(redact(&stripped).0.kind.text(), shown.kind.text());
     }
 
     #[test]
@@ -346,6 +411,30 @@ mod tests {
         let cut = truncate(text, 100);
         assert!(!cut.contains("ghp_"), "{cut}");
         assert!(cut.ends_with(TRUNCATED), "{cut}");
+    }
+
+    #[test]
+    fn truncating_never_splits_a_long_private_key() {
+        let body = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0NTY3ODkw\n".repeat(180);
+        let key = format!(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n{body}-----END OPENSSH PRIVATE KEY-----\n"
+        );
+        let text = format!("my key:\n{key}thanks");
+        let cut = truncate(text, 2048);
+        assert!(!cut.contains("QUJD"), "{cut}");
+    }
+
+    #[test]
+    fn truncating_avoids_secrets_found_in_a_larger_text() {
+        let cut = truncate_avoiding("API_KEY value 8xZq2Lm4Rt7Vw1Ny5Kb9".to_owned(), 40, &[]);
+        assert_eq!(cut, "API_KEY value 8xZq2Lm4Rt7Vw1Ny5Kb9");
+        let long = format!("{}8xZq2Lm4Rt7Vw1Ny5Kb9Pc3Hd6Fj0Sg2Ue4A", "x".repeat(30));
+        let cut = truncate_avoiding(
+            long,
+            40,
+            &["8xZq2Lm4Rt7Vw1Ny5Kb9Pc3Hd6Fj0Sg2Ue4A".to_owned()],
+        );
+        assert!(!cut.contains("8xZq"), "{cut}");
     }
 
     #[test]

@@ -376,3 +376,36 @@ fn secrets_in_prompts_and_tool_input_are_shown_redacted() {
         "{tool}"
     );
 }
+
+#[test]
+fn secrets_in_shell_commands_and_cut_input_are_never_shown() {
+    let repo = TestRepo::new();
+    let cwd = repo.root.to_str().unwrap();
+    let bearer = ["xq7Lm2Rt9Vw4Ny8Kb3Pc6", "Hd1Fj5Sg0Ue2AzQwErT"].concat();
+    claude(
+        &repo,
+        json!({
+            "cwd": cwd, "hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "tool_input": {"command": format!("curl -H \"Authorization: Bearer {bearer}\" https://example.com")}
+        }),
+    );
+    // A secret recognized by its key, in input large enough to be cut.
+    let api_key = "8xZq2Lm4Rt7Vw1Ny5Kb9Pc3Hd6Fj0Sg2Ue4A";
+    claude(
+        &repo,
+        json!({
+            "cwd": cwd, "hook_event_name": "PostToolUse", "tool_name": "Deploy",
+            "tool_input": {
+                "env": {"API_KEY": format!("{}{api_key}", "p".repeat(2030))},
+                "notes": "n".repeat(30_000)
+            }
+        }),
+    );
+
+    let human = repo.butter(&["timeline"]);
+    let json = serde_json::to_string(&timeline(&repo)).unwrap();
+    for shown in [&human, &json] {
+        assert!(!shown.contains(&bearer[..12]), "{shown}");
+        assert!(!shown.contains(&api_key[..12]), "{shown}");
+    }
+}

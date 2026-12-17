@@ -205,30 +205,36 @@ impl Event {
         Ok(event)
     }
 
-    /// The event with each finding replaced by `[auto-redacted: <rule>]`.
-    /// Overlapping findings are replaced together, naming the first rule.
-    pub fn redacted(&self) -> Event {
+    /// The event with each of `findings` in its text replaced by
+    /// `[auto-redacted: <rule>]`, and no findings of its own, so nothing about
+    /// where the secrets were remains. Overlapping findings are replaced
+    /// together, naming the first rule. Ranges are widened to character
+    /// boundaries.
+    pub fn redacted_with(&self, findings: &[Finding]) -> Event {
         let mut event = self.clone();
+        event.findings.clear();
         let Some(text) = event.kind.text_mut() else {
             return event;
         };
+        let mut sorted: Vec<&Finding> = findings.iter().collect();
+        sorted.sort_by_key(|finding| (finding.start, finding.end));
+
         let mut redacted = String::with_capacity(text.len());
         let mut at = 0;
-        let mut findings = self.findings.iter().peekable();
-        while let Some(finding) = findings.next() {
-            let start = (finding.start as usize).max(at);
-            let mut end = finding.end as usize;
-            while let Some(next) = findings.next_if(|next| (next.start as usize) < end) {
-                end = end.max(next.end as usize);
+        let mut sorted = sorted.into_iter().peekable();
+        while let Some(finding) = sorted.next() {
+            let mut start = (finding.start as usize).clamp(at, text.len());
+            while !text.is_char_boundary(start) {
+                start -= 1;
             }
-            let (Some(before), true) = (text.get(at..start), text.is_char_boundary(end)) else {
-                // Ranges that split a character can only come from damage;
-                // hide everything from there on rather than guess.
-                redacted.push_str("[auto-redacted]");
-                at = text.len();
-                break;
-            };
-            redacted.push_str(before);
+            let mut end = (finding.end as usize).min(text.len());
+            while let Some(next) = sorted.next_if(|next| (next.start as usize) < end) {
+                end = end.max((next.end as usize).min(text.len()));
+            }
+            while !text.is_char_boundary(end) {
+                end += 1;
+            }
+            redacted.push_str(&text[at..start.max(at)]);
             redacted.push_str(&format!("[auto-redacted: {}]", finding.rule));
             at = end.max(at);
         }
@@ -304,6 +310,41 @@ mod tests {
             }
             assert_eq!(Event::decode(&event.encode()).unwrap(), event);
         }
+    }
+
+    #[test]
+    fn redacting_handles_unsorted_overlapping_and_split_findings() {
+        let mut event = event(
+            EventKind::Prompt {
+                text: "a SECRET b TOKENX c é".to_owned(),
+            },
+            Actor::Person {
+                name: String::new(),
+                email: String::new(),
+            },
+        );
+        let finding = |rule: &str, start: u32, end: u32| Finding {
+            rule: rule.to_owned(),
+            start,
+            end,
+        };
+        event.findings = vec![
+            finding("t", 11, 17),
+            finding("s", 2, 8),
+            finding("s2", 4, 10),
+        ];
+        let redacted = event.redacted_with(&event.findings);
+        assert!(redacted.findings.is_empty());
+        assert_eq!(
+            redacted.kind.text(),
+            Some("a [auto-redacted: s] [auto-redacted: t] c é")
+        );
+        // A range that starts inside "é" widens to cover it.
+        let split = event.redacted_with(&[finding("e", 21, 22)]);
+        assert_eq!(
+            split.kind.text(),
+            Some("a SECRET b TOKENX c [auto-redacted: e]")
+        );
     }
 
     #[test]
