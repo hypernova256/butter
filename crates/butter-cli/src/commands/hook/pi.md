@@ -13,7 +13,8 @@ function record(payload: Record<string, unknown>) {
   spawnSync("butter", ["hook", "event"], {
     cwd,
     input: JSON.stringify({ harness: "pi", cwd, ...payload }),
-    stdio: ["pipe", "ignore", "inherit"],
+    stdio: ["pipe", "ignore", "ignore"],
+    timeout: 10_000,
   })
 }
 

@@ -12,7 +12,8 @@ function record(directory: string, payload: Record<string, unknown>) {
   spawnSync("butter", ["hook", "event"], {
     cwd: directory,
     input: JSON.stringify({ harness: "opencode", cwd: directory, ...payload }),
-    stdio: ["pipe", "ignore", "inherit"],
+    stdio: ["pipe", "ignore", "ignore"],
+    timeout: 10_000,
   })
 }
 

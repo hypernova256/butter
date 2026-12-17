@@ -210,3 +210,74 @@ fn agent_events_dont_get_in_the_way_of_undo() {
         .collect();
     assert_eq!(kinds, ["reply"]);
 }
+
+fn tool_events(repo: &TestRepo) -> Vec<Value> {
+    timeline(repo)
+        .into_iter()
+        .filter(|event| event["kind"] == "tool")
+        .collect()
+}
+
+#[test]
+fn edit_tools_record_paths_but_never_file_contents() {
+    let repo = TestRepo::new();
+    repo.write(".butterignore", ".env\n");
+    let cwd = repo.root.to_str().unwrap();
+    repo.write(".env", "SECRET=abc");
+    claude(
+        &repo,
+        json!({
+            "cwd": cwd, "hook_event_name": "PostToolUse", "tool_name": "Write",
+            "tool_input": {"file_path": ".env", "content": "SECRET=abc"}
+        }),
+    );
+    claude(
+        &repo,
+        json!({
+            "cwd": cwd, "hook_event_name": "PostToolUse", "tool_name": "MultiEdit",
+            "tool_input": {"file_path": "a.rs", "edits": [{"old_string": "TOKEN=1", "new_string": "TOKEN=2"}]}
+        }),
+    );
+    let patch = "*** Begin Patch\n*** Add File: new.rs\n+API_KEY=xyz\n*** Update File: old.rs\n*** End Patch";
+    let (ok, stderr) = hook(
+        &repo,
+        &["codex"],
+        &json!({
+            "cwd": cwd, "hook_event_name": "PostToolUse", "tool_name": "apply_patch",
+            "tool_input": {"command": patch}
+        })
+        .to_string(),
+    );
+    assert!(ok && stderr.is_empty(), "{stderr}");
+
+    let tools = tool_events(&repo);
+    let all = serde_json::to_string(&tools).unwrap();
+    for secret in ["SECRET=abc", "TOKEN=", "API_KEY"] {
+        assert!(!all.contains(secret), "{secret} leaked: {all}");
+    }
+    let write: Value = serde_json::from_str(tools[0]["input"].as_str().unwrap()).unwrap();
+    assert_eq!(write, json!({"file_path": ".env", "content": "<10 bytes>"}));
+    let patch_input: Value = serde_json::from_str(tools[2]["input"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        patch_input["files"],
+        json!([{"action": "add", "path": "new.rs"}, {"action": "update", "path": "old.rs"}])
+    );
+}
+
+#[test]
+fn long_tool_input_stays_valid_json() {
+    let repo = TestRepo::new();
+    let command = "x".repeat(50_000);
+    claude(
+        &repo,
+        json!({
+            "cwd": repo.root.to_str().unwrap(), "hook_event_name": "PostToolUse",
+            "tool_name": "Bash", "tool_input": {"command": command, "description": "build"},
+            "tool_response": {"stdout": "y".repeat(20_000_000)}
+        }),
+    );
+    let tools = tool_events(&repo);
+    let input: Value = serde_json::from_str(tools[0]["input"].as_str().unwrap()).unwrap();
+    assert_eq!(input["description"], "build");
+    assert!(input["command"].as_str().unwrap().len() <= 2048);
+}
