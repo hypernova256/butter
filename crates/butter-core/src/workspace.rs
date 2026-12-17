@@ -11,7 +11,7 @@ use butter_store::{Agent, ChangeId, Commit, ObjectId, Workspace};
 use crate::error::{Error, Result, io_error};
 use crate::repo::{
     DEFAULT_WORKSPACE, Repo, create_workspace_dir, directory_claims_workspace, lock_file,
-    workspace_root,
+    make_private, workspace_root,
 };
 use crate::working_copy;
 
@@ -88,8 +88,24 @@ pub fn add(repo: &mut Repo, name: &str, base: ObjectId, agent: Option<Agent>) ->
     }
     let workspaces = workspaces_dir(repo)?;
     let dir = workspaces.join(name);
-    fs::create_dir_all(&workspaces)
-        .map_err(io_error(format!("creating {}", workspaces.display())))?;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&workspaces)
+            .map_err(io_error(format!("creating {}", workspaces.display())))?;
+    }
+    // Workspace paths and agent names say what you work on.
+    for dir in [
+        workspaces.parent(),
+        workspaces.parent().and_then(Path::parent),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        make_private(dir)?;
+    }
     // One add at a time, so two adds of the same name can't each decide the
     // other's new directory is a leftover.
     let _adding = lock_file(&repo.repo_dir().join(ADD_LOCK_FILE), &mut || {})?;

@@ -94,7 +94,7 @@ impl Repo {
             return Err(Error::AlreadyExists(root.to_owned()));
         }
         let config = config::load(root, global_config)?;
-        fs::create_dir(&dir).map_err(io_error(format!("creating {}", dir.display())))?;
+        create_private_dir(&dir)?;
         let store = Store::init(&dir.join("store"))?;
         create_repo_id(&dir)?;
 
@@ -219,6 +219,12 @@ impl Repo {
         let operation: Operation = store.read(&op_id)?;
         let view: View = store.read(&operation.view)?;
         check_workspace_identity(&view, &workspace, &root, &repo_dir)?;
+
+        // Repositories made by earlier versions may be readable by others.
+        if lock.is_some() {
+            make_private(&repo_dir)?;
+            make_private(&workspace_dir)?;
+        }
 
         // Cleanup is best effort: a leftover file must never stop a command.
         if lock.is_some() {
@@ -442,7 +448,7 @@ pub(crate) fn create_workspace_dir(
     tree_id: ObjectId,
 ) -> Result<()> {
     let dir = root.join(REPO_DIR);
-    fs::create_dir(&dir).map_err(io_error(format!("creating {}", dir.display())))?;
+    create_private_dir(&dir)?;
     let repo_dir = repo_dir
         .to_str()
         .ok_or_else(|| Error::Damaged(format!("{} isn't valid UTF-8", repo_dir.display())))?;
@@ -529,6 +535,32 @@ fn find_root(start: &Path) -> Result<PathBuf> {
         })
         .map(Path::to_owned)
         .ok_or_else(|| Error::NotARepository(start.to_owned()))
+}
+
+/// Creates a directory only its owner can enter. Butter's directories hold
+/// prompts, tool input, and the repository's history, and hiding a directory
+/// hides everything in it, including lock files others could otherwise hold.
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir)
+        .map_err(io_error(format!("creating {}", dir.display())))
+}
+
+/// Removes group and other access from a directory, if it has any.
+pub(crate) fn make_private(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let context = || format!("making {} private", dir.display());
+    let mode = fs::metadata(dir)
+        .map_err(io_error(context()))?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o7700))
+            .map_err(io_error(context()))?;
+    }
+    Ok(())
 }
 
 /// Whether `path` is a directory and not a symlink to one. A symlinked

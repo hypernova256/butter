@@ -467,3 +467,26 @@ fn a_missing_workspace_directory_says_so() {
         "{error}"
     );
 }
+
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn butter_directories_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TestRepo::new();
+    assert_eq!(mode(&repo.root.join(".butter")), 0o700);
+    let path = add_agent_workspace(&repo);
+    assert_eq!(mode(&path.join(".butter")), 0o700);
+    assert_eq!(mode(&repo.home.join(".butter")), 0o700);
+    assert_eq!(mode(&repo.home.join(".butter/workspaces")), 0o700);
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+
+    // Directories from earlier versions are tightened when opened.
+    fs::set_permissions(repo.root.join(".butter"), fs::Permissions::from_mode(0o755)).unwrap();
+    repo.butter(&["status"]);
+    assert_eq!(mode(&repo.root.join(".butter")), 0o700);
+}
