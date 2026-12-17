@@ -487,16 +487,17 @@ fn signed_in<'a>(script: &'a Script, user: &str) -> Client<'a> {
     client
 }
 
-/// A timeline response with one segment of `count` events by `user`.
-fn timeline_response(repo: &Repo, user: &str, count: usize) -> Vec<u8> {
+/// A timeline response with one segment of `events` by `user`.
+fn timeline_response(user: &str, events: &[butter_store::Event]) -> Vec<u8> {
     let mut w = butter_store::encoding::Writer::default();
     w.varint(1);
     w.str("s1");
     w.str(user);
     w.i64(0);
-    w.varint(count as u64);
-    let event = timeline::edit_event(timeline::person(repo), Tree::empty_id(), Tree::empty_id());
-    for _ in 0..count {
+    w.varint(events.len() as u64);
+    for event in events {
+        let mut event = event.clone();
+        event.findings.clear();
         w.bytes(&event.encode());
     }
     w.into_bytes()
@@ -543,14 +544,41 @@ fn a_reviewed_timeline_is_dropped_only_once_the_host_shows_all_of_it() {
     assert_eq!((pushed.reviews, pushed.dropped_timelines), (1, 0));
     assert_eq!(timeline::events(&repo, &change).unwrap().len(), total);
 
-    // Once it shows every event from this user, the local copy goes.
+    // Filler events, however many, don't count.
+    let filler: Vec<_> = (0..total * 2)
+        .map(|_| timeline::edit_event(timeline::person(&repo), Tree::empty_id(), Tree::empty_id()))
+        .collect();
     let script = Script::default()
         .json(200, info())
         .json(200, bookmarks_json(&main))
         .raw(
             200,
             "application/x-butter-timeline",
-            timeline_response(&repo, "mohammad", total),
+            timeline_response("mohammad", &filler),
+            false,
+        );
+    let client = signed_in(&script, "mohammad");
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!(pushed.dropped_timelines, 0);
+
+    // A host that fails to answer leaves the push successful.
+    let script = Script::default()
+        .json(200, info())
+        .json(200, bookmarks_json(&main))
+        .json(500, json!({"error": {"code": "internal", "message": ""}}));
+    let client = signed_in(&script, "mohammad");
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!(pushed.dropped_timelines, 0);
+
+    // Once it shows every event from this user, the local copy goes.
+    let local = timeline::events(&repo, &change).unwrap();
+    let script = Script::default()
+        .json(200, info())
+        .json(200, bookmarks_json(&main))
+        .raw(
+            200,
+            "application/x-butter-timeline",
+            timeline_response("mohammad", &local),
             false,
         );
     let client = signed_in(&script, "mohammad");
@@ -669,4 +697,23 @@ fn fetched_reviews_by_untrusted_keys_are_dropped() {
     let fetched = fetch::fetch(&mut repo, "origin", &Client::new(&script, base())).unwrap();
     assert_eq!(fetched.reviews, 0);
     assert!(!repo.repo_dir().join("reviews").exists());
+}
+
+#[test]
+fn a_failed_fetch_keeps_nothing_it_staged() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (source, main) = repo_with_main(source_dir.path(), "README", "hello");
+    let tree = source.read_commit(&main).unwrap().tree;
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = Repo::init(dir.path(), None).unwrap();
+    // A valid pack for main, but a second bookmark at a tree.
+    let script = Script::default()
+        .json(
+            200,
+            json!({"bookmarks": {"main": main.to_hex(), "tree": tree.to_hex()}}),
+        )
+        .pack(pack_of(&source, &main));
+    assert!(fetch::fetch(&mut repo, "origin", &Client::new(&script, base())).is_err());
+    repo.store().flush().unwrap();
+    assert!(!repo.store().contains(&main));
 }

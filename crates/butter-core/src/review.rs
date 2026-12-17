@@ -259,7 +259,12 @@ impl Importer {
     /// store variants of one review that differ only in whitespace.
     pub fn store(&self, repo: &Repo, payload: &Payload, file: &str) -> Result<()> {
         let (_, signature) = split_signed(file).expect("checked");
-        let canonical = format!("{}{}\n", payload.encode(), signature.trim_end());
+        // Re-armored, so variants that wrap or space the signature
+        // differently are one file.
+        let armored = SshSig::from_pem(signature.trim())
+            .and_then(|sig| sig.to_pem(ssh_key::LineEnding::LF))
+            .map_err(|err| Error::Review(format!("re-encoding a review signature: {err}")))?;
+        let canonical = format!("{}{}\n", payload.encode(), armored.trim_end());
         store_file(repo, payload, canonical.as_bytes())
     }
 }

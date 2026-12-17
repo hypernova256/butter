@@ -272,17 +272,20 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    /// How many events of `change`'s timeline the host has from the user
-    /// we signed in as, or `None` if it has none. Used to confirm the host
-    /// keeps a timeline before dropping the local copy.
-    pub fn timeline_events_from_me(&self, change: &butter_store::ChangeId) -> Result<Option<u64>> {
+    /// The events of `change`'s timeline the host has from the user we
+    /// signed in as, in order. Used to confirm the host keeps a timeline
+    /// before dropping the local copy.
+    pub fn timeline_events_from_me(
+        &self,
+        change: &butter_store::ChangeId,
+    ) -> Result<Vec<butter_store::Event>> {
         let Some(me) = self.user.clone() else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let path = format!("/butter/v1/timelines/{}", change.to_letters());
         let response = match self.send("GET", &path, "", Body::Empty) {
             Ok(response) => response,
-            Err(Error::Host { status: 404, .. }) => return Ok(None),
+            Err(Error::Host { status: 404, .. }) => return Ok(Vec::new()),
             Err(err) => return Err(err),
         };
         if response.content_type != "application/x-butter-timeline" {
@@ -293,12 +296,11 @@ impl<'a> Client<'a> {
         let bytes = read_limited(response.body, 256 << 20)?;
         let segments = parse_timeline(&bytes)
             .ok_or_else(|| Error::Sync("the host sent a malformed timeline".to_owned()))?;
-        let mine: u64 = segments
-            .iter()
+        Ok(segments
+            .into_iter()
             .filter(|(user, _)| *user == me)
-            .map(|(_, events)| *events)
-            .sum();
-        Ok((mine > 0).then_some(mine))
+            .flat_map(|(_, events)| events)
+            .collect())
     }
 
     /// Fetches a pack holding `wants`, for the caller to check and store.
@@ -358,9 +360,9 @@ impl<'a> Client<'a> {
     }
 }
 
-/// The segments of a timeline response, as (user, event count), with every
+/// The segments of a timeline response, as (user, events), with every
 /// event checked to decode.
-fn parse_timeline(bytes: &[u8]) -> Option<Vec<(String, u64)>> {
+fn parse_timeline(bytes: &[u8]) -> Option<Vec<(String, Vec<butter_store::Event>)>> {
     let mut reader = butter_store::encoding::Reader::new(bytes);
     let count = reader.varint().ok()?;
     let mut segments = Vec::new();
@@ -368,13 +370,15 @@ fn parse_timeline(bytes: &[u8]) -> Option<Vec<(String, u64)>> {
         let _id = reader.str().ok()?;
         let user = reader.str().ok()?.to_owned();
         let _uploaded = reader.i64().ok()?;
-        let events = reader.varint().ok()?;
-        for _ in 0..events {
+        let count = reader.varint().ok()?;
+        let mut events = Vec::new();
+        for _ in 0..count {
             let body = reader.bytes().ok()?;
             let event = butter_store::Event::decode(body).ok()?;
             if !event.findings.is_empty() {
                 return None;
             }
+            events.push(event);
         }
         segments.push((user, events));
     }

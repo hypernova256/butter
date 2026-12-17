@@ -51,6 +51,9 @@ pub struct SyncConfig {
     /// through ssh-agent, or a private key file. Defaults to
     /// `~/.ssh/id_ed25519.pub`.
     pub key: Option<PathBuf>,
+    /// The most a fetch may download, in GiB, after decompressing.
+    /// Defaults to 8.
+    pub max_fetch_gib: Option<u64>,
 }
 
 /// Secret scanning rules, in the gitleaks format. Every config file can add

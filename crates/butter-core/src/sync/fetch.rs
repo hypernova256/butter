@@ -27,9 +27,12 @@ const MAX_REVIEWS_FOR: usize = 10_000;
 const MAX_REVIEWS_PER_CHANGE: usize = 100;
 const MAX_REVIEWS: usize = 10_000;
 
-/// The most decompressed bytes one fetch request may bring. A larger
-/// repository is fetched a bookmark at a time.
-const MAX_FETCH_BYTES: u64 = 8 << 30;
+/// The most decompressed bytes one fetch may bring, in all, unless
+/// `[sync] max_fetch_gib` says otherwise.
+const DEFAULT_MAX_FETCH_GIB: u64 = 8;
+
+/// The most review entries read from one fetch, valid or not.
+const MAX_REVIEW_ENTRIES: usize = 100_000;
 
 /// The most references between received objects kept while checking a
 /// fetch, so a pack of tiny, highly compressible trees can't exhaust memory.
@@ -55,11 +58,10 @@ pub struct Moved {
     pub forced: bool,
 }
 
-/// The pack's limits for a fetch: no total, since a repository can be
-/// large, but limits on each part.
-fn fetch_limits() -> pack::Limits {
+/// The pack's limits for a fetch with `budget` decompressed bytes left.
+fn fetch_limits(budget: u64) -> pack::Limits {
     pack::Limits {
-        max_pack_bytes: MAX_FETCH_BYTES,
+        max_pack_bytes: budget,
         max_object_bytes: 64 << 20,
         max_pack_objects: MAX_FETCH_OBJECTS,
         max_timeline_bytes: 16 << 20,
@@ -69,6 +71,17 @@ fn fetch_limits() -> pack::Limits {
 /// Fetches every bookmark of `remote`, recording them as its bookmarks.
 /// Local bookmarks and working copies never move.
 pub fn fetch(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> {
+    // Whatever goes wrong, nothing staged from this fetch is kept.
+    fetch_staged(repo, remote, client).inspect_err(|_| repo.store().discard_staged())
+}
+
+fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> {
+    let gib = repo
+        .config()
+        .sync
+        .max_fetch_gib
+        .unwrap_or(DEFAULT_MAX_FETCH_GIB);
+    let mut budget = gib.saturating_mul(1 << 30);
     let bookmarks = client.bookmarks()?;
     let view = repo.view();
     let before = view
@@ -105,7 +118,14 @@ pub fn fetch(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> 
     };
     for batch in batches {
         let pack = client.fetch(batch, &haves, &reviews_for)?;
-        let received = receive(repo, pack, batch).inspect_err(|_| repo.store().discard_staged())?;
+        let received = receive(repo, pack, batch, budget).map_err(|err| match err {
+            Error::Sync(message) if message.contains("over the limit") => Error::Sync(format!(
+                "{message}; this fetch is larger than {gib} GiB, so raise `[sync] max_fetch_gib` \
+                 if the repository really is that large"
+            )),
+            other => other,
+        })?;
+        budget = budget.saturating_sub(received.bytes);
         fetched.objects += received.objects;
         fetched.reviews += received.reviews;
     }
@@ -191,6 +211,8 @@ fn reviews_wanted(repo: &Repo, remote: &BTreeMap<String, ObjectId>) -> Result<Ve
 pub(crate) struct Received {
     pub objects: usize,
     pub reviews: usize,
+    /// Decompressed bytes of the objects received.
+    pub bytes: u64,
 }
 
 /// The objects an object refers to, with the kind each must have.
@@ -232,7 +254,12 @@ pub(crate) fn references(kind: ObjectKind, body: &[u8]) -> Result<Vec<(ObjectId,
 /// objects earlier in the pack or already stored, with the right kinds, and
 /// must be reachable from `wants`. Nothing is flushed here; on an error the
 /// caller discards what was staged.
-pub(crate) fn receive(repo: &Repo, pack: impl Read, wants: &[ObjectId]) -> Result<Received> {
+pub(crate) fn receive(
+    repo: &Repo,
+    pack: impl Read,
+    wants: &[ObjectId],
+    budget: u64,
+) -> Result<Received> {
     let mut objects: HashMap<ObjectId, (ObjectKind, Vec<ObjectId>)> = HashMap::new();
     // Objects the client already had. A host may send them again; they
     // don't need to be reachable through the pack.
@@ -241,8 +268,13 @@ pub(crate) fn receive(repo: &Repo, pack: impl Read, wants: &[ObjectId]) -> Resul
     let mut reviews: Vec<(review::Payload, String)> = Vec::new();
     let mut reviews_per_change: HashMap<butter_store::ChangeId, usize> = HashMap::new();
     let mut reference_count = 0usize;
+    let mut bytes = 0u64;
+    // Kinds of stored objects, looked up once each.
+    let mut stored_kinds: HashMap<ObjectId, Option<ObjectKind>> = HashMap::new();
+    let mut review_entries = 0usize;
+    let mut seen_reviews: HashSet<blake3::Hash> = HashSet::new();
     let store = repo.store();
-    let result = pack::read(pack, &fetch_limits(), |entry| {
+    let result = pack::read(pack, &fetch_limits(budget), |entry| {
         match entry {
             Entry::Object { id, kind, body } => {
                 let refs =
@@ -256,7 +288,12 @@ pub(crate) fn receive(repo: &Repo, pack: impl Read, wants: &[ObjectId]) -> Resul
                 for (target, expected) in &refs {
                     let ok = match objects.get(target) {
                         Some((found, _)) => found == expected,
-                        None => store.kind(target).is_ok_and(|found| found == *expected),
+                        None => {
+                            let found = *stored_kinds
+                                .entry(*target)
+                                .or_insert_with(|| store.kind(target).ok());
+                            found == Some(*expected)
+                        }
                     };
                     if !ok {
                         return Err(PackError::Invalid(format!(
@@ -269,12 +306,21 @@ pub(crate) fn receive(repo: &Repo, pack: impl Read, wants: &[ObjectId]) -> Resul
                 if store.contains(&id) {
                     already_had.insert(id);
                 }
+                bytes += body.len() as u64;
                 store
                     .write_received(kind, &body)
                     .map_err(|err| PackError::Invalid(err.to_string()))?;
                 objects.insert(id, (kind, refs.into_iter().map(|(id, _)| id).collect()));
             }
             Entry::Review(file) => {
+                review_entries += 1;
+                if review_entries > MAX_REVIEW_ENTRIES {
+                    return Err(PackError::TooLarge("too many reviews".to_owned()));
+                }
+                // Copies of one review are checked once.
+                if !seen_reviews.insert(blake3::hash(file.as_bytes())) {
+                    return Ok(());
+                }
                 // Only reviews by trusted reviewers are kept, counted by the
                 // change they verifiably cover; the rest are dropped.
                 if reviews.len() < MAX_REVIEWS
@@ -322,6 +368,7 @@ pub(crate) fn receive(repo: &Repo, pack: impl Read, wants: &[ObjectId]) -> Resul
     Ok(Received {
         objects: objects.len(),
         reviews: reviews.len(),
+        bytes,
     })
 }
 

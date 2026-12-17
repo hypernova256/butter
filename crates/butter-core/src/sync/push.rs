@@ -229,7 +229,39 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
     })
 }
 
-/// Removes push packs left behind by a crash.
+/// Whether `on_host` holds every event of `local`, in order, by what a host
+/// can't change: time, author, kind, and an edit's trees. A host may redact
+/// more text, which still matches. Redactions and unredactions are left
+/// out, since some stay local.
+fn host_has_all(local: &[Event], on_host: &[Event]) -> bool {
+    let key = |event: &Event| {
+        let edit = match event.kind {
+            EventKind::Edit { before, after } => Some((before, after)),
+            _ => None,
+        };
+        (
+            event.time,
+            event.actor.clone(),
+            std::mem::discriminant(&event.kind),
+            edit,
+        )
+    };
+    let is_mark = |event: &&Event| {
+        matches!(
+            event.kind,
+            EventKind::Redaction { .. } | EventKind::Unredaction { .. }
+        )
+    };
+    let mut host = on_host.iter().filter(|event| !is_mark(event)).map(key);
+    local
+        .iter()
+        .filter(|event| !is_mark(event))
+        .map(key)
+        .all(|wanted| host.any(|found| found == wanted))
+}
+
+/// Removes push packs a crash left behind: ones over a day old, so a push
+/// running in another workspace keeps its own.
 fn remove_stale_packs(repo: &Repo) {
     let Ok(entries) = fs::read_dir(repo.repo_dir()) else {
         return;
@@ -237,7 +269,13 @@ fn remove_stale_packs(repo: &Repo) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("push-") && name.ends_with(".pack") {
+        let old = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(24 * 3600));
+        if name.starts_with("push-") && name.ends_with(".pack") && old {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -540,9 +578,13 @@ fn drop_reviewed_timelines(
             continue;
         }
         // A host's word that a push worked isn't enough to delete anything:
-        // it must show the events.
-        let confirmed = client.timeline_events_from_me(change)?;
-        if confirmed.is_none_or(|count| count < total) {
+        // it must show every local event, in order. Failing to ask just
+        // keeps the timeline.
+        let Ok(on_host) = client.timeline_events_from_me(change) else {
+            continue;
+        };
+        let local = timeline::events(repo, change)?;
+        if !host_has_all(&local, &on_host) {
             continue;
         }
         if timeline::forget_if_length(repo, change, total)? {

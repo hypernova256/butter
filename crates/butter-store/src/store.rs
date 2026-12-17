@@ -356,10 +356,9 @@ impl Store {
         Ok(ids)
     }
 
-    /// Reads an object of any kind, checking that its contents match its ID
-    /// and that it decodes. Returns its kind.
     /// The kind of a stored object, from the first decompressed byte only,
-    /// so it's cheap even for a large blob. Staged objects count.
+    /// so it's cheap even for a large blob. Staged objects count. It
+    /// doesn't check the object's hash; [`Store::check`] does.
     pub fn kind(&self, id: &ObjectId) -> Result<ObjectKind> {
         let path = self
             .staged()
@@ -379,6 +378,8 @@ impl Store {
             .ok_or_else(|| corrupt(format!("unknown object kind {}", tag[0])))
     }
 
+    /// Reads an object of any kind, checking that its contents match its ID
+    /// and that it decodes. Returns its kind.
     pub fn check(&self, id: &ObjectId) -> Result<ObjectKind> {
         let path = self.object_path(id);
         let compressed = fs::read(&path).map_err(|err| match err.kind() {
