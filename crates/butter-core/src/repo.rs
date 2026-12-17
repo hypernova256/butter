@@ -361,10 +361,14 @@ impl Repo {
     fn scanner_and_warnings(&self) -> &(butter_scan::Scanner, Vec<String>) {
         self.scanner.get_or_init(|| {
             let secrets = &self.config.secrets;
+            let (disabled, allowlists) = match crate::review::system_secrets() {
+                Some(system) => (system.disabled, system.allowlists),
+                None => (secrets.disabled.clone(), secrets.allowlists.clone()),
+            };
             let custom = butter_scan::Customization {
                 rules: secrets.rules.clone(),
-                disabled: secrets.disabled.clone(),
-                allowlists: secrets.allowlists.clone(),
+                disabled,
+                allowlists,
             };
             let (rules, warnings) = butter_scan::RuleSet::default_rules().customize(custom);
             let scanner =

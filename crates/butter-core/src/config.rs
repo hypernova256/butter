@@ -19,6 +19,9 @@ use serde::Deserialize;
 pub const PROJECT_CONFIG_FILE: &str = ".butter.toml";
 pub const OVERRIDE_CONFIG_FILE: &str = ".butter.override.toml";
 
+/// What the IDs of secret rules from a repository's config files start with.
+pub const PROJECT_RULE_PREFIX: &str = "project:";
+
 /// Tables a shared project config may set. Everything else, such as `[user]`
 /// and trust settings, is personal, so a project can't change who you are or
 /// what you trust. New tables are personal until they're added here.
@@ -202,10 +205,23 @@ fn merge_file(merged: &mut toml::Table, path: &Path, source: Source) -> Result<(
         table.retain(|key, _| SHARED_TABLES.contains(&key));
     }
     // Secret rules from every file add up instead of replacing each other.
-    let rules = match table.get_mut("secrets") {
+    let mut rules = match table.get_mut("secrets") {
         Some(toml::Value::Table(secrets)) => secrets.remove("rules"),
         _ => None,
     };
+    // Rules from a repository's files are named for where they came from, so
+    // a redaction shows it and they can't replace a default rule.
+    if source != Source::Global
+        && let Some(toml::Value::Array(rules)) = &mut rules
+    {
+        for rule in rules.iter_mut() {
+            if let Some(toml::Value::String(id)) =
+                rule.as_table_mut().and_then(|rule| rule.get_mut("id"))
+            {
+                *id = format!("{PROJECT_RULE_PREFIX}{id}");
+            }
+        }
+    }
     merge_tables(merged, table);
     if let Some(toml::Value::Array(rules)) = rules {
         let secrets = merged
@@ -341,7 +357,7 @@ mod tests {
 
         let secrets = load(&repo, Some(&global)).unwrap().secrets;
         let ids: Vec<&str> = secrets.rules.iter().map(|rule| rule.id.as_str()).collect();
-        assert_eq!(ids, ["global", "project", "personal"]);
+        assert_eq!(ids, ["global", "project:project", "project:personal"]);
         assert_eq!(secrets.disabled, ["a"]);
         assert!(secrets.allowlists.is_empty());
     }

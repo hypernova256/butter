@@ -17,6 +17,12 @@ use serde::Deserialize;
 /// Butter's default rules, converted from Betterleaks by `rules/convert.py`.
 pub const DEFAULT_RULES: &str = include_str!("../rules/default.toml");
 
+/// The most rules a configuration can add.
+const MAX_CUSTOM_RULES: usize = 100;
+
+/// The longest regex a configured rule can have.
+const MAX_CUSTOM_REGEX_LEN: usize = 4096;
+
 /// The most memory a compiled rule regex may use. Some rules are large
 /// alternations; this bounds them rather than any one finding.
 const REGEX_SIZE_LIMIT: usize = 64 << 20;
@@ -99,7 +105,31 @@ impl RuleSet {
         let mut warnings = Vec::new();
         self.rules
             .retain(|rule| !custom.disabled.contains(&rule.id));
-        for rule in custom.rules {
+        if custom.rules.len() > MAX_CUSTOM_RULES {
+            warnings.push(format!(
+                "skipped {} secret rules past the first {MAX_CUSTOM_RULES}",
+                custom.rules.len() - MAX_CUSTOM_RULES
+            ));
+        }
+        for rule in custom.rules.into_iter().take(MAX_CUSTOM_RULES) {
+            if rule
+                .regex
+                .as_ref()
+                .is_some_and(|regex| regex.len() > MAX_CUSTOM_REGEX_LEN)
+            {
+                warnings.push(format!(
+                    "skipped secret rule {:?}: its regex is longer than {MAX_CUSTOM_REGEX_LEN} bytes",
+                    rule.id
+                ));
+                continue;
+            }
+            if self.rules.iter().any(|known| known.id == rule.id) {
+                warnings.push(format!(
+                    "skipped secret rule {:?}: a rule with that id already exists",
+                    rule.id
+                ));
+                continue;
+            }
             if rule.id.is_empty() {
                 warnings.push("skipped a secret rule without an id".to_owned());
                 continue;
@@ -682,6 +712,38 @@ mod tests {
         assert!(ids("key acme_testtesttest").is_empty());
         let token = ["ghp_8xZq2Lm4Rt7Vw1Ny5K", "b9Pc3Hd6Fj0Sg2Ue4A"].concat();
         assert!(!ids(&token).contains(&"github-pat".to_owned()));
+    }
+
+    #[test]
+    fn configured_rules_cant_replace_defaults_or_grow_without_bound() {
+        let rule = |id: &str, regex: String| Rule {
+            id: id.to_owned(),
+            regex: Some(regex),
+            ..Rule::default()
+        };
+        let mut rules = vec![
+            rule("github-pat", "x".to_owned()),
+            rule("huge", "a".repeat(5000)),
+        ];
+        rules.extend((0..120).map(|index| rule(&format!("r{index}"), "abc".to_owned())));
+        let (set, warnings) = RuleSet::default_rules().customize(Customization {
+            rules,
+            ..Customization::default()
+        });
+        let all = warnings.join("\n");
+        assert!(all.contains("past the first 100"), "{all}");
+        assert!(
+            all.contains("\"github-pat\": a rule with that id already exists"),
+            "{all}"
+        );
+        assert!(all.contains("\"huge\": its regex is longer"), "{all}");
+        assert_eq!(
+            set.rules
+                .iter()
+                .filter(|rule| rule.id == "github-pat")
+                .count(),
+            1
+        );
     }
 
     #[test]

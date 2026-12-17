@@ -427,6 +427,9 @@ fn project_rules_add_redactions_but_cant_remove_them() {
         }),
     );
     let human = repo.butter(&["timeline"]);
-    assert!(human.contains("[auto-redacted: acme-token]"), "{human}");
+    assert!(
+        human.contains("[auto-redacted: project:acme-token]"),
+        "{human}"
+    );
     assert!(human.contains("[auto-redacted: github-pat]"), "{human}");
 }
