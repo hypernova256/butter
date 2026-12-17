@@ -176,6 +176,7 @@ The file is a payload followed by an SSH signature over it, as made by
 butter review v1
 change <change ID letters>
 changes <changes ID, 64 lowercase hex digits>
+base <first parent's tree ID, 64 lowercase hex digits>
 commit <commit ID, 64 lowercase hex digits>
 reviewer <name>
 email <email>
@@ -186,7 +187,8 @@ time <milliseconds since the Unix epoch>
 ```
 
 Every payload line ends with a newline, and the payload is exactly those
-lines in that order. Names and emails can't contain line breaks.
+lines in that order, with numbers in their shortest form, so one review has
+exactly one signed form. Names and emails can't contain line breaks.
 
 The changes ID is a BLAKE3 hash in derive-key mode, with the context
 `butter 2026 review changes v1`, over the commit's changes to its first
@@ -197,7 +199,13 @@ each changed file it hashes:
 - For the file before and after: `0` if it doesn't exist, or `1`, the entry
   kind byte, and the 32-byte object ID.
 
-A review counts for a commit when its signature verifies against a reviewer
-key in the global config, that key is a security key, the signature's flags
-byte has the user-presence bit (`0x01`) set, and the payload's change ID and
-changes ID both match the commit.
+A review counts for a commit when:
+
+- its signature verifies against a trusted reviewer key, which must be a
+  security key (`sk-ssh-ed25519` or `sk-ecdsa-sha2-nistp256`) whose
+  application starts with `ssh:`, and the signature's algorithm matches;
+- the signature's flags byte has the user-presence bit (`0x01`) set;
+- the payload's change ID and changes ID both match the commit.
+
+If the commit's first parent's tree differs from `base`, the review counts
+but is shown as made before a rebase.

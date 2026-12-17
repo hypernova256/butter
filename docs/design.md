@@ -286,20 +286,45 @@ post-quantum key type, `ssh-mldsa44-ed25519`, but no security key supports
 it yet, and a key on disk proves nothing about a person. Butter will accept
 post-quantum security keys once OpenSSH supports them.
 
-Whose reviews count is set in the global config. Your own key counts as you,
-and teammates such as Essam are listed by name:
+Not everyone has a hardware key, so platform keychains count too, through
+OpenSSH's security key providers. They all sign as `sk-ecdsa` keys:
+
+- **macOS 26 or later:** the Secure Enclave with Touch ID. Create a key with
+  `sc_auth create-ctk-identity -l butter -k p-256-ne -t bio`, export its
+  handle with `ssh-keygen -K -w /usr/lib/ssh-keychain.dylib -N ""`, and set
+  `provider = "/usr/lib/ssh-keychain.dylib"` in `[review]`.
+- **Windows 11:** Windows Hello makes `ecdsa-sk` keys. Butter doesn't run on
+  Windows yet.
+- **Linux:** TPM-backed authenticators such as tpm-fido2 or Keepsake appear
+  as a USB security key, so no butter setting is needed.
+
+Whose reviews count is set in `/etc/butter/butter.toml`, which must be owned
+by root and writable only by root, along with its directory. An agent
+running as you can't change that file, so it can't add a key it controls.
+List everyone, including yourself:
 
 ```toml
-[review]
-key = "~/.ssh/id_ed25519_sk"
+[[review.reviewers]]
+name = "Mohammad"
+key = "sk-ssh-ed25519@openssh.com AAAA..."
 
 [[review.reviewers]]
 name = "Essam"
-key = "sk-ssh-ed25519@openssh.com AAAA..."
+key = "sk-ecdsa-sha2-nistp256@openssh.com AAAA..."
 ```
 
-A repository's config can't set `[review]`. Once sync exists, hosts can
-supply team keys.
+If that file doesn't exist, butter reads `[[review.reviewers]]` from the
+global config instead and warns that agents could change it. If it exists
+but others can change it, no reviewer is trusted. The key you sign with is
+set in the global config, `[review] key = "~/.ssh/id_ed25519_sk"`. A
+repository's config can't set `[review]`. Once sync exists, hosts can supply
+team keys.
+
+`butter review` lists the files it's about to sign before asking for a
+touch, so an agent edit made after you read the diff shows up there. Each
+review also names the tree it was reviewed on. A commit later moved onto a
+different base keeps its review, shown as "reviewed by Mohammad before a
+rebase", since its own changes are unchanged but what they build on isn't.
 
 ### Trust settings
 
@@ -473,12 +498,18 @@ fixed before sync brings in other people's trees.
   into another repository records its events there.
 - The OpenCode plugin and Pi extension follow those harnesses' documented
   APIs but haven't been run against them yet.
-- The list of reviewer keys is in the global config, which any process
-  running as the user can edit. An agent that deliberately adds a key it
-  controls can sign reviews: the key type says "security key", but nothing
-  proves a key is hardware. Butter checks for security keys to stop agents
-  from signing through the normal commands, not to stop one that attacks its
-  own user's setup.
+- Without `/etc/butter/butter.toml`, trusted reviewer keys come from the
+  global config, and `XDG_CONFIG_HOME` chooses which file that is. An agent
+  that adds a key it controls can then sign reviews: the key type says
+  "security key", but nothing proves a key is hardware.
+- A touch proves someone touched the key, not what they meant to approve.
+  An agent can start its own `ssh-keygen -Y sign` and wait for the person's
+  next touch, such as for an SSH login, to sign a review. Keys made with
+  `-O verify-required` also need a PIN, which an agent can't supply, but
+  butter doesn't require them.
+- A review records the base it was made on, but nothing yet checks that a
+  reviewed commit's ancestors are reviewed too. A gate for pushing must walk
+  every parent.
 - `butter review` has only been run against a stand-in for ssh-keygen and
   software-made security key signatures, not a hardware key.
 - Checkout relies on name checks to stay out of `.butter`. It should also
