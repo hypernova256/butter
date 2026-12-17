@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod bookmark;
 pub mod describe;
 pub mod diff;
 pub mod hook;

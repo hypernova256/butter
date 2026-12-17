@@ -117,6 +117,23 @@ workspace count times, sorted by name:
 An agent is four strings: name, model, harness, and the harness's session
 ID.
 
+A view with bookmarks has version `3`, and after the workspaces:
+
+```text
+bookmark count: varint
+bookmark count times, sorted by name:
+  name: string        a bookmark name as protocol.md defines it
+  commit: 32 bytes    never the all-zero ID
+remote count: varint
+remote count times, sorted by name:
+  remote: string      named like a workspace
+  bookmark count: varint, at least 1, then bookmarks as above
+```
+
+A view without bookmarks is still written as version 1, and a version 3
+view has at least one bookmark. Bookmarked commits stay visible. Views never
+leave a machine; this is for readers of a local repository.
+
 An **operation** body:
 
 ```text

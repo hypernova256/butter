@@ -17,6 +17,23 @@ pub struct Args {
     limit: Option<usize>,
 }
 
+/// The bookmarks pointing at `id`, local ones first, as ` main main@origin`.
+fn bookmarks_at(repo: &Repo, id: &ObjectId) -> String {
+    let view = repo.view();
+    let local = view
+        .bookmarks
+        .iter()
+        .filter(|(_, target)| *target == id)
+        .map(|(name, _)| ui::printable(name));
+    let remote = view.remote_bookmarks.iter().flat_map(|(remote, marks)| {
+        marks
+            .iter()
+            .filter(|(_, target)| *target == id)
+            .map(move |(name, _)| format!("{}@{}", ui::printable(name), ui::printable(remote)))
+    });
+    local.chain(remote).map(|name| format!(" {name}")).collect()
+}
+
 /// The trusted agents who made every edit in `commit`, if they all are.
 fn trusted_agents(
     repo: &Repo,
@@ -44,11 +61,12 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
         let marker = if *id == working_copy { '@' } else { '○' };
         writeln!(
             out,
-            "{marker}  {} {} {} {}",
+            "{marker}  {} {} {} {}{}",
             ui::short_change_id(commit),
             ui::short_commit_id(id),
             ui::author(&commit.author),
             ui::format_time(&commit.committer.timestamp),
+            bookmarks_at(&repo, id),
         )?;
         let empty = if ui::is_empty(&repo, commit)? {
             "(empty) "
