@@ -135,6 +135,17 @@ impl Repo {
         global_config: Option<&Path>,
         on_wait: &mut dyn FnMut(),
     ) -> Result<Repo> {
+        Self::open_inner(start, global_config, Some(on_wait))
+            .map(|repo| repo.expect("opening waits for the lock"))
+    }
+
+    /// Opens a workspace, or returns `None` instead of waiting if another
+    /// command is using it. `on_wait` of `None` means don't wait.
+    fn open_inner(
+        start: &Path,
+        global_config: Option<&Path>,
+        on_wait: Option<&mut dyn FnMut()>,
+    ) -> Result<Option<Repo>> {
         let root = start
             .ancestors()
             .find(|dir| dir.join(REPO_DIR).is_dir())
@@ -152,7 +163,14 @@ impl Repo {
             }
         };
 
-        let lock = lock_file(&workspace_dir.join(WORKSPACE_LOCK_FILE), on_wait)?;
+        let lock_path = workspace_dir.join(WORKSPACE_LOCK_FILE);
+        let lock = match on_wait {
+            Some(on_wait) => lock_file(&lock_path, on_wait)?,
+            None => match try_lock_file(&lock_path)? {
+                Some(lock) => lock,
+                None => return Ok(None),
+            },
+        };
         let op_id = read_op_head(&repo_dir, &root)?;
         let store = Store::open(&repo_dir.join("store"));
         store.remove_stray_files()?;
@@ -162,7 +180,7 @@ impl Repo {
         let main_root = repo_dir.parent().unwrap_or(&root).to_owned();
         let config = config::load(&main_root, global_config)?;
 
-        Ok(Repo {
+        Ok(Some(Repo {
             root,
             workspace,
             workspace_dir,
@@ -174,13 +192,19 @@ impl Repo {
             operation,
             view,
             _workspace_lock: lock,
-        })
+        }))
     }
 
     /// Opens another workspace of this repository, waiting for any command
     /// using it to finish.
     pub fn open_other(&self, root: &Path) -> Result<Repo> {
         Repo::open(root, self.global_config.as_deref(), &mut || {})
+    }
+
+    /// Opens another workspace of this repository, or returns `None` if a
+    /// command is using it.
+    pub fn try_open_other(&self, root: &Path) -> Result<Option<Repo>> {
+        Self::open_inner(root, self.global_config.as_deref(), None)
     }
 
     /// The root of this workspace's files.
@@ -418,6 +442,27 @@ fn lock_file(path: &Path, on_wait: &mut dyn FnMut()) -> Result<File> {
     Ok(lock)
 }
 
+/// Opens and locks `path` like [`lock_file`], or returns `None` if another
+/// process holds the lock.
+fn try_lock_file(path: &Path) -> Result<Option<File>> {
+    let mut busy = false;
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(io_error(format!("opening {}", path.display())))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => busy = true,
+        Err(TryLockError::Error(err)) => {
+            return Err(io_error(format!("locking {}", path.display()))(err));
+        }
+    }
+    Ok((!busy).then_some(lock))
+}
+
 /// Reads a small text file without its trailing newline, or `None` if it
 /// doesn't exist.
 fn read_trimmed(path: &Path) -> Result<Option<String>> {
@@ -516,6 +561,18 @@ mod tests {
         let commit = repo.read_commit(&commit_id).unwrap();
         assert_eq!(commit.parents, vec![ObjectId::ROOT]);
         assert_eq!(commit.tree, empty_tree_id());
+    }
+
+    #[test]
+    fn try_open_other_doesnt_wait_for_a_busy_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        assert!(repo.try_open_other(dir.path()).unwrap().is_none());
+        let root = repo.root().to_owned();
+        drop(repo);
+        let again = Repo::open(&root, None, &mut || {}).unwrap();
+        drop(again);
+        assert!(Repo::open_inner(&root, None, None).unwrap().is_some());
     }
 
     #[test]
