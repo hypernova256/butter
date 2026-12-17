@@ -9,7 +9,9 @@ repository.workspace = true
 
 [dependencies]
 butter-store.workspace = true
+ignore.workspace = true
 jiff.workspace = true
+rayon.workspace = true
 rustix.workspace = true
 serde.workspace = true
 thiserror.workspace = true

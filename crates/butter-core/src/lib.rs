@@ -3,6 +3,7 @@
 pub mod config;
 pub mod error;
 pub mod repo;
+pub mod tree;
 pub mod working_copy;
 
 pub use error::{Error, Result};

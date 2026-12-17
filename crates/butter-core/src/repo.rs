@@ -151,6 +151,10 @@ impl Repo {
         &self.root
     }
 
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn store(&self) -> &Store {
         &self.store
     }
