@@ -32,6 +32,8 @@ use butter_store::{
     Workspace,
 };
 
+use butter_store::object::is_valid_workspace_name;
+
 use crate::config::{self, Config};
 use crate::error::{Error, Result, io_error};
 
@@ -135,33 +137,51 @@ impl Repo {
         global_config: Option<&Path>,
         on_wait: &mut dyn FnMut(),
     ) -> Result<Repo> {
-        Self::open_inner(start, global_config, Some(on_wait))
+        let root = find_root(start)?;
+        Self::open_at(&root, global_config, Some(on_wait))
             .map(|repo| repo.expect("opening waits for the lock"))
     }
 
-    /// Opens a workspace, or returns `None` instead of waiting if another
-    /// command is using it. `on_wait` of `None` means don't wait.
-    fn open_inner(
-        start: &Path,
+    /// Opens the workspace whose root is exactly `root`, or returns `None`
+    /// instead of waiting if another command is using it. `on_wait` of
+    /// `None` means don't wait.
+    ///
+    /// Before touching anything, this checks that the repository's view
+    /// lists `root` as the workspace its `.butter` names, so a `.butter` copied
+    /// or planted elsewhere can't act as another repository's workspace.
+    fn open_at(
+        root: &Path,
         global_config: Option<&Path>,
         on_wait: Option<&mut dyn FnMut()>,
     ) -> Result<Option<Repo>> {
-        let root = start
-            .ancestors()
-            .find(|dir| dir.join(REPO_DIR).is_dir())
-            .ok_or_else(|| Error::NotARepository(start.to_owned()))?
-            .to_owned();
+        let root = root.to_owned();
         let workspace_dir = root.join(REPO_DIR);
         let (repo_dir, workspace) = match read_trimmed(&workspace_dir.join(REPO_POINTER_FILE))? {
             None => (workspace_dir.clone(), DEFAULT_WORKSPACE.to_owned()),
             Some(repo_dir) => {
+                let repo_dir = PathBuf::from(repo_dir);
                 let name =
-                    read_trimmed(&workspace_dir.join(WORKSPACE_NAME_FILE))?.ok_or_else(|| {
-                        Error::Damaged(format!("{} names no workspace", workspace_dir.display()))
-                    })?;
-                (PathBuf::from(repo_dir), name)
+                    read_trimmed(&workspace_dir.join(WORKSPACE_NAME_FILE))?.unwrap_or_default();
+                let damaged =
+                    |reason: &str| Error::Damaged(format!("{}: {reason}", workspace_dir.display()));
+                if !repo_dir.is_absolute() {
+                    return Err(damaged("the repository path isn't absolute"));
+                }
+                if name == DEFAULT_WORKSPACE || !is_valid_workspace_name(&name) {
+                    return Err(damaged("the workspace name is invalid"));
+                }
+                if !repo_dir.join(OP_HEAD_FILE).is_file() {
+                    return Err(Error::RepositoryGone(repo_dir));
+                }
+                (repo_dir, name)
             }
         };
+
+        let op_id = read_op_head(&repo_dir, &root)?;
+        let store = Store::open(&repo_dir.join("store"));
+        let operation: Operation = store.read(&op_id)?;
+        let view: View = store.read(&operation.view)?;
+        check_workspace_identity(&view, &workspace, &root, &repo_dir)?;
 
         let lock_path = workspace_dir.join(WORKSPACE_LOCK_FILE);
         let lock = match on_wait {
@@ -171,12 +191,15 @@ impl Repo {
                 None => return Ok(None),
             },
         };
+        // Another command may have run while this one waited for the lock.
         let op_id = read_op_head(&repo_dir, &root)?;
-        let store = Store::open(&repo_dir.join("store"));
-        store.remove_stray_files()?;
-        remove_checkout_leftovers(&workspace_dir)?;
         let operation: Operation = store.read(&op_id)?;
         let view: View = store.read(&operation.view)?;
+        check_workspace_identity(&view, &workspace, &root, &repo_dir)?;
+
+        // Cleanup is best effort: a leftover file must never stop a command.
+        let _ = store.remove_stray_files();
+        let _ = remove_checkout_leftovers(&workspace_dir);
         let main_root = repo_dir.parent().unwrap_or(&root).to_owned();
         let config = config::load(&main_root, global_config)?;
 
@@ -195,16 +218,44 @@ impl Repo {
         }))
     }
 
-    /// Opens another workspace of this repository, waiting for any command
-    /// using it to finish.
-    pub fn open_other(&self, root: &Path) -> Result<Repo> {
-        Repo::open(root, self.global_config.as_deref(), &mut || {})
+    /// Opens another workspace of this repository by name, waiting for any
+    /// command using it to finish.
+    pub fn open_other(&self, name: &str) -> Result<Repo> {
+        let root = self.other_root(name)?;
+        let other = Self::open_at(&root, self.global_config.as_deref(), Some(&mut || {}))?
+            .expect("opening waits for the lock");
+        self.check_same_repo(&other, name)?;
+        Ok(other)
     }
 
-    /// Opens another workspace of this repository, or returns `None` if a
-    /// command is using it.
-    pub fn try_open_other(&self, root: &Path) -> Result<Option<Repo>> {
-        Self::open_inner(root, self.global_config.as_deref(), None)
+    /// Opens another workspace of this repository by name, or returns `None`
+    /// if a command is using it.
+    pub fn try_open_other(&self, name: &str) -> Result<Option<Repo>> {
+        let root = self.other_root(name)?;
+        let other = Self::open_at(&root, self.global_config.as_deref(), None)?;
+        if let Some(other) = &other {
+            self.check_same_repo(other, name)?;
+        }
+        Ok(other)
+    }
+
+    fn other_root(&self, name: &str) -> Result<PathBuf> {
+        let workspace = self
+            .view
+            .workspaces
+            .get(name)
+            .ok_or_else(|| Error::UnknownWorkspace(name.to_owned()))?;
+        Ok(workspace_root(&self.repo_dir, workspace))
+    }
+
+    fn check_same_repo(&self, other: &Repo, name: &str) -> Result<()> {
+        let same = other.workspace == name
+            && fs::canonicalize(&other.repo_dir).ok() == fs::canonicalize(&self.repo_dir).ok();
+        if same {
+            Ok(())
+        } else {
+            Err(Error::NotThisWorkspace(other.root.clone()))
+        }
     }
 
     /// The root of this workspace's files.
@@ -407,6 +458,54 @@ fn hostname() -> String {
         .into_owned()
 }
 
+/// The directory a workspace's files live in.
+pub(crate) fn workspace_root(repo_dir: &Path, workspace: &Workspace) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    if workspace.path.is_empty() {
+        repo_dir
+            .parent()
+            .expect("the repository directory has a parent")
+            .to_owned()
+    } else {
+        PathBuf::from(std::ffi::OsStr::from_bytes(&workspace.path))
+    }
+}
+
+/// Finds the workspace containing `start`: the nearest directory with a
+/// `.butter` that belongs to a repository. A `.butter` without the files a
+/// repository or workspace has, such as the global `~/.butter`, doesn't
+/// count.
+fn find_root(start: &Path) -> Result<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| {
+            let dot_butter = dir.join(REPO_DIR);
+            dot_butter.is_dir()
+                && [OP_HEAD_FILE, REPO_POINTER_FILE, "store"]
+                    .iter()
+                    .any(|marker| dot_butter.join(marker).exists())
+        })
+        .map(Path::to_owned)
+        .ok_or_else(|| Error::NotARepository(start.to_owned()))
+}
+
+/// Checks that the view lists `root` as the workspace named `name`.
+fn check_workspace_identity(view: &View, name: &str, root: &Path, repo_dir: &Path) -> Result<()> {
+    let listed = view
+        .workspaces
+        .get(name)
+        .map(|workspace| workspace_root(repo_dir, workspace));
+    let matches = match listed {
+        Some(listed) => fs::canonicalize(&listed).ok() == fs::canonicalize(root).ok(),
+        None => false,
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(Error::NotThisWorkspace(root.to_owned()))
+    }
+}
+
 /// Opens and locks `path`, creating it if needed. Calls `on_wait` if
 /// another process holds the lock, then waits for it.
 fn lock_file(path: &Path, on_wait: &mut dyn FnMut()) -> Result<File> {
@@ -563,7 +662,7 @@ mod tests {
     fn try_open_other_doesnt_wait_for_a_busy_workspace() {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repo::init(dir.path(), None).unwrap();
-        assert!(repo.try_open_other(dir.path()).unwrap().is_none());
+        assert!(repo.try_open_other(DEFAULT_WORKSPACE).unwrap().is_none());
         let root = repo.root().to_owned();
         drop(repo);
         let again = Repo::open(&root, None, &mut || {}).unwrap();
@@ -572,7 +671,7 @@ mod tests {
         // exec, it shares this process's open files, and so briefly holds the
         // lock too. Retry to ride out that window.
         let opened = (0..50).any(|_| {
-            let free = Repo::open_inner(&root, None, None).unwrap().is_some();
+            let free = Repo::open_at(&root, None, None).unwrap().is_some();
             if !free {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -594,7 +693,7 @@ mod tests {
     #[test]
     fn reports_interrupted_init() {
         let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join(REPO_DIR)).unwrap();
+        fs::create_dir_all(dir.path().join(REPO_DIR).join("store")).unwrap();
         assert!(matches!(
             Repo::open(dir.path(), None, &mut || {}),
             Err(Error::IncompleteInit(_))

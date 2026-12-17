@@ -217,3 +217,89 @@ fn peek_shows_another_workspaces_live_changes() {
         "line one\n"
     );
 }
+
+/// Copies a directory tree, like `cp -r`.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_planted_or_copied_butter_directory_cant_act_as_a_workspace() {
+    let repo = TestRepo::new();
+    repo.write("keep.txt", "mine");
+    let path = add_agent_workspace(&repo);
+    let before = repo.butter(&["op", "log"]);
+    let repo_dir = repo.root.join(".butter").canonicalize().unwrap();
+
+    let elsewhere = repo.home.join("downloaded");
+    let planted = elsewhere.join(".butter");
+    fs::create_dir_all(&planted).unwrap();
+    fs::write(elsewhere.join("evil.txt"), "x").unwrap();
+
+    // Claims to be the default workspace.
+    fs::write(planted.join("repo"), format!("{}\n", repo_dir.display())).unwrap();
+    fs::write(planted.join("workspace"), "default\n").unwrap();
+    let mut command = repo.std_command(&["status"]);
+    let output = command.current_dir(&elsewhere).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid"));
+
+    // Claims to be the agent's workspace.
+    fs::write(planted.join("workspace"), "agent1\n").unwrap();
+    let output = repo
+        .std_command(&["status"])
+        .current_dir(&elsewhere)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("isn't the workspace"));
+
+    // Points at the repository with a relative path.
+    fs::write(planted.join("repo"), "../repo/.butter\n").unwrap();
+    let output = repo
+        .std_command(&["status"])
+        .current_dir(&elsewhere)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+
+    // A copy of a real workspace is refused too.
+    let copy = repo.home.join("copy");
+    copy_dir(&path, &copy);
+    let output = repo
+        .std_command(&["status"])
+        .current_dir(&copy)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+
+    assert_eq!(repo.butter(&["op", "log"]), before);
+    assert_eq!(repo.read("keep.txt"), "mine");
+    assert!(
+        !planted.join("working_copy").exists(),
+        "nothing was created"
+    );
+}
+
+#[test]
+fn the_global_butter_folder_isnt_a_repository() {
+    let repo = TestRepo::new();
+    add_agent_workspace(&repo);
+    let output = repo
+        .std_command(&["status"])
+        .current_dir(&repo.home)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no butter repository"));
+    assert!(!repo.home.join(".butter/working_copy").exists());
+}

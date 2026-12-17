@@ -3,7 +3,6 @@ use std::io::Write;
 use anyhow::Result;
 use butter_core::diff::diff_trees;
 use butter_core::working_copy::snapshot;
-use butter_core::workspace;
 
 use super::diff::write_changes;
 use crate::ui;
@@ -21,12 +20,11 @@ pub struct Args {
 
 pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     let mut repo = ui::open_repo(global)?;
-    let path = workspace::path(&repo, &args.workspace)?;
 
     // Record the workspace's latest files, unless a command is using it.
     let mut stale = false;
     if args.workspace != repo.workspace_name() {
-        match repo.try_open_other(&path)? {
+        match repo.try_open_other(&args.workspace)? {
             Some(mut other) => {
                 snapshot(&mut other)?;
                 drop(other);

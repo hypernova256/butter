@@ -9,6 +9,13 @@ use crate::config::ConfigError;
 pub enum Error {
     #[error("no butter repository in {0} or any parent directory")]
     NotARepository(PathBuf),
+    #[error(
+        "{0} isn't the workspace its .butter directory claims to be; it may be a copy of \
+         another workspace"
+    )]
+    NotThisWorkspace(PathBuf),
+    #[error("this workspace's repository at {0} no longer exists; was it moved?")]
+    RepositoryGone(PathBuf),
     #[error("{0} is already a butter repository")]
     AlreadyExists(PathBuf),
     #[error(

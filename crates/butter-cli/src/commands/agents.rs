@@ -76,7 +76,7 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
         if name == repo.workspace_name() {
             continue;
         }
-        match repo.try_open_other(&workspace::path(&repo, name)?)? {
+        match repo.try_open_other(name)? {
             Some(mut other) => {
                 snapshot(&mut other)?;
             }

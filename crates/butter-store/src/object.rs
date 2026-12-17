@@ -376,6 +376,19 @@ pub struct View {
     pub workspaces: BTreeMap<String, Workspace>,
 }
 
+/// Whether `name` can name a workspace: letters, digits, `.`, `_`, and `-`,
+/// up to 64 bytes, not starting with `.` or `-`. Names become directory
+/// names, so these rules keep a name from ever reaching outside the
+/// workspaces folder.
+pub fn is_valid_workspace_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(['.', '-'])
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 /// A workspace: a directory with its own working-copy commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
@@ -438,6 +451,9 @@ impl StoredObject for View {
             let name = r.str()?;
             if previous_name.is_some_and(|previous| previous >= name) {
                 return Err(DecodeError::new("workspace names are not sorted"));
+            }
+            if !is_valid_workspace_name(name) {
+                return Err(DecodeError::new(format!("invalid workspace name {name:?}")));
             }
             previous_name = Some(name);
             let commit = r.object_id()?;

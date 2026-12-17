@@ -1,30 +1,21 @@
 //! Adding, listing, and forgetting workspaces.
 
-use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use butter_store::object::is_valid_workspace_name;
 use butter_store::{Agent, ChangeId, Commit, ObjectId, Workspace};
 
 use crate::error::{Error, Result, io_error};
-use crate::repo::{DEFAULT_WORKSPACE, Repo, create_workspace_dir};
+use crate::repo::{DEFAULT_WORKSPACE, Repo, create_workspace_dir, workspace_root};
 use crate::working_copy;
-
-/// The longest workspace name, so names stay readable in paths and output.
-const MAX_NAME_LEN: usize = 64;
 
 /// Checks that `name` can name a workspace and its directory. Names are
 /// limited to letters, digits, `.`, `_`, and `-`, and can't start with `.` or
 /// `-`, so a name can never reach outside the workspaces folder.
 pub fn validate_name(name: &str) -> Result<()> {
-    let valid = !name.is_empty()
-        && name.len() <= MAX_NAME_LEN
-        && !name.starts_with(['.', '-'])
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
-    if valid {
+    if is_valid_workspace_name(name) {
         Ok(())
     } else {
         Err(Error::InvalidWorkspaceName(name.to_owned()))
@@ -69,18 +60,7 @@ pub fn path(repo: &Repo, name: &str) -> Result<PathBuf> {
         .workspaces
         .get(name)
         .ok_or_else(|| Error::UnknownWorkspace(name.to_owned()))?;
-    Ok(workspace_path(repo, workspace))
-}
-
-pub(crate) fn workspace_path(repo: &Repo, workspace: &Workspace) -> PathBuf {
-    if workspace.path.is_empty() {
-        repo.repo_dir()
-            .parent()
-            .expect("the repository directory has a parent")
-            .to_owned()
-    } else {
-        PathBuf::from(OsStr::from_bytes(&workspace.path))
-    }
+    Ok(workspace_root(repo.repo_dir(), workspace))
 }
 
 /// Adds a workspace whose working copy is a new commit on top of `base`, and
@@ -126,7 +106,7 @@ pub fn add(repo: &mut Repo, name: &str, base: ObjectId, agent: Option<Agent>) ->
     })?;
 
     // Opening the workspace and snapshotting it finishes the pending checkout.
-    let mut new_workspace = repo.open_other(&dir)?;
+    let mut new_workspace = repo.open_other(name)?;
     working_copy::snapshot(&mut new_workspace)?;
     Ok(dir)
 }
@@ -149,7 +129,7 @@ pub fn forget(repo: &mut Repo, name: &str, delete: bool) -> Result<()> {
     if delete {
         // Record anything the workspace hasn't yet, so deleting the files
         // loses nothing tracked.
-        let mut other = repo.open_other(&dir)?;
+        let mut other = repo.open_other(name)?;
         working_copy::snapshot(&mut other)?;
         drop(other);
         repo.reload()?;
