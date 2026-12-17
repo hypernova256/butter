@@ -296,19 +296,28 @@ it's you counts too:
   `provider = "/usr/lib/ssh-keychain.dylib"` in `[review]`. It signs as an
   `sk-ecdsa` key.
 - **Linux:** your system password, through polkit. `butter-review-signer`
-  keeps each person's key in `/var/lib/butter/review-keys`, where only root
-  can read it, and runs through `pkexec`. Its polkit action asks for your own
-  password every time and never remembers it, so an agent running as you
-  can't sign. It signs only butter reviews and trust grants. On NixOS, set
+  keeps each person's key in `/var/lib/butter-review-keys`, where only root
+  can read it, and runs through `pkexec`. Each kind of statement, a review, a
+  trust grant, a redaction, or an unredaction, is its own polkit action, and
+  the helper's arguments name what's signed, such as the change, so the
+  password prompt shows it and the helper refuses a statement that doesn't
+  match. The actions ask for your own password every time, never remember
+  it, and work only in an active local session; a rules file that sorts
+  before every other keeps a rule such as "admins can do anything" from
+  skipping the prompt. butter runs `pkexec` by the path in the system config
+  and never lets it ask on a terminal. On NixOS, set
   `programs.butter.systemSigner = true` from this repository's
-  `nixosModules.default`; elsewhere, install
-  `share/polkit-1/actions/dev.butter.review-sign.policy` and name the helper
-  in `/etc/butter/butter.toml` with `[review] helper = "..."`. Then run
-  `butter review --setup` to make your key and print its reviewer entry,
-  which says `signer = "system-password"`. Such entries count only in the
-  root-owned system config, since only root can vouch that the key is out of
-  your reach. TPM-backed authenticators such as tpm-fido2 or Keepsake also
-  work, as security keys.
+  `nixosModules.default`; elsewhere, install the package's
+  `share/polkit-1/actions/dev.butter.review-sign.policy` and
+  `share/polkit-1/rules.d/00-butter.rules`, and name the helper and pkexec
+  in `/etc/butter/butter.toml` with `[review] helper = "..."` and
+  `pkexec = "..."`. Then run `butter review --setup` to make your key and
+  print its reviewer entry, which says `signer = "system-password"`. Such
+  entries count only in the root-owned system config, since only root can
+  vouch that the key is out of your reach. Setting up PAM to accept a
+  fingerprint through fprintd makes this stronger, since a fingerprint can't
+  be replayed like a password. TPM-backed authenticators such as tpm-fido2
+  or Keepsake also work, as security keys.
 - **Windows:** Windows Hello makes `ecdsa-sk` keys through Win32-OpenSSH,
   which fit the security key path. Butter doesn't run on Windows yet.
 
@@ -384,14 +393,17 @@ them. Push will do the same and send the redacted text with rule names, but
 no positions. Tool input is JSON, so its strings are also scanned decoded,
 and a secret is found as it would be in the command itself.
 
-`butter unredact` restores an auto-redacted finding that wasn't a secret.
-Only the author can unredact, because only the author's machine has the
-original. Unredacting needs the review key, so an agent can't use it to push
-a real secret.
+`butter unredact <event> <rule>` signs a statement that an auto-redacted
+finding isn't a secret, and the timeline shows it again. Only the author can
+unredact before a push, because only the author's machine has the original.
+It needs a reviewer's signature, so an agent can't use it to push a real
+secret.
 
-Reviewers can redact anything else while reviewing. Redaction removes the
-content and leaves a signed marker that records who removed something and
-when, so the timeline shows that something is missing.
+Reviewers can redact anything else while reviewing: `butter redact <event>`
+deletes an event's text from the local timeline and appends a signed
+redaction, so the timeline shows who removed something and when. A
+redaction or unredaction whose signature doesn't check out is shown as such
+and ignored. Event numbers come from `butter timeline`.
 
 #### Scanner
 
@@ -414,13 +426,19 @@ regex = 'acme_[a-z0-9]{12}'
 keywords = ["acme_"]
 ```
 
-Rules from every config file add up. Turning default rules off
-(`[secrets] disabled = ["rule-id"]`) and allowlists (`[[secrets.allowlists]]`)
-only work in the global config: a shared file, or an agent editing one,
-could otherwise hide a real secret, while an extra rule can only redact
-more. A rule whose regex doesn't compile is skipped, and `butter timeline`
-says so. The toasty.sh server can run Betterleaks on pushed timelines as a
-second check.
+Rules from every config file add up. Rules from a repository's files are
+named `project:<id>`, so a redaction shows where its rule came from and
+they can't replace a default rule; at most 100 are read, with regexes up to
+4 KiB. A project rule can only redact more, but a rule like `.+` could hide
+a whole timeline from a reviewer, which is why its source is shown. A rule
+whose regex doesn't compile is skipped, and `butter timeline` says so.
+
+Turning default rules off (`[secrets] disabled = ["rule-id"]`) and
+allowlists (`[[secrets.allowlists]]`) hide findings, like a standing
+unredaction. They come from `/etc/butter/butter.toml` when it exists, and
+only otherwise from the global config. The toasty.sh server can run
+Betterleaks on pushed timelines as a second check, with defaults a client
+can't turn off.
 
 Butter never sends a finding to an outside service to check whether it is a
 live credential.
@@ -561,10 +579,21 @@ fixed before sync brings in other people's trees.
   `-O verify-required` also need a PIN, which an agent can't supply, but
   butter doesn't require them.
 - With the system signer, a signature can't show that a password was
-  asked for; the root-owned config vouches for the key instead. polkit rules
-  that grant `dev.butter.review-sign` without authentication, such as a rule
-  allowing everything for admins, remove the prompt. An agent could also
-  show a fake password dialog to learn the password.
+  asked for; the root-owned config vouches for the key instead. A password
+  can be captured and replayed: an agent can show a fake dialog, register
+  its own polkit authentication agent for the person's `butter` process,
+  sniff X11 keystrokes, or wrap `butter` in the shell's startup files. Any
+  way to become root without a password, such as passwordless sudo, a
+  cached sudo timestamp, the docker group, or Nix `trusted-users`, lets an
+  agent sign as anyone; the NixOS module warns about the last two it can
+  see.
+- A process in a user namespace can mount its own root, where a
+  `/etc/butter/butter.toml` it wrote looks owned by root. Local checks are
+  for the person's own commands; any decision that matters, such as whether
+  a push may land, must be made by the host with its own reviewer list.
+- A key in `/var/lib/butter-review-keys` belongs to a user ID. If the user
+  is deleted and the ID reused, the new account gets the old key, so delete
+  the key with the user.
 - `[review] provider` comes from the global config, so an agent could point
   it at a library of its own, which would then see the person's touch. This
   is the same kind of gap as the touch above.
@@ -588,10 +617,9 @@ fixed before sync brings in other people's trees.
    filesystem watcher moves to after review.
 4. **Review.** In progress. Done: signed review attestations, the root-owned
    trust root, platform keychains, trust grants, and secret scanning with
-   auto-redaction in `butter timeline`, custom secret rules, and signing with
-   the system password. Left:
-   redaction by reviewers, and dropping reviewed timelines, which waits for
-   sync so the host keeps the copy.
+   auto-redaction in `butter timeline`, custom secret rules, signing with
+   the system password, and redaction by reviewers. Left: dropping reviewed
+   timelines, which waits for sync so the host keeps the copy.
 5. **Sync.** Pushing to and fetching from butter hosts such as toasty.sh over
    the HTTPS protocol, with timelines fetched on demand. Converting to and
    from Git remains a separate tool.
