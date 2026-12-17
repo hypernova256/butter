@@ -52,6 +52,8 @@ enum Lock<'a> {
     Wait(&'a mut dyn FnMut()),
     /// Take it if it's free, or give up.
     Try,
+    /// Wait for it this long, then fail with [`Error::Busy`].
+    WaitAtMost(std::time::Duration),
     /// Don't take it, to only read.
     None,
 }
@@ -153,6 +155,18 @@ impl Repo {
             .map(|repo| repo.expect("opening waits for the lock"))
     }
 
+    /// Opens the workspace containing `start`, waiting at most `limit` for a
+    /// command using it to finish. Fails with [`Error::Busy`] after that.
+    pub fn open_waiting_at_most(
+        start: &Path,
+        global_config: Option<&Path>,
+        limit: std::time::Duration,
+    ) -> Result<Repo> {
+        let root = find_root(start)?;
+        Self::open_at(&root, global_config, Lock::WaitAtMost(limit))
+            .map(|repo| repo.expect("opening waits for the lock"))
+    }
+
     /// Opens the workspace containing `start` to read the view, without
     /// waiting for or blocking other commands. It must not record operations
     /// or touch the working copy.
@@ -212,6 +226,18 @@ impl Repo {
                 Some(lock) => Some(lock),
                 None => return Ok(None),
             },
+            Lock::WaitAtMost(limit) => {
+                let deadline = std::time::Instant::now() + limit;
+                loop {
+                    if let Some(lock) = try_lock_file(&lock_path)? {
+                        break Some(lock);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(Error::Busy(root));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
             Lock::None => None,
         };
         // Another command may have run while this one waited for the lock.
@@ -768,6 +794,19 @@ mod tests {
             free
         });
         assert!(opened);
+    }
+
+    #[test]
+    fn waiting_at_most_gives_up_on_a_busy_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let start = std::time::Instant::now();
+        let limit = std::time::Duration::from_millis(200);
+        let result = Repo::open_waiting_at_most(dir.path(), None, limit);
+        assert!(matches!(result, Err(Error::Busy(_))));
+        assert!(start.elapsed() >= limit);
+        drop(repo);
+        assert!(Repo::open_waiting_at_most(dir.path(), None, limit).is_ok());
     }
 
     #[test]

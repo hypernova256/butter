@@ -16,6 +16,8 @@ pub enum Error {
     NotThisWorkspace(PathBuf),
     #[error("this workspace's repository at {0} no longer exists; was it moved?")]
     RepositoryGone(PathBuf),
+    #[error("another butter command is using {0}")]
+    Busy(PathBuf),
     #[error("{0} is already a butter repository")]
     AlreadyExists(PathBuf),
     #[error(
