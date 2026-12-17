@@ -19,7 +19,7 @@ pub struct Args {
 }
 
 pub fn run(global: &ui::Global, args: Args) -> Result<()> {
-    let mut repo = ui::open_repo(global)?;
+    let mut repo = ui::open_repo_to_read(global)?;
 
     // Record the workspace's latest files, unless a command is using it.
     let mut stale = false;

@@ -29,7 +29,7 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
 }
 
 fn log(global: &ui::Global, limit: Option<usize>) -> Result<()> {
-    let repo = ui::open_repo(global)?;
+    let repo = ui::open_repo_to_read(global)?;
     let operations = butter_core::operation::walk(&repo).take(limit.unwrap_or(usize::MAX));
     let mut out = ui::stdout();
     for (index, entry) in operations.enumerate() {

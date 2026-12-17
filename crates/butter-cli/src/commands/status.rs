@@ -10,7 +10,7 @@ use crate::ui;
 pub struct Args {}
 
 pub fn run(global: &ui::Global, _args: Args) -> Result<()> {
-    let repo = ui::open_repo(global)?;
+    let repo = ui::open_repo_to_read(global)?;
     let commit_id = repo.working_copy_commit_id()?;
     let commit = repo.read_commit(&commit_id)?;
     let parent = repo.read_commit(&commit.parents[0])?;

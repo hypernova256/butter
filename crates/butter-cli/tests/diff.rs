@@ -63,3 +63,51 @@ fn shows_binary_files_and_mode_changes() {
          diff script\nchanged from file to executable file\n"
     );
 }
+
+#[test]
+fn a_diff_waiting_on_its_reader_lets_other_commands_run() {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let repo = TestRepo::new();
+    // Far more than a pipe holds, so the diff blocks writing it.
+    let big: String = (0..40_000).map(|line| format!("line {line}\n")).collect();
+    repo.write("big.txt", &big);
+
+    let mut diff = repo
+        .std_command(&["diff"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Once it prints, it's done with the workspace.
+    let mut first = [0; 1];
+    diff.stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut first)
+        .unwrap();
+
+    let mut status = repo
+        .std_command(&["status"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let finished = loop {
+        if let Some(exit) = status.try_wait().unwrap() {
+            break Some(exit);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = status.kill();
+    diff.kill().unwrap();
+    diff.wait().unwrap();
+    let exit = finished.expect("status waited for the diff that was printing");
+    assert!(exit.success());
+}

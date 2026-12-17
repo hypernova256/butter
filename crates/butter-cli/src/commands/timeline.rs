@@ -27,7 +27,7 @@ pub struct Args {
 const PREVIEW_LEN: usize = 120;
 
 pub fn run(global: &ui::Global, args: Args) -> Result<()> {
-    let repo = ui::open_repo(global)?;
+    let repo = ui::open_repo_to_read(global)?;
     let id = resolve(&repo, &args.revision)?;
     let commit = repo.read_commit(&id)?;
     let recorded = events(&repo, &commit.change_id)?;

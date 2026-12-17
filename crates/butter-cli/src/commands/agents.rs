@@ -65,7 +65,7 @@ struct HunkEntry {
 }
 
 pub fn run(global: &ui::Global, args: Args) -> Result<()> {
-    let mut repo = ui::open_repo(global)?;
+    let mut repo = ui::open_repo_to_read(global)?;
     if !repo.config().experimental.agent_index {
         bail!(
             "the agent index is experimental; turn it on with `agent_index = true` under \

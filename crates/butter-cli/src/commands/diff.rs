@@ -23,7 +23,7 @@ pub struct Args {
 }
 
 pub fn run(global: &ui::Global, args: Args) -> Result<()> {
-    let repo = ui::open_repo(global)?;
+    let repo = ui::open_repo_to_read(global)?;
     let id = resolve(&repo, &args.revision)?;
     let commit = repo.read_commit(&id)?;
     let parent_tree = match commit.parents.first() {

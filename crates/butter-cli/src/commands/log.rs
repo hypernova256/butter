@@ -49,7 +49,7 @@ fn trusted_agents(
 }
 
 pub fn run(global: &ui::Global, args: Args) -> Result<()> {
-    let repo = ui::open_repo(global)?;
+    let repo = ui::open_repo_to_read(global)?;
     let working_copy = repo.working_copy_commit_id()?;
     let commits = visible_commits(&repo)?;
     let limit = args.limit.unwrap_or(usize::MAX);

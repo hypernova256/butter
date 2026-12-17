@@ -83,6 +83,16 @@ pub fn open_repo(global: &Global) -> Result<Repo> {
     Ok(repo)
 }
 
+/// Opens the repository and snapshots the working copy like [`open_repo`],
+/// then lets go of the workspace, so hooks and other commands can use it
+/// while this one prints, which may wait on a pager. For commands that only
+/// read.
+pub fn open_repo_to_read(global: &Global) -> Result<Repo> {
+    let mut repo = open_repo(global)?;
+    repo.unlock_workspace();
+    Ok(repo)
+}
+
 pub fn short_change_id(commit: &Commit) -> String {
     commit.change_id.to_letters()[..SHORT_ID_LEN].to_owned()
 }
