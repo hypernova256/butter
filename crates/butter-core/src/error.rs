@@ -18,6 +18,8 @@ pub enum Error {
     RepositoryGone(PathBuf),
     #[error("another butter command is using {0}")]
     Busy(PathBuf),
+    #[error("internal error: {0} without holding the workspace's lock")]
+    NotLocked(&'static str),
     #[error("{0} is already a butter repository")]
     AlreadyExists(PathBuf),
     #[error(

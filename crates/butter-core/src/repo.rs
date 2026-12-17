@@ -77,9 +77,9 @@ pub struct Repo {
     /// The secret scanner for this repository's rules, made when first
     /// needed, and messages about rules it left out.
     scanner: std::sync::OnceLock<(butter_scan::Scanner, Vec<String>)>,
-    /// Held until the repository is dropped. Closing the file releases it.
-    /// `None` for a repository opened only for reading.
-    _workspace_lock: Option<File>,
+    /// Held until the repository is dropped or unlocked. Closing the file
+    /// releases it. `None` for a repository opened only for reading.
+    workspace_lock: Option<File>,
 }
 
 /// The current time in the local time zone.
@@ -282,7 +282,7 @@ impl Repo {
             operation,
             view,
             scanner: std::sync::OnceLock::new(),
-            _workspace_lock: lock,
+            workspace_lock: lock,
         }))
     }
 
@@ -352,6 +352,22 @@ impl Repo {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Lets other commands use the workspace while this one goes on reading,
+    /// such as while a read command prints. From then on, this can't record
+    /// operations or touch the working copy.
+    pub fn unlock_workspace(&mut self) {
+        self.workspace_lock = None;
+    }
+
+    /// Fails unless this holds the workspace's lock, which recording an
+    /// operation or touching the working copy needs.
+    pub(crate) fn check_locked(&self, action: &'static str) -> Result<()> {
+        match self.workspace_lock {
+            Some(_) => Ok(()),
+            None => Err(Error::NotLocked(action)),
+        }
     }
 
     /// The secret scanner: butter's default rules with this repository's
@@ -476,6 +492,7 @@ impl Repo {
         revert: Option<Revert>,
         edit: impl FnOnce(&mut View) -> Result<()>,
     ) -> Result<ObjectId> {
+        self.check_locked("recording an operation")?;
         // Make the commits, trees, and files this operation refers to durable
         // before taking the lock, so other workspaces don't wait on it.
         self.store.flush()?;
@@ -931,7 +948,7 @@ mod tests {
             operation: first.operation.clone(),
             view: first.view.clone(),
             scanner: std::sync::OnceLock::new(),
-            _workspace_lock: None,
+            workspace_lock: Some(lock_file(&dir.path().join("other.lock"), &mut || {}).unwrap()),
         };
 
         let a = ObjectId::from_bytes([1; 32]);

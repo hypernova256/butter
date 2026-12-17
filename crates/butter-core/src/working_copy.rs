@@ -66,6 +66,7 @@ pub fn snapshot(repo: &mut Repo) -> Result<Snapshot> {
 /// Like [`snapshot`], also recording `recording`'s events in the same
 /// operation.
 pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> {
+    repo.check_locked("snapshotting the working copy")?;
     // Asked first, before anything here looks at or writes files: whatever
     // changes after this, including by a checkout below, is in the next
     // answer.
@@ -456,6 +457,7 @@ fn record_events(repo: &Repo, events: &[Event]) -> Option<String> {
 /// this after an operation that moves the working copy to another tree, once
 /// the operation is recorded, so a crash can't lose track of the files.
 pub fn update_files(repo: &Repo) -> Result<()> {
+    repo.check_locked("updating the files")?;
     let commit_id = repo.working_copy_commit_id()?;
     let tree_id = repo.read_commit(&commit_id)?.tree;
     if set_commit_if_same_tree(repo, commit_id, tree_id)? {
