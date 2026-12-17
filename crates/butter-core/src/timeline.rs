@@ -135,18 +135,23 @@ pub fn findings(scanner: &Scanner, event: &Event) -> Vec<Finding> {
 }
 
 /// An event ready to show: every secret replaced by `[auto-redacted: <rule>]`,
-/// except findings in `unredacted`, as (rule, start, end), which a reviewer
-/// said aren't secrets. Also returns the rules whose findings were redacted.
+/// except findings in `unredacted`, as the rule and the hash of the matched
+/// text, which a reviewer said aren't secrets. Also returns the rules whose
+/// findings were redacted.
 pub fn redact(
     scanner: &Scanner,
     event: &Event,
-    unredacted: &[(String, u32, u32)],
+    unredacted: &[(String, String)],
 ) -> (Event, Vec<String>) {
+    let text = event.kind.text().unwrap_or_default();
     let findings: Vec<Finding> = findings(scanner, event)
         .into_iter()
         .filter(|finding| {
-            !unredacted.iter().any(|(rule, start, end)| {
-                *rule == finding.rule && *start == finding.start && *end == finding.end
+            let matched = text
+                .get(finding.start as usize..finding.end as usize)
+                .unwrap_or_default();
+            !unredacted.iter().any(|(rule, hash)| {
+                *rule == finding.rule && *hash == crate::redaction::finding_hash(matched)
             })
         })
         .collect();
@@ -286,11 +291,15 @@ fn open_locked(path: &Path) -> io::Result<(File, bool)> {
         file.lock()?;
         let current = fs::symlink_metadata(path);
         match current {
-            Ok(current) if current.ino() == file.metadata()?.ino() => return Ok((file, created)),
+            Ok(current) if same_file(&current, &file.metadata()?) => return Ok((file, created)),
             // Replaced or removed while waiting: open whatever is there now.
             _ => continue,
         }
     }
+}
+
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino()
 }
 
 /// Appends `events` to a change's timeline. Does nothing if there are none.
@@ -334,6 +343,9 @@ pub fn record(repo: &Repo, change: &ChangeId, events: &[Event]) -> Result<()> {
                 .mode(0o600)
                 .open(&fresh_path)
                 .map_err(io_error(context()))?;
+            // Locked before it's in place, so a concurrent append waits
+            // instead of writing at the same offset.
+            fresh.lock().map_err(io_error(context()))?;
             fresh
                 .write_all(&existing[..valid])
                 .map_err(io_error(context()))?;
@@ -405,6 +417,33 @@ pub fn rewrite(
     result.map_err(io_error(context()))?;
     drop(file);
     Ok(())
+}
+
+/// Deletes the copies of a change's journal that hold old text: damaged
+/// journals kept for recovery, and temporary files left by a crash. Returns
+/// how many there were.
+pub fn remove_copies(repo: &Repo, change: &ChangeId) -> Result<usize> {
+    let path = journal_path(repo, change);
+    let dir = path.parent().expect("journal paths have a parent");
+    let letters = change.to_letters();
+    let damaged = format!("{letters}.damaged-");
+    let temporary = format!(".{letters}.tmp-");
+    let mut removed = 0;
+    let entries = fs::read_dir(dir).map_err(io_error(format!("reading {}", dir.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(io_error(format!("reading {}", dir.display())))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&damaged) || name.starts_with(&temporary) {
+            let copy = entry.path();
+            fs::remove_file(&copy).map_err(io_error(format!("removing {}", copy.display())))?;
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        sync_dir(dir).map_err(io_error(format!("syncing {}", dir.display())))?;
+    }
+    Ok(removed)
 }
 
 /// Journal records for `events`.

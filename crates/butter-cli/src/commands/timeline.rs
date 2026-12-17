@@ -38,12 +38,12 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
         .iter()
         .enumerate()
         .map(|(index, event)| {
-            let unredacted: Vec<(String, u32, u32)> = marks
+            let unredacted: Vec<(String, String)> = marks
                 .unredacted
                 .get(&(index as u64))
                 .into_iter()
                 .flatten()
-                .map(|(rule, start, end, _)| (rule.clone(), *start, *end))
+                .map(|(rule, hash, _)| (rule.clone(), hash.clone()))
                 .collect();
             redact(repo.scanner(), event, &unredacted)
         })

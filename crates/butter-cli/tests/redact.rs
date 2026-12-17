@@ -40,6 +40,15 @@ fn redacting_removes_the_text_from_the_journal_and_says_who() {
     prompt(&repo, "here is the customer's home address: 12 Elm St");
     let index = prompt_index(&repo);
 
+    // A damaged copy kept for recovery also holds the text.
+    let dir = repo.root.join(".butter/timelines");
+    let letters = change(&repo).to_letters();
+    std::fs::copy(
+        dir.join(&letters),
+        dir.join(format!("{letters}.damaged-abc")),
+    )
+    .unwrap();
+
     let core = repo.open();
     let statement = redaction::redaction(&core, &change(&repo), index).unwrap();
     let signature = key.sign_in(
@@ -53,7 +62,15 @@ fn redacting_removes_the_text_from_the_journal_and_says_who() {
         .root
         .join(".butter/timelines")
         .join(change(&repo).to_letters());
-    let raw = std::fs::read(journal).unwrap();
+    let raw = std::fs::read(&journal).unwrap();
+    let copies = std::fs::read_dir(journal.parent().unwrap())
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().contains(".damaged-")
+        })
+        .count();
+    assert_eq!(copies, 0);
     assert!(!String::from_utf8_lossy(&raw).contains("Elm St"));
     let human = repo.butter(&["timeline"]);
     assert!(human.contains("redacted: removed by Test User"), "{human}");
@@ -74,7 +91,8 @@ fn unredacting_shows_a_finding_that_isnt_a_secret() {
     assert!(!repo.butter(&["timeline"]).contains(&token));
 
     let core = repo.open();
-    let statement = redaction::unredaction(&core, &change(&repo), index, "github-pat").unwrap();
+    let statement =
+        redaction::unredaction(&core, &change(&repo), index, "github-pat", &token).unwrap();
     // A signature from someone who isn't a reviewer doesn't count.
     let agent = SoftwareSecurityKey::new(9);
     let forged = agent.sign_in(
@@ -92,6 +110,22 @@ fn unredacting_shows_a_finding_that_isnt_a_secret() {
     );
     redaction::unredact(&core, &statement, &signature).unwrap();
     assert!(repo.butter(&["timeline"]).contains(&token));
+
+    // Swapping another secret into the same place doesn't show it.
+    let other = ["ghp_Q1w2E3r4T5y6U7i8O9", "p0A1s2D3f4G5h6J7k8"].concat();
+    assert_eq!(other.len(), token.len());
+    butter_core::timeline::rewrite(&core, &change(&repo), |events| {
+        let event = &mut events[index as usize];
+        event.kind = event
+            .kind
+            .clone()
+            .without_text(&format!("the docs example token is {other}"));
+        event.findings.clear();
+        Ok(())
+    })
+    .unwrap();
+    let human = repo.butter(&["timeline"]);
+    assert!(!human.contains(&other), "{human}");
 }
 
 #[test]
@@ -102,7 +136,8 @@ fn forged_redactions_in_the_journal_are_flagged_and_ignored() {
     prompt(&repo, &format!("use {token}"));
     let index = prompt_index(&repo);
     let core = repo.open();
-    let statement = redaction::unredaction(&core, &change(&repo), index, "github-pat").unwrap();
+    let statement =
+        redaction::unredaction(&core, &change(&repo), index, "github-pat", &token).unwrap();
     let forged = SoftwareSecurityKey::new(9).sign_in(
         redaction::UNREDACT_NAMESPACE,
         statement.encode().as_bytes(),

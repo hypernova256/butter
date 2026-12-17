@@ -38,17 +38,28 @@ pub struct Redaction {
     pub time: i64,
 }
 
-/// A reviewer's statement that a finding isn't a secret.
+/// A reviewer's statement that a finding isn't a secret. It names the
+/// finding by its rule and a hash of the text it matched, not its position,
+/// so it can't approve different text swapped into the same place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unredaction {
     pub change: ChangeId,
     pub event: u64,
-    /// The rule that found it, and where it is in the event's text.
+    /// The rule that found it.
     pub rule: String,
-    pub start: u32,
-    pub end: u32,
+    /// The BLAKE3 hash of the matched text, in hex.
+    pub hash: String,
     pub reviewer_name: String,
     pub time: i64,
+}
+
+/// The hash an unredaction names for the text a finding matched.
+pub fn finding_hash(text: &str) -> String {
+    blake3::Hasher::new_derive_key("butter 2026 unredaction v1")
+        .update(text.as_bytes())
+        .finalize()
+        .to_hex()
+        .to_string()
 }
 
 impl Redaction {
@@ -81,30 +92,26 @@ impl Redaction {
 impl Unredaction {
     pub fn encode(&self) -> String {
         format!(
-            "{UNREDACTION_HEADER}\nchange {}\nevent {}\nrule {}\nstart {}\nend {}\nreviewer {}\ntime {}\n",
+            "{UNREDACTION_HEADER}\nchange {}\nevent {}\nrule {}\nhash {}\nreviewer {}\ntime {}\n",
             self.change.to_letters(),
             self.event,
             self.rule,
-            self.start,
-            self.end,
+            self.hash,
             self.reviewer_name,
             self.time
         )
     }
 
     fn decode(text: &str) -> Option<Unredaction> {
-        let keys = [
-            "change", "event", "rule", "start", "end", "reviewer", "time",
-        ];
+        let keys = ["change", "event", "rule", "hash", "reviewer", "time"];
         let fields = fields(text, UNREDACTION_HEADER, &keys)?;
         let unredaction = Unredaction {
             change: ChangeId::from_letters(fields[0])?,
             event: fields[1].parse().ok()?,
             rule: fields[2].to_owned(),
-            start: fields[3].parse().ok()?,
-            end: fields[4].parse().ok()?,
-            reviewer_name: fields[5].to_owned(),
-            time: fields[6].parse().ok()?,
+            hash: fields[3].to_owned(),
+            reviewer_name: fields[4].to_owned(),
+            time: fields[5].parse().ok()?,
         };
         (unredaction.encode() == text).then_some(unredaction)
     }
@@ -157,7 +164,7 @@ pub fn redaction(repo: &Repo, change: &ChangeId, index: u64) -> Result<Redaction
 
 /// Checks the signature over `redaction`, removes the event's text from
 /// the journal, and appends the signed redaction. Returns the reviewer.
-pub fn redact(repo: &Repo, redaction: &Redaction, signature: &str) -> Result<Reviewer> {
+pub fn redact(repo: &Repo, redaction: &Redaction, signature: &str) -> Result<Redacted> {
     let text = redaction.encode();
     let reviewer = verify(repo, REDACT_NAMESPACE, &text, signature)?;
     let statement = format!("{text}{}\n", signature.trim_end());
@@ -175,35 +182,79 @@ pub fn redact(repo: &Repo, redaction: &Redaction, signature: &str) -> Result<Rev
         let event = events
             .get_mut(index)
             .ok_or_else(|| Error::Review(format!("there's no event #{index}")))?;
+        // Checked again under the lock, in case the timeline changed.
+        match event.kind.text() {
+            None | Some(REDACTED_TEXT) => {
+                return Err(Error::Review(format!(
+                    "event #{index} has no text to redact"
+                )));
+            }
+            Some(_) => {}
+        }
         event.kind = event.kind.clone().without_text(REDACTED_TEXT);
         event.findings.clear();
         events.push(marker);
         Ok(())
     })?;
-    Ok(reviewer)
+    // Damaged journals kept for recovery, and temporary files, still hold
+    // the text.
+    let copies = timeline::remove_copies(repo, &redaction.change)?;
+    Ok(Redacted { reviewer, copies })
 }
 
-/// An unredaction of the finding by `rule` in event `index`, by you, now.
-/// `findings` are the event's findings, as shown.
-pub fn unredaction(repo: &Repo, change: &ChangeId, index: u64, rule: &str) -> Result<Unredaction> {
+/// The result of a redaction.
+pub struct Redacted {
+    pub reviewer: Reviewer,
+    /// How many old copies of the journal were deleted with it.
+    pub copies: usize,
+}
+
+/// The texts that `rule` found in event `index`, in order, without
+/// repeats, for choosing which to unredact.
+pub fn matches(repo: &Repo, change: &ChangeId, index: u64, rule: &str) -> Result<Vec<String>> {
     let events = timeline::events(repo, change)?;
     let event = usize::try_from(index)
         .ok()
         .and_then(|index| events.get(index))
         .ok_or_else(|| Error::Review(format!("there's no event #{index}")))?;
-    let finding = timeline::findings(repo.scanner(), event)
-        .into_iter()
-        .find(|finding| finding.rule == rule)
-        .ok_or_else(|| Error::Review(format!("event #{index} has no finding by rule {rule:?}")))?;
+    let text = event.kind.text().unwrap_or_default();
+    let mut found: Vec<String> = Vec::new();
+    for finding in timeline::findings(repo.scanner(), event) {
+        let matched = text
+            .get(finding.start as usize..finding.end as usize)
+            .unwrap_or_default();
+        if finding.rule == rule && !found.iter().any(|known| known == matched) {
+            found.push(matched.to_owned());
+        }
+    }
+    Ok(found)
+}
+
+/// An unredaction, by you now, of `matched`, text that `rule` found in
+/// event `index`. Get the choices from [`matches`].
+pub fn unredaction(
+    repo: &Repo,
+    change: &ChangeId,
+    index: u64,
+    rule: &str,
+    matched: &str,
+) -> Result<Unredaction> {
+    if !matches(repo, change, index, rule)?
+        .iter()
+        .any(|known| known == matched)
+    {
+        return Err(Error::Review(format!(
+            "event #{index} has no such finding by rule {rule:?}"
+        )));
+    }
     if rule.contains(['\n', '\r']) {
         return Err(Error::Review("that rule name can't be used".to_owned()));
     }
     Ok(Unredaction {
         change: *change,
         event: index,
-        rule: finding.rule,
-        start: finding.start,
-        end: finding.end,
+        rule: rule.to_owned(),
+        hash: finding_hash(matched),
         reviewer_name: reviewer_name(repo)?,
         time: repo.signature().timestamp.millis,
     })
@@ -237,9 +288,9 @@ fn verify(repo: &Repo, namespace: &str, text: &str, signature: &str) -> Result<R
 pub struct Marks {
     /// For each redacted event, who redacted it.
     pub redacted_by: HashMap<u64, String>,
-    /// For each event, the findings reviewers said aren't secrets, as
-    /// (rule, start, end), and who said so.
-    pub unredacted: HashMap<u64, Vec<(String, u32, u32, String)>>,
+    /// For each event, the findings reviewers said aren't secrets, as the
+    /// rule and the hash of the matched text, and who said so.
+    pub unredacted: HashMap<u64, Vec<(String, String, String)>>,
     /// For each redaction or unredaction event, whether its signature
     /// checked out.
     pub verified: HashMap<u64, bool>,
@@ -280,8 +331,7 @@ pub fn marks(repo: &Repo, change: &ChangeId, events: &[Event]) -> Result<Marks> 
                     ok.then(|| {
                         marks.unredacted.entry(*event).or_default().push((
                             unredaction.rule,
-                            unredaction.start,
-                            unredaction.end,
+                            unredaction.hash,
                             reviewer.name,
                         ))
                     })

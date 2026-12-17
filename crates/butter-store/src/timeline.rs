@@ -89,6 +89,10 @@ impl EventKind {
         if let Some(text) = self.text_mut() {
             *text = replacement.to_owned();
         }
+        // A tool's name can say something too.
+        if let Self::ToolCall { tool, .. } = &mut self {
+            *tool = replacement.to_owned();
+        }
         self
     }
 

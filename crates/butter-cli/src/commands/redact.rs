@@ -34,6 +34,11 @@ pub struct UnredactArgs {
 
     /// The rule named in `[auto-redacted: <rule>]`.
     rule: String,
+
+    /// Which of the rule's findings in the event, counting from 1, when it
+    /// found more than one.
+    #[arg(long)]
+    which: Option<usize>,
 }
 
 pub fn redact(global: &ui::Global, args: RedactArgs) -> Result<()> {
@@ -49,12 +54,18 @@ pub fn redact(global: &ui::Global, args: RedactArgs) -> Result<()> {
         &[&change.to_letters(), &args.event.to_string()],
         statement.encode().as_bytes(),
     )?;
-    let reviewer = redaction::redact(&repo, &statement, &signature)?;
+    let redacted = redaction::redact(&repo, &statement, &signature)?;
     println!(
         "Removed event #{} as {}",
         args.event,
-        ui::printable(&reviewer.name)
+        ui::printable(&redacted.reviewer.name)
     );
+    if redacted.copies > 0 {
+        println!(
+            "Also deleted {} old copies of the timeline that still held it.",
+            redacted.copies
+        );
+    }
     Ok(())
 }
 
@@ -64,16 +75,39 @@ pub fn unredact(global: &ui::Global, args: UnredactArgs) -> Result<()> {
         .read_commit(&resolve(&repo, &args.revision)?)?
         .change_id;
     let signer = Signer::check(&repo)?;
-    let statement = redaction::unredaction(&repo, &change, args.event, &args.rule)?;
+    let found = redaction::matches(&repo, &change, args.event, &args.rule)?;
+    let matched = match (found.as_slice(), args.which) {
+        ([], _) => anyhow::bail!(
+            "rule {} found nothing in event #{}",
+            ui::printable(&args.rule),
+            args.event
+        ),
+        ([only], None) => only.clone(),
+        (_, Some(which)) if (1..=found.len()).contains(&which) => found[which - 1].clone(),
+        _ => {
+            let mut message = format!(
+                "rule {} found {} things in event #{}; choose one with --which:",
+                ui::printable(&args.rule),
+                found.len(),
+                args.event
+            );
+            for (index, text) in found.iter().enumerate() {
+                message.push_str(&format!("\n  {}: {}", index + 1, ui::printable(text)));
+            }
+            anyhow::bail!(message)
+        }
+    };
+    let statement = redaction::unredaction(&repo, &change, args.event, &args.rule, &matched)?;
     eprintln!(
-        "{} that the {} finding in event #{} isn't a secret.",
+        "{} that this {} finding in event #{} isn't a secret:\n  {}",
         signer.prompt(),
         ui::printable(&args.rule),
-        args.event
+        args.event,
+        ui::printable(&matched)
     );
     let signature = signer.sign(
         redaction::UNREDACT_NAMESPACE,
-        &[&change.to_letters(), &args.event.to_string()],
+        &[&change.to_letters(), &args.event.to_string(), &args.rule],
         statement.encode().as_bytes(),
     )?;
     let reviewer = redaction::unredact(&repo, &statement, &signature)?;
