@@ -385,9 +385,12 @@ fn tree_holds(repo: &Repo, tree: &ObjectId, path: &[u8], object: &ObjectId) -> R
 }
 
 fn rules_matching(repo: &Repo, contents: &[u8]) -> Vec<String> {
+    rules_in(repo.scanner(), contents)
+}
+
+fn rules_in(scanner: &butter_scan::Scanner, contents: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(contents);
-    let mut rules: Vec<String> = repo
-        .scanner()
+    let mut rules: Vec<String> = scanner
         .scan(&text)
         .into_iter()
         .map(|finding| finding.rule)
@@ -467,9 +470,13 @@ pub struct Scan {
 /// the timeline refers to those, and they're never pushed or reviewed with
 /// the commit, so a secret in one would go unseen.
 pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<Scan> {
+    use rayon::prelude::*;
+
     let mut scan = Scan::default();
     let mut seen = HashSet::new();
     let mut kept: Option<HashSet<ObjectId>> = None;
+    // The files to scan, in timeline order: the event, path, and contents.
+    let mut candidates = Vec::new();
     for (position, event) in events.iter().enumerate() {
         let EventKind::Edit { before, after } = &event.kind else {
             continue;
@@ -492,22 +499,31 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
             if kept.as_ref().is_some_and(|kept| kept.contains(&entry.id)) {
                 continue;
             }
-            let contents = match repo.store().read_blob_at_most(&entry.id, MAX_SCANNED_LEN) {
-                Ok(Some(contents)) => contents,
-                Ok(None) | Err(_) => {
-                    scan.unscanned += 1;
-                    continue;
-                }
-            };
-            let rules = rules_matching(repo, &contents);
-            if !rules.is_empty() {
-                scan.leftovers.push(Leftover {
-                    event: position as u64,
-                    path: change.path,
-                    object: entry.id,
-                    rules,
-                });
-            }
+            candidates.push((position as u64, change.path, entry.id));
+        }
+    }
+
+    // Reading and scanning is most of the cost, and each file is separate.
+    let scanner = repo.scanner();
+    let results: Vec<Option<Vec<String>>> = candidates
+        .par_iter()
+        .map(
+            |(_, _, id)| match repo.store().read_blob_at_most(id, MAX_SCANNED_LEN) {
+                Ok(Some(contents)) => Some(rules_in(scanner, &contents)),
+                Ok(None) | Err(_) => None,
+            },
+        )
+        .collect();
+    for ((event, path, object), rules) in candidates.into_iter().zip(results) {
+        match rules {
+            None => scan.unscanned += 1,
+            Some(rules) if rules.is_empty() => {}
+            Some(rules) => scan.leftovers.push(Leftover {
+                event,
+                path,
+                object,
+                rules,
+            }),
         }
     }
     Ok(scan)
@@ -575,6 +591,31 @@ mod tests {
         repo.store().flush().unwrap();
         repo.transact("snapshot", None, |_| Ok(())).unwrap();
         assert!(repo.store().contains(&blob));
+    }
+
+    #[test]
+    fn leftovers_come_in_timeline_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repo::init(dir.path(), None).unwrap();
+        let token = ["ghp_8xZq2Lm4Rt7Vw1Ny5K", "b9Pc3Hd6Fj0Sg2Ue4A"].concat();
+        // Each version holds a secret, and the last one is committed.
+        for version in 0..40 {
+            let text = format!("version {version}\nTOKEN={token}\n");
+            fs::write(dir.path().join("secret.env"), text).unwrap();
+            crate::working_copy::snapshot(&mut repo).unwrap();
+        }
+        let commit = repo
+            .read_commit(&repo.working_copy_commit_id().unwrap())
+            .unwrap();
+        let events = timeline::events(&repo, &commit.change_id).unwrap();
+        let scan = scan_leftovers(&repo, &events, &commit.tree).unwrap();
+        assert_eq!(scan.leftovers.len(), 39);
+        assert!(
+            scan.leftovers
+                .windows(2)
+                .all(|pair| pair[0].event < pair[1].event)
+        );
+        assert_eq!(scan.unscanned, 0);
     }
 
     #[test]
