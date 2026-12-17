@@ -15,7 +15,7 @@ use crate::repo::Repo;
 use crate::review;
 
 /// The most objects accepted in one fetch.
-const MAX_FETCH_OBJECTS: u64 = 100_000_000;
+const MAX_FETCH_OBJECTS: u64 = 10_000_000;
 
 /// The most commit IDs sent as `wants` or `haves`, and change IDs as
 /// `reviews_for`, in one request.
@@ -23,8 +23,17 @@ const MAX_WANTS: usize = 1000;
 const MAX_HAVES: usize = 256;
 const MAX_REVIEWS_FOR: usize = 10_000;
 
-/// The most reviews kept for one change from a fetch.
+/// The most reviews kept for one change, and in all, from a fetch.
 const MAX_REVIEWS_PER_CHANGE: usize = 100;
+const MAX_REVIEWS: usize = 10_000;
+
+/// The most decompressed bytes one fetch request may bring. A larger
+/// repository is fetched a bookmark at a time.
+const MAX_FETCH_BYTES: u64 = 8 << 30;
+
+/// The most references between received objects kept while checking a
+/// fetch, so a pack of tiny, highly compressible trees can't exhaust memory.
+const MAX_REFERENCES: usize = 20_000_000;
 
 /// What a fetch did.
 #[derive(Debug, Default)]
@@ -50,7 +59,7 @@ pub struct Moved {
 /// large, but limits on each part.
 fn fetch_limits() -> pack::Limits {
     pack::Limits {
-        max_pack_bytes: u64::MAX,
+        max_pack_bytes: MAX_FETCH_BYTES,
         max_object_bytes: 64 << 20,
         max_pack_objects: MAX_FETCH_OBJECTS,
         max_timeline_bytes: 16 << 20,
@@ -76,16 +85,16 @@ pub fn fetch(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> 
         .into_iter()
         .collect();
     wants.sort();
+    // Only what this remote already has: other work stays private.
     let haves: Vec<ObjectId> = before
         .values()
-        .chain(view.bookmarks.values())
         .copied()
         .filter(|id| repo.store().contains(id))
         .collect::<HashSet<_>>()
         .into_iter()
         .take(MAX_HAVES)
         .collect();
-    let reviews_for = reviews_wanted(repo)?;
+    let reviews_for = reviews_wanted(repo, &before)?;
 
     let mut fetched = Fetched::default();
     // An empty want list still asks for reviews made since the last fetch.
@@ -100,13 +109,16 @@ pub fn fetch(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> 
         fetched.objects += received.objects;
         fetched.reviews += received.reviews;
     }
-    for want in &wants {
-        if !repo.store().contains(want) {
+    // Every bookmark must point at a stored commit, or recording it would
+    // leave the repository unable to list its commits.
+    for target in bookmarks.values() {
+        if !matches!(repo.store().kind(target), Ok(ObjectKind::Commit)) {
             return Err(Error::Sync(format!(
-                "the host didn't send commit {}, which a bookmark points to",
-                want.to_hex()
+                "a bookmark on the host points at {}, which isn't a commit it sent",
+                target.to_hex()
             )));
         }
+        repo.read_commit(target)?;
     }
 
     for (name, new) in &bookmarks {
@@ -150,18 +162,26 @@ pub fn fetch(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> 
     Ok(fetched)
 }
 
-/// The changes whose reviews to ask for: those of visible commits, newest
-/// first, so reviews made after a commit was pushed come back.
-fn reviews_wanted(repo: &Repo) -> Result<Vec<String>> {
+/// The changes whose reviews to ask for: those of commits this remote's
+/// bookmarks reached last time, so reviews made after a push come back.
+/// Unpushed work isn't named.
+fn reviews_wanted(repo: &Repo, remote: &BTreeMap<String, ObjectId>) -> Result<Vec<String>> {
     let mut changes = Vec::new();
+    let mut seen_changes = HashSet::new();
     let mut seen = HashSet::new();
-    for (_, commit) in crate::revision::visible_commits(repo)? {
+    let mut pending: Vec<ObjectId> = remote.values().copied().collect();
+    while let Some(id) = pending.pop() {
         if changes.len() == MAX_REVIEWS_FOR {
             break;
         }
-        if seen.insert(commit.change_id) {
+        if id == ObjectId::ROOT || !seen.insert(id) || !repo.store().contains(&id) {
+            continue;
+        }
+        let commit = repo.read_commit(&id)?;
+        if seen_changes.insert(commit.change_id) {
             changes.push(commit.change_id.to_letters());
         }
+        pending.extend(commit.parents);
     }
     Ok(changes)
 }
@@ -217,19 +237,26 @@ pub(crate) fn receive(repo: &Repo, pack: impl Read, wants: &[ObjectId]) -> Resul
     // Objects the client already had. A host may send them again; they
     // don't need to be reachable through the pack.
     let mut already_had: HashSet<ObjectId> = HashSet::new();
-    let mut reviews: Vec<String> = Vec::new();
-    let mut reviews_per_change: HashMap<String, usize> = HashMap::new();
+    let importer = review::Importer::new(repo)?;
+    let mut reviews: Vec<(review::Payload, String)> = Vec::new();
+    let mut reviews_per_change: HashMap<butter_store::ChangeId, usize> = HashMap::new();
+    let mut reference_count = 0usize;
     let store = repo.store();
     let result = pack::read(pack, &fetch_limits(), |entry| {
         match entry {
             Entry::Object { id, kind, body } => {
                 let refs =
                     references(kind, &body).map_err(|err| PackError::Invalid(err.to_string()))?;
+                reference_count += refs.len();
+                if reference_count > MAX_REFERENCES {
+                    return Err(PackError::TooLarge(
+                        "too many objects to check in one fetch".to_owned(),
+                    ));
+                }
                 for (target, expected) in &refs {
                     let ok = match objects.get(target) {
                         Some((found, _)) => found == expected,
-                        // Objects already stored were checked when written.
-                        None => store.contains(target),
+                        None => store.kind(target).is_ok_and(|found| found == *expected),
                     };
                     if !ok {
                         return Err(PackError::Invalid(format!(
@@ -248,12 +275,16 @@ pub(crate) fn receive(repo: &Repo, pack: impl Read, wants: &[ObjectId]) -> Resul
                 objects.insert(id, (kind, refs.into_iter().map(|(id, _)| id).collect()));
             }
             Entry::Review(file) => {
-                // Kept per change up to the limit; the rest are dropped.
-                let change = file.lines().nth(1).unwrap_or_default().to_owned();
-                let count = reviews_per_change.entry(change).or_default();
-                if *count < MAX_REVIEWS_PER_CHANGE {
-                    *count += 1;
-                    reviews.push(file);
+                // Only reviews by trusted reviewers are kept, counted by the
+                // change they verifiably cover; the rest are dropped.
+                if reviews.len() < MAX_REVIEWS
+                    && let Some(payload) = importer.check(&file)
+                {
+                    let count = reviews_per_change.entry(payload.change).or_default();
+                    if *count < MAX_REVIEWS_PER_CHANGE {
+                        *count += 1;
+                        reviews.push((payload, file));
+                    }
                 }
             }
             Entry::Timeline { .. } => {
@@ -285,15 +316,12 @@ pub(crate) fn receive(repo: &Repo, pack: impl Read, wants: &[ObjectId]) -> Resul
         ));
     }
 
-    let mut stored_reviews = 0;
-    for file in &reviews {
-        if review::import(repo, file)? {
-            stored_reviews += 1;
-        }
+    for (payload, file) in &reviews {
+        importer.store(repo, payload, file)?;
     }
     Ok(Received {
         objects: objects.len(),
-        reviews: stored_reviews,
+        reviews: reviews.len(),
     })
 }
 

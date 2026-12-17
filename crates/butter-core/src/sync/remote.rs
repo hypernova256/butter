@@ -68,8 +68,15 @@ impl BaseUrl {
         }
         let origin = url.origin().ascii_serialization();
         let path = url.path().trim_end_matches('/').to_owned();
+        let canonical = format!("{origin}{path}");
+        // One spelling per repository: parsing quietly rewrites things like
+        // backslashes, spaces, and letter case, so the text must already be
+        // in the form it parses to.
+        if text != canonical {
+            return Err(invalid(&format!("write it as {canonical}")));
+        }
         Ok(BaseUrl {
-            url: format!("{origin}{path}"),
+            url: canonical,
             origin,
             path,
         })
@@ -184,6 +191,7 @@ pub fn remove(repo: &mut Repo, name: &str) -> Result<()> {
         return Err(Error::Sync(format!("there's no remote named {name:?}")));
     }
     save(repo, remotes)?;
+    super::push::forget_remote(repo, name)?;
     if repo.view().remote_bookmarks.contains_key(name) {
         repo.transact(format!("remove remote {name}"), None, |view| {
             view.remote_bookmarks.remove(name);
@@ -199,7 +207,7 @@ mod tests {
 
     #[test]
     fn base_urls_follow_the_protocol_rules() {
-        let base = BaseUrl::parse("https://Toasty.SH/essam/project").unwrap();
+        let base = BaseUrl::parse("https://toasty.sh/essam/project").unwrap();
         assert_eq!(base.origin, "https://toasty.sh");
         assert_eq!(base.path, "/essam/project");
         assert_eq!(
@@ -212,9 +220,11 @@ mod tests {
                 .origin,
             "https://host.example:8443"
         );
-        assert_eq!(
-            BaseUrl::parse("https://host.example:443/r").unwrap().origin,
-            "https://host.example"
+        let err = BaseUrl::parse("https://Toasty.SH/essam/project").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("write it as https://toasty.sh/essam/project"),
+            "{err}"
         );
         assert!(BaseUrl::parse("http://localhost:8080/r").is_ok());
         assert!(BaseUrl::parse("http://127.0.0.1/r").is_ok());
@@ -231,6 +241,11 @@ mod tests {
             "https://toasty.sh/a/../b",
             "https://toasty.sh/a%2Fb",
             "toasty.sh/r",
+            "https://host.example:443/r",
+            "https://toasty.sh/a\\..\\b",
+            "https://toasty.sh/a b",
+            "https://toasty.sh\\@evil.example/x",
+            "https://toasty.sh/a\tb",
         ] {
             assert!(BaseUrl::parse(bad).is_err(), "{bad}");
         }

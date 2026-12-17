@@ -26,6 +26,8 @@ pub struct Client<'a> {
     transport: &'a dyn Transport,
     pub base: BaseUrl,
     token: Option<String>,
+    /// The user the host signed us in as.
+    user: Option<String>,
 }
 
 /// A host's limits for pushes, from `info`.
@@ -87,6 +89,7 @@ struct Challenge {
 #[derive(Deserialize)]
 struct Session {
     token: String,
+    user: String,
 }
 
 /// Parses a bookmarks map from a host, checking every name and ID.
@@ -120,6 +123,7 @@ impl<'a> Client<'a> {
             transport,
             base,
             token: None,
+            user: None,
         }
     }
 
@@ -164,7 +168,7 @@ impl<'a> Client<'a> {
                 response.status
             )));
         }
-        if response.status >= 400 {
+        if response.status != 200 {
             return Err(host_error(response));
         }
         Ok(response)
@@ -255,8 +259,46 @@ impl<'a> Client<'a> {
             "/butter/v1/auth/session",
             Some(json!({"key": key_line, "statement": statement, "signature": signature})),
         )?;
+        let token_ok = !session.token.is_empty()
+            && session.token.len() <= 512
+            && session.token.bytes().all(|b| b.is_ascii_graphic());
+        if !token_ok {
+            return Err(Error::Sync(
+                "the host sent a malformed session token".to_owned(),
+            ));
+        }
         self.token = Some(session.token);
+        self.user = Some(session.user);
         Ok(())
+    }
+
+    /// How many events of `change`'s timeline the host has from the user
+    /// we signed in as, or `None` if it has none. Used to confirm the host
+    /// keeps a timeline before dropping the local copy.
+    pub fn timeline_events_from_me(&self, change: &butter_store::ChangeId) -> Result<Option<u64>> {
+        let Some(me) = self.user.clone() else {
+            return Ok(None);
+        };
+        let path = format!("/butter/v1/timelines/{}", change.to_letters());
+        let response = match self.send("GET", &path, "", Body::Empty) {
+            Ok(response) => response,
+            Err(Error::Host { status: 404, .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if response.content_type != "application/x-butter-timeline" {
+            return Err(Error::Sync(
+                "the host's timeline isn't a timeline".to_owned(),
+            ));
+        }
+        let bytes = read_limited(response.body, 256 << 20)?;
+        let segments = parse_timeline(&bytes)
+            .ok_or_else(|| Error::Sync("the host sent a malformed timeline".to_owned()))?;
+        let mine: u64 = segments
+            .iter()
+            .filter(|(user, _)| *user == me)
+            .map(|(_, events)| *events)
+            .sum();
+        Ok((mine > 0).then_some(mine))
     }
 
     /// Fetches a pack holding `wants`, for the caller to check and store.
@@ -314,6 +356,30 @@ impl<'a> Client<'a> {
         })?;
         parse_bookmarks(result.bookmarks)
     }
+}
+
+/// The segments of a timeline response, as (user, event count), with every
+/// event checked to decode.
+fn parse_timeline(bytes: &[u8]) -> Option<Vec<(String, u64)>> {
+    let mut reader = butter_store::encoding::Reader::new(bytes);
+    let count = reader.varint().ok()?;
+    let mut segments = Vec::new();
+    for _ in 0..count.min(100_000) {
+        let _id = reader.str().ok()?;
+        let user = reader.str().ok()?.to_owned();
+        let _uploaded = reader.i64().ok()?;
+        let events = reader.varint().ok()?;
+        for _ in 0..events {
+            let body = reader.bytes().ok()?;
+            let event = butter_store::Event::decode(body).ok()?;
+            if !event.findings.is_empty() {
+                return None;
+            }
+        }
+        segments.push((user, events));
+    }
+    reader.finish().ok()?;
+    Some(segments)
 }
 
 fn read_limited(body: Box<dyn Read + Send>, limit: u64) -> Result<Vec<u8>> {

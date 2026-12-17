@@ -83,9 +83,16 @@ pub fn remote(global: &ui::Global, args: RemoteArgs) -> Result<()> {
 
 pub fn fetch(global: &ui::Global, args: FetchArgs) -> Result<()> {
     let mut repo = ui::open_repo(global)?;
-    let https = Https::new();
+    let https = https_for(&repo, &args.remote)?;
+    // Public repositories need no sign-in; others answer 401.
     let client = connect(&repo, &args.remote, &https, false)?;
-    let fetched = fetch::fetch(&mut repo, &args.remote, &client)?;
+    let fetched = match fetch::fetch(&mut repo, &args.remote, &client) {
+        Err(butter_core::Error::Host { status: 401, .. }) => {
+            let client = connect(&repo, &args.remote, &https, true)?;
+            fetch::fetch(&mut repo, &args.remote, &client)?
+        }
+        other => other?,
+    };
     if fetched.moved.is_empty() {
         println!("Nothing changed on {}.", ui::printable(&args.remote));
     }
@@ -111,9 +118,17 @@ pub fn fetch(global: &ui::Global, args: FetchArgs) -> Result<()> {
 
 pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
     let mut repo = ui::open_repo(global)?;
-    let https = Https::new();
+    let https = https_for(&repo, &args.remote)?;
     let client = connect(&repo, &args.remote, &https, true)?;
-    let pushed = match push::push(&mut repo, &args.remote, &client, &args.bookmarks) {
+    let attempt = match push::push(&mut repo, &args.remote, &client, &args.bookmarks) {
+        // A session that expired before the push started.
+        Err(butter_core::Error::Host { status: 401, .. }) => {
+            let client = connect(&repo, &args.remote, &https, true)?;
+            push::push(&mut repo, &args.remote, &client, &args.bookmarks)
+        }
+        other => other,
+    };
+    let pushed = match attempt {
         Err(butter_core::Error::Host { code, .. }) if code == "stale_bookmark" => bail!(
             "a bookmark on {} moved since you last fetched; run `butter fetch {}`, then push again",
             args.remote,
@@ -146,6 +161,12 @@ pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The HTTPS client for `remote`'s URL.
+fn https_for(repo: &Repo, remote: &str) -> Result<Https> {
+    let config = remote::get(repo, remote)?;
+    Ok(Https::new(config.url.starts_with("http://")))
 }
 
 /// A client for `remote`, signed in if `sign_in` is set.

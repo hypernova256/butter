@@ -435,7 +435,12 @@ fn a_stale_bookmark_leaves_everything_as_it_was() {
     .unwrap_err();
     assert!(matches!(&err, crate::Error::Host { code, .. } if code == "stale_bookmark"));
     assert!(repo.view().remote_bookmarks.is_empty());
-    assert!(!repo.repo_dir().join("sync/origin.json").exists());
+    // Only what was attempted is recorded, so a retry warns about
+    // redactions; nothing counts as uploaded.
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(repo.repo_dir().join("sync/origin.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["uploaded"], json!({}));
     let leftovers: Vec<_> = std::fs::read_dir(repo.repo_dir())
         .unwrap()
         .filter_map(|entry| entry.ok())
@@ -445,8 +450,60 @@ fn a_stale_bookmark_leaves_everything_as_it_was() {
     let _ = main;
 }
 
+/// A client signed in as `user`, with the sign-in answers taken from
+/// `script` before the rest.
+fn signed_in<'a>(script: &'a Script, user: &str) -> Client<'a> {
+    script.answers.borrow_mut().push_front((
+        200,
+        "application/json",
+        json!({"token": "tok", "expires_in": 600, "user": user})
+            .to_string()
+            .into_bytes(),
+        false,
+    ));
+    script.answers.borrow_mut().push_front((
+        200,
+        "application/json",
+        json!({"challenge": "q3X0lF3J1x2nYq8b6Hc1Qw8xP8l2eWb3vC6ZkT2s9mQ", "expires_in": 60})
+            .to_string()
+            .into_bytes(),
+        false,
+    ));
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+    let mut client = Client::new(script, base());
+    client
+        .sign_in(&key.public_key().to_openssh().unwrap(), &|statement| {
+            Ok(SshSig::sign(
+                &key,
+                super::auth::NAMESPACE,
+                HashAlg::Sha512,
+                statement.as_bytes(),
+            )
+            .unwrap()
+            .to_pem(LineEnding::LF)
+            .unwrap())
+        })
+        .unwrap();
+    client
+}
+
+/// A timeline response with one segment of `count` events by `user`.
+fn timeline_response(repo: &Repo, user: &str, count: usize) -> Vec<u8> {
+    let mut w = butter_store::encoding::Writer::default();
+    w.varint(1);
+    w.str("s1");
+    w.str(user);
+    w.i64(0);
+    w.varint(count as u64);
+    let event = timeline::edit_event(timeline::person(repo), Tree::empty_id(), Tree::empty_id());
+    for _ in 0..count {
+        w.bytes(&event.encode());
+    }
+    w.into_bytes()
+}
+
 #[test]
-fn a_reviewed_timeline_is_dropped_once_the_host_has_all_of_it() {
+fn a_reviewed_timeline_is_dropped_only_once_the_host_shows_all_of_it() {
     use crate::review::{self, test_support::SoftwareSecurityKey};
 
     let dir = tempfile::tempdir().unwrap();
@@ -469,23 +526,147 @@ fn a_reviewed_timeline_is_dropped_once_the_host_has_all_of_it() {
     let main = repo.working_copy_commit_id().unwrap();
     bookmark::set(&mut repo, "main", main).unwrap();
     let change = repo.read_commit(&main).unwrap().change_id;
-    assert!(!timeline::events(&repo, &change).unwrap().is_empty());
+    let total = timeline::events(&repo, &change).unwrap().len();
+    assert!(total > 0);
 
     let payload = review::payload(&repo, &main).unwrap();
     let signature = key.sign(payload.encode().as_bytes(), true);
     review::record(&repo, &payload, &signature).unwrap();
 
+    // The host says the push worked but has no timeline: nothing is dropped.
     let script = Script::default()
         .json(200, info())
-        .json(200, bookmarks_json(&main));
-    let client = Client::new(&script, base());
+        .json(200, bookmarks_json(&main))
+        .json(404, json!({"error": {"code": "not_found", "message": ""}}));
+    let client = signed_in(&script, "mohammad");
     let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
-    assert_eq!((pushed.reviews, pushed.dropped_timelines), (1, 1));
+    assert_eq!((pushed.reviews, pushed.dropped_timelines), (1, 0));
+    assert_eq!(timeline::events(&repo, &change).unwrap().len(), total);
+
+    // Once it shows every event from this user, the local copy goes.
+    let script = Script::default()
+        .json(200, info())
+        .json(200, bookmarks_json(&main))
+        .raw(
+            200,
+            "application/x-butter-timeline",
+            timeline_response(&repo, "mohammad", total),
+            false,
+        );
+    let client = signed_in(&script, "mohammad");
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!(pushed.dropped_timelines, 1);
     assert!(timeline::events(&repo, &change).unwrap().is_empty());
-    let (_, entries) = read_push(&script.requests.borrow()[1].body);
-    assert!(
-        entries
-            .iter()
-            .any(|entry| matches!(entry, Entry::Review(_)))
+}
+
+#[test]
+fn a_push_answer_that_misplaces_a_bookmark_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, main) = repo_with_main(dir.path(), "README", "hello");
+    let elsewhere = ObjectId::from_bytes([9; 32]);
+    let script = Script::default()
+        .json(200, info())
+        .json(200, json!({"bookmarks": {"main": elsewhere.to_hex()}}));
+    let err = push::push(
+        &mut repo,
+        "origin",
+        &Client::new(&script, base()),
+        &["main".to_owned()],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("doesn't show main"), "{err}");
+    assert!(repo.view().remote_bookmarks.is_empty());
+
+    // Bookmarks on commits the client doesn't have aren't recorded.
+    let script = Script::default().json(200, info()).json(
+        200,
+        json!({"bookmarks": {"main": main.to_hex(), "other": elsewhere.to_hex()}}),
     );
+    push::push(
+        &mut repo,
+        "origin",
+        &Client::new(&script, base()),
+        &["main".to_owned()],
+    )
+    .unwrap();
+    let recorded = &repo.view().remote_bookmarks["origin"];
+    assert_eq!(recorded.keys().collect::<Vec<_>>(), ["main"]);
+    crate::revision::visible_commits(&repo).unwrap();
+}
+
+#[test]
+fn fetch_refuses_bookmarks_and_references_to_stored_objects_of_the_wrong_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, main) = repo_with_main(dir.path(), "README", "hello");
+    let commit = repo.read_commit(&main).unwrap();
+
+    // A bookmark at a tree the client has.
+    let script = Script::default()
+        .json(200, json!({"bookmarks": {"main": commit.tree.to_hex()}}))
+        .pack(PackWriter::new(Vec::new()).unwrap().finish().unwrap());
+    let err = fetch::fetch(&mut repo, "origin", &Client::new(&script, base()))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("isn't a commit"), "{err}");
+
+    // A commit whose parent is a stored blob.
+    let readme = Tree::decode(&{
+        let tree: Tree = repo.store().read(&commit.tree).unwrap();
+        tree.encode()
+    })
+    .unwrap()
+    .entries()[0]
+        .id;
+    let bad = Commit {
+        parents: vec![readme],
+        change_id: butter_store::ChangeId::random(),
+        ..commit.clone()
+    };
+    let bad_id = ObjectId::hash(ObjectKind::Commit, &bad.encode());
+    let mut pack = PackWriter::new(Vec::new()).unwrap();
+    pack.object(ObjectKind::Commit, &bad.encode()).unwrap();
+    let script = Script::default()
+        .json(200, json!({"bookmarks": {"main": bad_id.to_hex()}}))
+        .pack(pack.finish().unwrap());
+    let err = fetch::fetch(&mut repo, "origin", &Client::new(&script, base()))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("wrong kind"), "{err}");
+    assert!(repo.view().remote_bookmarks.is_empty());
+    crate::revision::visible_commits(&repo).unwrap();
+}
+
+#[test]
+fn fetched_reviews_by_untrusted_keys_are_dropped() {
+    let source_dir = tempfile::tempdir().unwrap();
+    let (source, main) = repo_with_main(source_dir.path(), "README", "hello");
+    let mut writer = PackWriter::new(Vec::new()).unwrap();
+    let mut objects = Vec::new();
+    pack::read(
+        pack_of(&source, &main).as_slice(),
+        &Limits::default(),
+        |entry| {
+            objects.push(entry);
+            Ok(())
+        },
+    )
+    .unwrap();
+    for entry in objects {
+        if let Entry::Object { kind, body, .. } = entry {
+            writer.object(kind, &body).unwrap();
+        }
+    }
+    for index in 0..300 {
+        writer
+            .review(&format!("butter review v1\nchange {index}\n-----BEGIN SSH SIGNATURE-----\nx\n-----END SSH SIGNATURE-----\n"))
+            .unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = Repo::init(dir.path(), None).unwrap();
+    let script = Script::default()
+        .json(200, bookmarks_json(&main))
+        .pack(writer.finish().unwrap());
+    let fetched = fetch::fetch(&mut repo, "origin", &Client::new(&script, base())).unwrap();
+    assert_eq!(fetched.reviews, 0);
+    assert!(!repo.repo_dir().join("reviews").exists());
 }

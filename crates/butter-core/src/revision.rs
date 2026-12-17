@@ -26,13 +26,16 @@ pub fn visible_commits(repo: &Repo) -> Result<Vec<(ObjectId, Commit)>> {
         .heads
         .iter()
         .chain(view.bookmarks.values())
-        .chain(
-            view.remote_bookmarks
-                .values()
-                .flat_map(|marks| marks.values()),
-        )
         .copied()
         .collect();
+    // A remote's bookmark that can't be read, such as one a host lied
+    // about, mustn't stop every command from listing commits.
+    pending.extend(
+        view.remote_bookmarks
+            .values()
+            .flat_map(|marks| marks.values())
+            .filter(|id| repo.read_commit(id).is_ok()),
+    );
     while let Some(id) = pending.pop() {
         if id == ObjectId::ROOT || commits.contains_key(&id) {
             continue;

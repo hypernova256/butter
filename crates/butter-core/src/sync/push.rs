@@ -39,22 +39,68 @@ pub struct Pushed {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SyncState {
-    /// Events uploaded, by change ID letters.
+    /// The remote's URL. State for another URL is ignored, so a remote
+    /// re-added with a new URL starts over.
+    url: String,
+    /// Events the host confirmed, by change ID letters.
     uploaded: BTreeMap<String, u64>,
+    /// Events sent in a push whose answer may have been lost, by change.
+    attempted: BTreeMap<String, u64>,
 }
 
 fn state_path(repo: &Repo, remote: &str) -> PathBuf {
     repo.repo_dir().join("sync").join(format!("{remote}.json"))
 }
 
-fn load_state(repo: &Repo, remote: &str) -> Result<SyncState> {
+fn load_state(repo: &Repo, remote: &str, url: &str) -> Result<SyncState> {
     let path = state_path(repo, remote);
-    match fs::read(&path) {
+    let state: SyncState = match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|err| Error::Sync(format!("{} isn't valid: {err}", path.display()))),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(SyncState::default()),
-        Err(err) => Err(io_error(format!("reading {}", path.display()))(err)),
+            .map_err(|err| Error::Sync(format!("{} isn't valid: {err}", path.display())))?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => SyncState::default(),
+        Err(err) => return Err(io_error(format!("reading {}", path.display()))(err)),
+    };
+    if state.url == url {
+        Ok(state)
+    } else {
+        Ok(SyncState {
+            url: url.to_owned(),
+            ..SyncState::default()
+        })
     }
+}
+
+/// Forgets what was uploaded to `remote`, such as when it's removed.
+pub fn forget_remote(repo: &Repo, remote: &str) -> Result<()> {
+    let path = state_path(repo, remote);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_error(format!("removing {}", path.display()))(err)),
+    }
+}
+
+/// Removes `change` from every remote's upload state, once its local
+/// timeline is gone, so a new timeline for it starts from its first event.
+fn forget_change_everywhere(repo: &Repo, letters: &str) -> Result<()> {
+    let dir = repo.repo_dir().join("sync");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(mut state) = serde_json::from_slice::<SyncState>(&bytes) else {
+            continue;
+        };
+        if state.uploaded.remove(letters).is_some() | state.attempted.remove(letters).is_some() {
+            let bytes = serde_json::to_vec(&state).map_err(|err| Error::Sync(err.to_string()))?;
+            write_atomic(&path, &bytes).map_err(io_error(format!("writing {}", path.display())))?;
+        }
+    }
+    Ok(())
 }
 
 fn save_state(repo: &Repo, remote: &str, state: &SyncState) -> Result<()> {
@@ -96,16 +142,19 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
     let new_targets: Vec<ObjectId> = updates.iter().filter_map(|(_, _, new)| *new).collect();
     let commits = commits_to_send(repo, &new_targets, &known_commits)?;
 
+    remove_stale_packs(repo);
     let pack_path = repo.repo_dir().join(format!("push-{}.pack", random_name()));
+    let url = client.base.url.clone();
     let written = write_pack(
         repo,
         remote,
+        &url,
         &pack_path,
         &commits,
         &new_targets,
         &known_objects,
     );
-    let (summary, state) = match written {
+    let (summary, mut state) = match written {
         Ok(result) => result,
         Err(err) => {
             let _ = fs::remove_file(&pack_path);
@@ -129,12 +178,35 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
                 "new": new.map(|id| id.to_hex()),
             })).collect::<Vec<_>>()
         });
+        // Before sending: if the answer is lost, the next push knows these
+        // events may already be on the host.
+        let mut attempted = load_state(repo, remote, &url)?;
+        for (letters, total) in &state.uploaded {
+            attempted.attempted.insert(letters.clone(), *total);
+        }
+        save_state(repo, remote, &attempted)?;
         let mut file = File::open(&pack_path).map_err(io_error("reading the push pack"))?;
         file.rewind().map_err(io_error("reading the push pack"))?;
         client.push(&header, Box::new(file))
     })();
     let _ = fs::remove_file(&pack_path);
-    let after = result?;
+    let answered = result?;
+
+    // The host must show every pushed bookmark where it was sent. Only
+    // bookmarks on stored commits are recorded, so a host can't leave the
+    // repository pointing at something it can't read.
+    for (name, _, new) in &updates {
+        if answered.get(name) != new.as_ref() {
+            return Err(Error::Sync(format!(
+                "the host's answer doesn't show {name} where it was pushed; fetch to see what it has"
+            )));
+        }
+    }
+    let after: BTreeMap<String, ObjectId> = answered
+        .into_iter()
+        .filter(|(_, target)| matches!(repo.store().kind(target), Ok(ObjectKind::Commit)))
+        .collect();
+    state.attempted.clear();
 
     repo.transact(format!("push to {remote}"), None, |view| {
         if after.is_empty() {
@@ -146,7 +218,7 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
         Ok(())
     })?;
     save_state(repo, remote, &state)?;
-    let dropped = drop_reviewed_timelines(repo, remote, &summary.changes)?;
+    let dropped = drop_reviewed_timelines(repo, remote, client, &summary.changes)?;
     Ok(Pushed {
         updates,
         objects: summary.objects,
@@ -155,6 +227,20 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
         dropped_timelines: dropped,
         redacted_after_upload: summary.redacted_after_upload,
     })
+}
+
+/// Removes push packs left behind by a crash.
+fn remove_stale_packs(repo: &Repo) {
+    let Ok(entries) = fs::read_dir(repo.repo_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("push-") && name.ends_with(".pack") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Every commit reachable from `starts`, including them.
@@ -233,12 +319,21 @@ struct Summary {
 fn write_pack(
     repo: &Repo,
     remote: &str,
+    url: &str,
     path: &PathBuf,
     commits: &[(ObjectId, Commit)],
     targets: &[ObjectId],
     known_objects: &HashSet<ObjectId>,
 ) -> Result<(Summary, SyncState)> {
-    let file = File::create(path).map_err(io_error(format!("writing {}", path.display())))?;
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(io_error(format!("writing {}", path.display())))?
+    };
     let io = |err: io::Error| Error::Sync(format!("writing the push pack: {err}"));
     let mut writer = PackWriter::new(file).map_err(io)?;
     let mut sent = known_objects.clone();
@@ -271,7 +366,7 @@ fn write_pack(
         }
     }
 
-    let mut state = load_state(repo, remote)?;
+    let mut state = load_state(repo, remote, url)?;
     let mut changes = Vec::new();
     let mut segments = 0;
     let mut redacted_after_upload = Vec::new();
@@ -283,7 +378,8 @@ fn write_pack(
         changes.push(change);
         let letters = change.to_letters();
         let start = state.uploaded.get(&letters).copied().unwrap_or(0);
-        let (events, total, late) = segment(repo, &change, start)?;
+        let attempted = state.attempted.get(&letters).copied().unwrap_or(0);
+        let (events, total, late) = segment(repo, &change, start, attempted)?;
         redacted_after_upload.extend(late.into_iter().map(|event| (change, event)));
         if !events.is_empty() {
             writer.timeline(&change, &events).map_err(io)?;
@@ -351,7 +447,12 @@ fn write_tree(
 /// segment; ones pointing at events uploaded earlier are left out and
 /// returned as the third value, since the host needs its own redaction for
 /// those. Also returns the timeline's length.
-fn segment(repo: &Repo, change: &ChangeId, start: u64) -> Result<(Vec<Event>, u64, Vec<u64>)> {
+fn segment(
+    repo: &Repo,
+    change: &ChangeId,
+    start: u64,
+    attempted: u64,
+) -> Result<(Vec<Event>, u64, Vec<u64>)> {
     let events = timeline::events(repo, change)?;
     let total = events.len() as u64;
     if start >= total {
@@ -373,7 +474,15 @@ fn segment(repo: &Repo, change: &ChangeId, start: u64) -> Result<(Vec<Event>, u6
                     late.push(target);
                 }
             }
-            _ => {
+            Some(target) => {
+                // A push whose answer was lost may have delivered the
+                // target already, unredacted.
+                if target < attempted && matches!(event.kind, EventKind::Redaction { .. }) {
+                    late.push(target);
+                }
+                positions.insert(index as u64, positions.len() as u64);
+            }
+            None => {
                 positions.insert(index as u64, positions.len() as u64);
             }
         }
@@ -403,10 +512,16 @@ fn segment(repo: &Repo, change: &ChangeId, start: u64) -> Result<(Vec<Event>, u6
     Ok((segment, total, late))
 }
 
-/// Deletes the local timelines of `changes` that are fully uploaded to
-/// `remote` and reviewed: the host keeps them now. Returns how many.
-fn drop_reviewed_timelines(repo: &Repo, remote: &str, changes: &[ChangeId]) -> Result<usize> {
-    let mut state = load_state(repo, remote)?;
+/// Deletes the local timelines of `changes` that are reviewed and fully
+/// uploaded to `remote`, once the host confirms it has every event. Returns
+/// how many.
+fn drop_reviewed_timelines(
+    repo: &Repo,
+    remote: &str,
+    client: &Client,
+    changes: &[ChangeId],
+) -> Result<usize> {
+    let state = load_state(repo, remote, &client.base.url)?;
     let commits = crate::revision::visible_commits(repo)?;
     let mut dropped = 0;
     for change in changes {
@@ -421,11 +536,19 @@ fn drop_reviewed_timelines(repo: &Repo, remote: &str, changes: &[ChangeId]) -> R
             .any(|(_, commit)| {
                 review::reviews(repo, commit).is_ok_and(|reviews| !reviews.is_empty())
             });
-        if reviewed && timeline::forget(repo, change)? {
-            state.uploaded.remove(&letters);
+        if !reviewed {
+            continue;
+        }
+        // A host's word that a push worked isn't enough to delete anything:
+        // it must show the events.
+        let confirmed = client.timeline_events_from_me(change)?;
+        if confirmed.is_none_or(|count| count < total) {
+            continue;
+        }
+        if timeline::forget_if_length(repo, change, total)? {
+            forget_change_everywhere(repo, &letters)?;
             dropped += 1;
         }
     }
-    save_state(repo, remote, &state)?;
     Ok(dropped)
 }

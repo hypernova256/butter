@@ -14,7 +14,9 @@ pub struct Https {
 }
 
 impl Https {
-    pub fn new() -> Self {
+    /// A client for one remote. Plain HTTP, allowed only to this machine,
+    /// never goes through a proxy from the environment.
+    pub fn new(plain_http: bool) -> Self {
         // aws-lc-rs prefers the post-quantum hybrid key exchange
         // X25519MLKEM768, so recorded traffic can't be decrypted later by a
         // quantum computer. Installing fails only if it's already installed.
@@ -23,11 +25,22 @@ impl Https {
             .provider(TlsProvider::Rustls)
             .root_certs(RootCerts::PlatformVerifier)
             .build();
-        let agent = ureq::Agent::config_builder()
+        let mut config = ureq::Agent::config_builder();
+        if plain_http {
+            config = config.proxy(None);
+        }
+        let agent = config
             .max_redirects(0)
             .max_redirects_will_error(false)
             .http_status_as_error(false)
+            .timeout_resolve(Some(Duration::from_secs(30)))
             .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_send_request(Some(Duration::from_secs(60)))
+            // A large push can take the host a while to check and store.
+            .timeout_recv_response(Some(Duration::from_secs(600)))
+            // A host that stops sending or receiving mid-transfer.
+            .timeout_per_read(Some(Duration::from_secs(120)))
+            .timeout_per_write(Some(Duration::from_secs(120)))
             .tls_config(tls)
             .build()
             .new_agent();

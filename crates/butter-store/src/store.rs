@@ -358,6 +358,27 @@ impl Store {
 
     /// Reads an object of any kind, checking that its contents match its ID
     /// and that it decodes. Returns its kind.
+    /// The kind of a stored object, from the first decompressed byte only,
+    /// so it's cheap even for a large blob. Staged objects count.
+    pub fn kind(&self, id: &ObjectId) -> Result<ObjectKind> {
+        let path = self
+            .staged()
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| self.object_path(id));
+        let file = fs::File::open(&path).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => StoreError::NotFound(*id),
+            _ => io_error(format!("reading {}", path.display()))(err),
+        })?;
+        let corrupt = |reason: String| StoreError::Corrupt { id: *id, reason };
+        let mut tag = [0u8; 1];
+        zstd::Decoder::new(file)
+            .and_then(|mut decoder| decoder.read_exact(&mut tag))
+            .map_err(|err| corrupt(format!("can't decompress: {err}")))?;
+        ObjectKind::from_tag(tag[0])
+            .ok_or_else(|| corrupt(format!("unknown object kind {}", tag[0])))
+    }
+
     pub fn check(&self, id: &ObjectId) -> Result<ObjectKind> {
         let path = self.object_path(id);
         let compressed = fs::read(&path).map_err(|err| match err.kind() {
@@ -602,6 +623,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::init(&dir.path().join("store")).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn reads_an_objects_kind_cheaply() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::init(&dir.path().join("store")).unwrap();
+        let blob = store.write_blob(&[7; 100_000]).unwrap();
+        assert_eq!(store.kind(&blob).unwrap(), ObjectKind::Blob);
+        store.flush().unwrap();
+        assert_eq!(store.kind(&blob).unwrap(), ObjectKind::Blob);
+        assert!(store.kind(&ObjectId::from_bytes([3; 32])).is_err());
     }
 
     #[test]

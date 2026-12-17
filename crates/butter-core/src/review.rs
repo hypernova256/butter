@@ -232,19 +232,36 @@ pub fn record(repo: &Repo, payload: &Payload, signature: &str) -> Result<Review>
     })
 }
 
-/// Stores a review file received from a host, if it verifies against the
-/// trusted reviewers. Returns whether it did; reviews by anyone else are
-/// left out, since they'd never count.
-pub fn import(repo: &Repo, file: &str) -> Result<bool> {
-    let Some((text, signature)) = split_signed(file) else {
-        return Ok(false);
-    };
-    let (reviewers, _) = trusted_reviewers(repo)?;
-    let Ok((payload, _)) = verify(text, signature, &reviewers) else {
-        return Ok(false);
-    };
-    store_file(repo, &payload, file.as_bytes())?;
-    Ok(true)
+/// Stores review files received from a host, keeping only those that
+/// verify against the trusted reviewers, since no other would ever count.
+pub struct Importer {
+    reviewers: Vec<Reviewer>,
+}
+
+impl Importer {
+    pub fn new(repo: &Repo) -> Result<Importer> {
+        Ok(Importer {
+            reviewers: trusted_reviewers(repo)?.0,
+        })
+    }
+
+    /// Checks `file` and, if it's a valid review by a trusted reviewer,
+    /// returns its payload without storing it yet.
+    pub fn check(&self, file: &str) -> Option<Payload> {
+        let (text, signature) = split_signed(file)?;
+        verify(text, signature, &self.reviewers)
+            .ok()
+            .map(|(payload, _)| payload)
+    }
+
+    /// Stores a review [`Importer::check`] accepted, in the canonical form:
+    /// the payload, the trimmed signature, and one newline, so a host can't
+    /// store variants of one review that differ only in whitespace.
+    pub fn store(&self, repo: &Repo, payload: &Payload, file: &str) -> Result<()> {
+        let (_, signature) = split_signed(file).expect("checked");
+        let canonical = format!("{}{}\n", payload.encode(), signature.trim_end());
+        store_file(repo, payload, canonical.as_bytes())
+    }
 }
 
 /// The review files that cover `commit` and verify against the trusted
