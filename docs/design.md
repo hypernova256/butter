@@ -117,6 +117,37 @@ successfully, and outside a butter repository it does nothing. Edits found
 when a prompt arrives are credited to the person, because the agent was
 idle. Edits found after a tool call are credited to the agent.
 
+### The filesystem watcher
+
+Each workspace can have a watcher: a background `butter watch serve`
+process that listens for file changes through the operating system, using
+inotify on Linux and FSEvents on macOS. It has two jobs:
+
+- **Faster snapshots.** A snapshot asks the watcher what changed since the
+  token it saved last time, and looks only at those paths and everything
+  under them, instead of every file. The watcher creates a cookie file and
+  waits for its event before answering, so every change made before the
+  question is in the answer. When it can't vouch for an answer, because it
+  started after the token, lost events, saw an ignore file change, or saw
+  too much change to list, it asks for a full scan.
+- **Edits without a hook.** Once changes pause for two seconds, or after 30
+  seconds of steady change, the watcher snapshots the workspace, so edits
+  from a harness without a hook still land in the timeline. They're
+  credited to the workspace's agent, or to the person in a workspace
+  without one, since nothing says who made them. It skips a snapshot while
+  a command is using the workspace and tries again later.
+
+The first command in a workspace starts its watcher, which exits after an
+hour with no changes and no commands, or when the workspace is removed.
+`butter watch` shows, starts, and stops it. Only the global config can
+turn it off, with `[watch] enabled = false`, since a project or an agent
+that could would also stop edits being recorded. Without a watcher, or when
+it fails, snapshots scan everything as before.
+
+Commands reach the watcher over a Unix socket in the workspace's private
+`.butter/watch` directory. A workspace too deep for a socket path uses a
+private `butter` directory in `$XDG_RUNTIME_DIR` or `$TMPDIR` instead.
+
 ### Provenance
 
 `butter timeline` lists everyone who contributed to a change, derived from
@@ -520,11 +551,12 @@ Draft budgets, on a warm cache:
 | Record an edit event | Any | 1 ms |
 | Scan a timeline for secrets | 1 MB of events | 5 ms |
 
-Without a filesystem watcher, a snapshot has to `lstat` every file. In
-milestone 1, `butter status` with no changes takes about 50 ms on 100,000
-files (ext4, NVMe, 32 cores): about 25 ms to walk the files and 15 ms to load
-the working-copy state. Meeting the 10 ms budget needs the filesystem watcher
-from milestone 3, so a snapshot only looks at files the watcher saw change.
+Without a filesystem watcher, a snapshot has to `lstat` every file:
+`butter status` with no changes takes about 55 ms on 100,000 files (ext4,
+NVMe, 32 cores), about 25 ms of it walking the files. With the watcher it
+takes about 25 ms. Most of what's left is loading the 8 MB working-copy
+state, so meeting the 10 ms budget needs a state format that doesn't have to
+be read whole.
 
 Creating a workspace doesn't use copy-on-write clones yet. It writes every
 file from the store and syncs it to disk, which takes about 1.8 seconds for
@@ -631,6 +663,14 @@ descendants, which nothing depends on, since sync uses bookmarks.
   every parent.
 - `butter review` has only been run against a stand-in for ssh-keygen and
   software-made security key signatures, not a hardware key.
+- A snapshot trusts its workspace's watcher about what didn't change. A
+  process running as the same user could stand in for the watcher and hide
+  an edit from snapshots until a full scan, but it could equally rewrite
+  the working-copy state.
+- The watcher has only run on Linux. On network filesystems, and in WSL2
+  for files on the Windows side, the operating system may not report
+  changes, so turn it off there. Past the inotify watch limit it can't
+  start, and commands scan everything.
 
 ## Milestones
 
@@ -640,8 +680,8 @@ descendants, which nothing depends on, since sync uses bookmarks.
 2. **Workspaces.** Done: `butter workspace` and `butter w cd`, `butter peek`,
    per-workspace undo and redo, and the experimental agent hunk index.
 3. **Timelines and provenance.** Done: timeline events, harness hooks for
-   Claude Code, Codex, OpenCode, and Pi, and `butter timeline`. The
-   filesystem watcher moves to after review.
+   Claude Code, Codex, OpenCode, and Pi, `butter timeline`, and the
+   filesystem watcher.
 4. **Review.** In progress. Done: signed review attestations, the root-owned
    trust root, platform keychains, trust grants, and secret scanning with
    auto-redaction in `butter timeline`, custom secret rules, signing with
