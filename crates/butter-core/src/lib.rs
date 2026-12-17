@@ -4,6 +4,7 @@ pub mod config;
 pub mod diff;
 pub mod error;
 pub mod repo;
+pub mod revision;
 pub mod tree;
 pub mod working_copy;
 

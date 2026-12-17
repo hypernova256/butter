@@ -1,0 +1,169 @@
+//! Finding commits by name.
+//!
+//! A revision is one of:
+//!
+//! - `@`, the working-copy commit.
+//! - `root`, the virtual root commit.
+//! - A prefix of a change ID, written with the letters `k` to `z`.
+//! - A prefix of a commit ID, written in hex.
+//!
+//! followed by any number of `-`, each meaning "the parent of".
+
+use std::collections::{BinaryHeap, HashMap};
+
+use butter_store::{Commit, ObjectId};
+
+use crate::error::{Error, Result};
+use crate::repo::Repo;
+
+/// Every commit reachable from the view's heads, children before parents
+/// and newer commits first. The virtual root commit isn't included.
+pub fn visible_commits(repo: &Repo) -> Result<Vec<(ObjectId, Commit)>> {
+    let mut commits: HashMap<ObjectId, Commit> = HashMap::new();
+    let mut pending: Vec<ObjectId> = repo.view().heads.iter().copied().collect();
+    while let Some(id) = pending.pop() {
+        if id == ObjectId::ROOT || commits.contains_key(&id) {
+            continue;
+        }
+        let commit = repo.read_commit(&id)?;
+        pending.extend(commit.parents.iter().copied());
+        commits.insert(id, commit);
+    }
+
+    let mut child_counts: HashMap<ObjectId, usize> = HashMap::new();
+    for commit in commits.values() {
+        for parent in &commit.parents {
+            *child_counts.entry(*parent).or_default() += 1;
+        }
+    }
+
+    // Kahn's algorithm, always taking the newest commit whose children have
+    // all been emitted.
+    let order_key = |id: &ObjectId, commit: &Commit| (commit.committer.timestamp.millis, *id);
+    let mut ready: BinaryHeap<(i64, ObjectId)> = commits
+        .iter()
+        .filter(|(id, _)| !child_counts.contains_key(id))
+        .map(|(id, commit)| order_key(id, commit))
+        .collect();
+    let mut sorted = Vec::with_capacity(commits.len());
+    while let Some((_, id)) = ready.pop() {
+        let commit = commits.remove(&id).expect("each commit is ready once");
+        for parent in &commit.parents {
+            let count = child_counts
+                .get_mut(parent)
+                .expect("parents have child counts");
+            *count -= 1;
+            if *count == 0
+                && let Some(parent_commit) = commits.get(parent)
+            {
+                ready.push(order_key(parent, parent_commit));
+            }
+        }
+        sorted.push((id, commit));
+    }
+    Ok(sorted)
+}
+
+/// Resolves a revision to a commit ID.
+pub fn resolve(repo: &Repo, revision: &str) -> Result<ObjectId> {
+    let base = revision.trim_end_matches('-');
+    let parent_steps = revision.len() - base.len();
+    let mut id = resolve_base(repo, base, revision)?;
+    for _ in 0..parent_steps {
+        let commit = repo.read_commit(&id)?;
+        id = match commit.parents.as_slice() {
+            [parent] => *parent,
+            [] => {
+                return Err(Error::InvalidRevision(
+                    "the root commit has no parent".to_owned(),
+                ));
+            }
+            _ => {
+                return Err(Error::InvalidRevision(format!(
+                    "{revision:?} has more than one parent; name the one you mean"
+                )));
+            }
+        };
+    }
+    Ok(id)
+}
+
+fn resolve_base(repo: &Repo, base: &str, revision: &str) -> Result<ObjectId> {
+    match base {
+        "@" => return repo.working_copy_commit_id(),
+        "root" => return Ok(ObjectId::ROOT),
+        "" => return Err(Error::UnknownRevision(revision.to_owned())),
+        _ => {}
+    }
+
+    let is_change_id = base.chars().all(|c| ('k'..='z').contains(&c));
+    let is_commit_id = base.chars().all(|c| c.is_ascii_hexdigit());
+    if !is_change_id && !is_commit_id {
+        return Err(Error::UnknownRevision(revision.to_owned()));
+    }
+    let base = base.to_ascii_lowercase();
+
+    let root = repo.root_commit();
+    let candidates = visible_commits(repo)?;
+    let mut matches: Vec<ObjectId> = std::iter::once((ObjectId::ROOT, &root))
+        .chain(candidates.iter().map(|(id, commit)| (*id, commit)))
+        .filter(|(id, commit)| {
+            if is_change_id {
+                commit.change_id.to_letters().starts_with(&base)
+            } else {
+                id.to_hex().starts_with(&base)
+            }
+        })
+        .map(|(id, _)| id)
+        .collect();
+    match matches.len() {
+        0 => Err(Error::UnknownRevision(revision.to_owned())),
+        1 => Ok(matches.remove(0)),
+        count => Err(Error::AmbiguousRevision {
+            revision: revision.to_owned(),
+            count,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_symbols_prefixes_and_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let working_copy = repo.working_copy_commit_id().unwrap();
+        let change = repo.read_commit(&working_copy).unwrap().change_id;
+
+        assert_eq!(resolve(&repo, "@").unwrap(), working_copy);
+        assert_eq!(resolve(&repo, "@-").unwrap(), ObjectId::ROOT);
+        assert_eq!(resolve(&repo, "root").unwrap(), ObjectId::ROOT);
+        assert_eq!(
+            resolve(&repo, &working_copy.to_hex()[..6]).unwrap(),
+            working_copy
+        );
+        assert_eq!(
+            resolve(&repo, &change.to_letters()[..6]).unwrap(),
+            working_copy
+        );
+        assert_eq!(
+            resolve(&repo, &working_copy.to_hex().to_uppercase()).unwrap(),
+            working_copy
+        );
+
+        assert!(matches!(
+            resolve(&repo, "@--"),
+            Err(Error::InvalidRevision(_))
+        ));
+        assert!(matches!(
+            resolve(&repo, "nope!"),
+            Err(Error::UnknownRevision(_))
+        ));
+        assert!(matches!(
+            resolve(&repo, "-"),
+            Err(Error::UnknownRevision(_))
+        ));
+    }
+}
