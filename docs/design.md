@@ -679,6 +679,10 @@ descendants, which nothing depends on, since sync uses bookmarks.
   it's recorded; an agent's name, model, and session aren't scanned.
 - Deleting a journal removes the file, but SSDs, copy-on-write filesystems,
   and backups can keep the old data. Butter can't promise secure erasure.
+- `butter fetch`, `push`, and `remote clean` hold the workspace's lock
+  across network calls, since fetch and push record an operation at the
+  end. A slow host makes hooks in that workspace wait, and drop their event
+  after 5 seconds.
 - Hook events follow the agent's current directory, so an agent that changes
   into another repository records its events there.
 - The OpenCode plugin and Pi extension follow those harnesses' documented
