@@ -4,6 +4,7 @@ pub mod durable;
 pub mod encoding;
 pub mod id;
 pub mod object;
+pub mod pack;
 pub mod store;
 pub mod timeline;
 
