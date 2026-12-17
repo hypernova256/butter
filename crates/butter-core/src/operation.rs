@@ -19,22 +19,47 @@ use crate::working_copy;
 /// The operation log, newest first, following each operation's first
 /// parent.
 pub fn log(repo: &Repo) -> Result<Vec<(ObjectId, Operation)>> {
-    let mut operations = vec![(repo.op_id(), repo.operation().clone())];
-    while let Some(parent) = operations.last().and_then(|(_, op)| op.parents.first()) {
-        let parent = *parent;
-        let operation: Operation = repo.store().read(&parent)?;
-        operations.push((parent, operation));
+    walk(repo).collect()
+}
+
+/// Walks the operation log newest first, following each operation's first
+/// parent. Each operation is read only when the walk reaches it.
+pub fn walk(repo: &Repo) -> Walk<'_> {
+    Walk {
+        repo,
+        next: Some((repo.op_id(), Some(repo.operation().clone()))),
     }
-    Ok(operations)
+}
+
+/// An iterator over the operation log; see [`walk`].
+pub struct Walk<'a> {
+    repo: &'a Repo,
+    /// The next operation to yield, if it's already read.
+    next: Option<(ObjectId, Option<Operation>)>,
+}
+
+impl Iterator for Walk<'_> {
+    type Item = Result<(ObjectId, Operation)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (id, operation) = self.next.take()?;
+        let operation = match operation {
+            Some(operation) => operation,
+            None => match self.repo.store().read(&id) {
+                Ok(operation) => operation,
+                Err(error) => return Some(Err(error.into())),
+            },
+        };
+        self.next = operation.parents.first().map(|parent| (*parent, None));
+        Some(Ok((id, operation)))
+    }
 }
 
 /// Undoes the latest operation in this workspace that isn't undone yet, and
 /// updates the files on disk. Returns the operation that was undone.
 pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
-    let log = log(repo)?;
-    let stacks = Stacks::replay(&log, repo.workspace_name());
-    let target_id = *stacks.undoable.last().ok_or(Error::NothingToUndo)?;
-    let target: Operation = repo.store().read(&target_id)?;
+    let (target_id, target) =
+        undo_target(walk(repo), repo.workspace_name())?.ok_or(Error::NothingToUndo)?;
     let parent_id = *target.parents.first().ok_or(Error::NothingToUndo)?;
     let parent: Operation = repo.store().read(&parent_id)?;
 
@@ -54,10 +79,8 @@ pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
 /// Redoes the latest undo in this workspace, if nothing else has happened in
 /// the workspace since. Returns the undo operation that was reversed.
 pub fn redo(repo: &mut Repo) -> Result<ObjectId> {
-    let log = log(repo)?;
-    let stacks = Stacks::replay(&log, repo.workspace_name());
-    let undo_id = *stacks.redoable.last().ok_or(Error::NothingToRedo)?;
-    let undo: Operation = repo.store().read(&undo_id)?;
+    let (undo_id, undo) =
+        redo_target(walk(repo), repo.workspace_name())?.ok_or(Error::NothingToRedo)?;
     let parent_id = *undo.parents.first().ok_or(Error::NothingToRedo)?;
     let parent: Operation = repo.store().read(&parent_id)?;
 
@@ -74,53 +97,73 @@ pub fn redo(repo: &mut Repo) -> Result<ObjectId> {
     Ok(undo_id)
 }
 
-/// What undo and redo can act on in one workspace, like an editor's undo
-/// and redo stacks.
-struct Stacks {
-    /// Operations whose effect is in place, newest last. A redo counts, and
-    /// undoing it undoes what it redid.
-    undoable: Vec<ObjectId>,
-    /// Undo operations that can be redone, newest last.
-    redoable: Vec<ObjectId>,
-}
+// Undo and redo act like an editor's undo and redo stacks, replayed from the
+// workspace's operations oldest first: new work and redos push onto the undo
+// stack, an undo moves its target to the redo stack, a redo moves its undo
+// back, and new work clears the redo stack. The walks below find the top of
+// each stack from the newest end instead, reading back only as far as the
+// answer, so a long log doesn't slow them down.
 
-impl Stacks {
-    /// Replays the workspace's operations from `log`, which is newest first.
-    fn replay(log: &[(ObjectId, Operation)], workspace: &str) -> Self {
-        let mut stacks = Stacks {
-            undoable: Vec::new(),
-            redoable: Vec::new(),
-        };
-        let mine = log
-            .iter()
-            .rev()
-            .filter(|(_, op)| op.workspace == workspace && !op.parents.is_empty())
-            .filter(|(_, op)| op.description != crate::working_copy::KEEP_EDITS_OPERATION);
-        for (id, operation) in mine {
-            match operation.revert {
-                None => {
-                    stacks.undoable.push(*id);
-                    // New work ends what can be redone.
-                    stacks.redoable.clear();
-                }
-                Some(Revert::Undo(undone)) => {
-                    remove_last(&mut stacks.undoable, &undone);
-                    stacks.redoable.push(*id);
-                }
-                Some(Revert::Redo(undo)) => {
-                    remove_last(&mut stacks.redoable, &undo);
-                    stacks.undoable.push(*id);
+/// Finds the newest operation in `workspace` whose effect is in place: new
+/// work or a redo that no later undo has undone.
+fn undo_target(
+    log: impl Iterator<Item = Result<(ObjectId, Operation)>>,
+    workspace: &str,
+) -> Result<Option<(ObjectId, Operation)>> {
+    let mut undone = HashSet::new();
+    for entry in log {
+        let (id, operation) = entry?;
+        if !is_revertible(&operation, workspace) {
+            continue;
+        }
+        match operation.revert {
+            Some(Revert::Undo(target)) => {
+                undone.insert(target);
+            }
+            None | Some(Revert::Redo(_)) => {
+                if !undone.remove(&id) {
+                    return Ok(Some((id, operation)));
                 }
             }
         }
-        stacks
     }
+    Ok(None)
 }
 
-fn remove_last(ids: &mut Vec<ObjectId>, id: &ObjectId) {
-    if let Some(index) = ids.iter().rposition(|candidate| candidate == id) {
-        ids.remove(index);
+/// Finds the newest undo in `workspace` that no later redo has redone, as
+/// long as no new work happened in the workspace after it.
+fn redo_target(
+    log: impl Iterator<Item = Result<(ObjectId, Operation)>>,
+    workspace: &str,
+) -> Result<Option<(ObjectId, Operation)>> {
+    let mut redone = HashSet::new();
+    for entry in log {
+        let (id, operation) = entry?;
+        if !is_revertible(&operation, workspace) {
+            continue;
+        }
+        match operation.revert {
+            None => return Ok(None),
+            Some(Revert::Redo(undo)) => {
+                redone.insert(undo);
+            }
+            Some(Revert::Undo(_)) => {
+                if !redone.remove(&id) {
+                    return Ok(Some((id, operation)));
+                }
+            }
+        }
     }
+    Ok(None)
+}
+
+/// Whether undo and redo count `operation` in `workspace`. They skip the
+/// first operation, which has nothing before it, and the operation that kept
+/// edits after an interrupted undo or redo.
+fn is_revertible(operation: &Operation, workspace: &str) -> bool {
+    operation.workspace == workspace
+        && !operation.parents.is_empty()
+        && operation.description != working_copy::KEEP_EDITS_OPERATION
 }
 
 fn short(id: &ObjectId) -> String {
@@ -238,4 +281,129 @@ fn revert_bookmarks(
         };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use butter_store::Timestamp;
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// The undo and redo stacks, replayed from the whole log oldest first.
+    /// The walks must agree with this.
+    fn replay(log: &[(ObjectId, Operation)], workspace: &str) -> (Vec<ObjectId>, Vec<ObjectId>) {
+        let mut undoable = Vec::new();
+        let mut redoable: Vec<ObjectId> = Vec::new();
+        let remove = |ids: &mut Vec<ObjectId>, id: &ObjectId| {
+            if let Some(index) = ids.iter().rposition(|candidate| candidate == id) {
+                ids.remove(index);
+            }
+        };
+        for (id, operation) in log.iter().rev() {
+            if !is_revertible(operation, workspace) {
+                continue;
+            }
+            match operation.revert {
+                None => {
+                    undoable.push(*id);
+                    redoable.clear();
+                }
+                Some(Revert::Undo(undone)) => {
+                    remove(&mut undoable, &undone);
+                    redoable.push(*id);
+                }
+                Some(Revert::Redo(undo)) => {
+                    remove(&mut redoable, &undo);
+                    undoable.push(*id);
+                }
+            }
+        }
+        (undoable, redoable)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Action {
+        Work,
+        Undo,
+        Redo,
+        KeepEdits,
+    }
+
+    fn action() -> impl Strategy<Value = (bool, Action)> {
+        let action = prop_oneof![
+            Just(Action::Work),
+            Just(Action::Undo),
+            Just(Action::Redo),
+            Just(Action::KeepEdits),
+        ];
+        (any::<bool>(), action)
+    }
+
+    fn operation(
+        parent: ObjectId,
+        workspace: &str,
+        description: &str,
+        revert: Option<Revert>,
+    ) -> Operation {
+        Operation {
+            parents: vec![parent],
+            view: ObjectId::ROOT,
+            time: Timestamp {
+                millis: 0,
+                tz_offset_minutes: 0,
+            },
+            user: String::new(),
+            host: String::new(),
+            workspace: workspace.to_owned(),
+            description: description.to_owned(),
+            revert,
+        }
+    }
+
+    fn targets(
+        log: &[(ObjectId, Operation)],
+        workspace: &str,
+    ) -> (Option<ObjectId>, Option<ObjectId>) {
+        let entries = || log.iter().cloned().map(Ok);
+        let undo = undo_target(entries(), workspace).unwrap().map(|(id, _)| id);
+        let redo = redo_target(entries(), workspace).unwrap().map(|(id, _)| id);
+        (undo, redo)
+    }
+
+    proptest! {
+        /// Two workspaces work, undo, and redo in any order, and the walks
+        /// always find the same targets as a full replay.
+        #[test]
+        fn walks_match_a_full_replay(actions in proptest::collection::vec(action(), 0..60)) {
+            let root = operation(ObjectId::ROOT, "default", "initialize repository", None);
+            let mut log = vec![(ObjectId::from_bytes([0xff; ObjectId::LEN]), Operation { parents: Vec::new(), ..root })];
+            for (index, (other, action)) in actions.into_iter().enumerate() {
+                let workspace = if other { "agent" } else { "default" };
+                let (undo, redo) = targets(&log, workspace);
+                let (undoable, redoable) = replay(&log, workspace);
+                prop_assert_eq!(undo, undoable.last().copied());
+                prop_assert_eq!(redo, redoable.last().copied());
+
+                let parent = log[0].0;
+                let next = match action {
+                    Action::Work => operation(parent, workspace, "work", None),
+                    Action::Undo => match undo {
+                        Some(target) => operation(parent, workspace, "undo", Some(Revert::Undo(target))),
+                        None => continue,
+                    },
+                    Action::Redo => match redo {
+                        Some(target) => operation(parent, workspace, "redo", Some(Revert::Redo(target))),
+                        None => continue,
+                    },
+                    Action::KeepEdits => {
+                        operation(parent, workspace, working_copy::KEEP_EDITS_OPERATION, None)
+                    }
+                };
+                let mut id = [0; ObjectId::LEN];
+                id[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                log.insert(0, (ObjectId::from_bytes(id), next));
+            }
+        }
+    }
 }

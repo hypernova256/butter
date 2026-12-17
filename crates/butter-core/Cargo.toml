@@ -33,6 +33,7 @@ test-support = ["dep:ed25519-dalek"]
 [dev-dependencies]
 ed25519-dalek.workspace = true
 zstd.workspace = true
+proptest.workspace = true
 tempfile.workspace = true
 
 [lints]

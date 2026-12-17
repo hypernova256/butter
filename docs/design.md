@@ -619,6 +619,13 @@ file from the store and syncs it to disk, which takes about 1.8 seconds for
 100,000 files on ext4, against the 100 ms budget for filesystems with
 reflinks.
 
+Undo and redo find their target by reading the operation log back from the
+newest operation, and stop at the first operation that's still in effect
+(for undo) or still undone (for redo). Operations in other workspaces are
+passed over, so the cost grows with how far back the target is, not with
+the length of the log. `butter op log -n` reads only the operations it
+shows.
+
 Each command holds its own workspace's lock for its whole run, and a
 repository-wide lock only while it records an operation. An operation is
 applied as a change on top of the latest view, so commands in different
@@ -645,8 +652,9 @@ descendants, which nothing depends on, since sync uses bookmarks.
   that differ only in Unicode normalization.
 - Butter relies on file locks, which network filesystems such as NFS don't
   provide reliably. Repositories and workspaces must be on local disks.
-- Undo and redo read the whole operation log each time. That will get slow
-  for long-lived repositories.
+- Undo and redo read back through the operation log only as far as their
+  target, but with nothing left to undo in a workspace, `butter undo` reads
+  back to the start of the log before it can say so.
 - Timeline events aren't authenticated. Any local process can run
   `butter hook`, and an edit an agent makes through a shell command between
   hooks can be credited to the person. Review must never treat a person in a

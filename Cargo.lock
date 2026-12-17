@@ -295,6 +295,7 @@ dependencies = [
  "ignore",
  "jiff",
  "notify",
+ "proptest",
  "rayon",
  "rustix",
  "serde",
