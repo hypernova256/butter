@@ -256,6 +256,7 @@ dependencies = [
  "rayon",
  "rustix",
  "serde",
+ "serde_json",
  "similar",
  "ssh-key",
  "tempfile",
@@ -270,6 +271,7 @@ dependencies = [
  "aho-corasick",
  "regex",
  "serde",
+ "serde_json",
  "thiserror",
  "toml",
 ]

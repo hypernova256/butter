@@ -252,6 +252,13 @@ impl Scanner {
                 }
             }
         }
+        if let Some(start) = unterminated_private_key(text) {
+            findings.push(Finding {
+                rule: "private-key".to_owned(),
+                start,
+                end: text.len(),
+            });
+        }
         // One finding per span, naming the most specific rule.
         findings.sort_by_key(|finding| {
             let generic = finding.rule.starts_with("generic");
@@ -260,6 +267,103 @@ impl Scanner {
         findings.dedup_by(|later, kept| (later.start, later.end) == (kept.start, kept.end));
         findings
     }
+}
+
+impl Scanner {
+    /// The secrets in JSON text, such as a tool's input. Strings are also
+    /// scanned decoded, so a secret written as `\"Bearer ...\"` inside a
+    /// command is found as it would be in the command itself. Findings are
+    /// byte ranges in `text`.
+    pub fn scan_json(&self, text: &str) -> Vec<Finding> {
+        let mut findings = self.scan(text);
+        let decoded = DecodedJson::new(text);
+        if decoded.text != text {
+            for finding in self.scan(&decoded.text) {
+                findings.push(Finding {
+                    rule: finding.rule,
+                    start: decoded.starts[finding.start],
+                    end: decoded.ends[finding.end - 1],
+                });
+            }
+            findings.sort_by_key(|finding| {
+                let generic = finding.rule.starts_with("generic");
+                (finding.start, finding.end, generic)
+            });
+            findings.dedup_by(|later, kept| (later.start, later.end) == (kept.start, kept.end));
+        }
+        findings
+    }
+}
+
+/// JSON text with the escapes inside its strings decoded.
+struct DecodedJson {
+    text: String,
+    /// For each byte of `text`, where its character starts in the original.
+    starts: Vec<usize>,
+    /// For each byte of `text`, where its character ends in the original.
+    ends: Vec<usize>,
+}
+
+impl DecodedJson {
+    fn new(original: &str) -> DecodedJson {
+        let mut decoded = DecodedJson {
+            text: String::with_capacity(original.len()),
+            starts: Vec::with_capacity(original.len()),
+            ends: Vec::with_capacity(original.len()),
+        };
+        let mut in_string = false;
+        let mut chars = original.char_indices().peekable();
+        while let Some((at, c)) = chars.next() {
+            let (value, end) = if in_string && c == '\\' {
+                let Some((_, escape)) = chars.next() else {
+                    break;
+                };
+                if escape == 'u' {
+                    let hex: String = (0..4)
+                        .filter_map(|_| chars.next().map(|(_, c)| c))
+                        .collect();
+                    let value = u32::from_str_radix(&hex, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .unwrap_or('\u{fffd}');
+                    (value, at + 2 + hex.len())
+                } else {
+                    let value = match escape {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        'b' => '\u{8}',
+                        'f' => '\u{c}',
+                        other => other,
+                    };
+                    (value, at + 1 + escape.len_utf8())
+                }
+            } else {
+                if c == '"' {
+                    in_string = !in_string;
+                }
+                (c, at + c.len_utf8())
+            };
+            decoded.text.push(value);
+            for _ in 0..value.len_utf8() {
+                decoded.starts.push(at);
+                decoded.ends.push(end);
+            }
+        }
+        decoded
+    }
+}
+
+/// Where a private key starts, if one is never ended, such as one cut off
+/// by truncation: everything from its header on is secret.
+fn unterminated_private_key(text: &str) -> Option<usize> {
+    let header = text.rfind("-----BEGIN ")?;
+    let line_end = text[header..]
+        .find('\n')
+        .map_or(text.len(), |at| header + at);
+    let is_private_key = text[header..line_end].contains("PRIVATE KEY");
+    let ended = text[header..].contains("-----END ");
+    (is_private_key && !ended).then_some(header)
 }
 
 impl CompiledAllowlist {
@@ -462,6 +566,34 @@ mod tests {
         );
         assert_eq!(escape_literal_braces(r"a{2,5}[{]\{"), r"a{2,5}[{]\{");
         assert!(compile(r"^\$\{\{[ \t]*\w+}}$").is_ok());
+    }
+
+    #[test]
+    fn finds_secrets_escaped_inside_json_strings() {
+        let token = ["xq7Lm2Rt9Vw4Ny8Kb3Pc6", "Hd1Fj5Sg0Ue2AzQwErT"].concat();
+        let input = serde_json::json!({
+            "command": format!("curl -H \"Authorization: Bearer {token}\" https://example.com")
+        })
+        .to_string();
+        let findings = Scanner::default_rules().scan_json(&input);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| input[finding.start..finding.end].contains(&token)),
+            "{findings:?} in {input}"
+        );
+    }
+
+    #[test]
+    fn an_unterminated_private_key_is_secret_to_the_end() {
+        let text = "here:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA";
+        let findings = Scanner::default_rules().scan(text);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.start == 6 && finding.end == text.len()),
+            "{findings:?}"
+        );
     }
 
     #[test]
