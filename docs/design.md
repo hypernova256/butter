@@ -690,6 +690,13 @@ descendants, which nothing depends on, since sync uses bookmarks.
   too. The path shown comes from the journal, which anyone who can write
   it can change; what's signed is the contents' ID, and the size and
   findings shown are read from those contents.
+- A removal names the repository by `.butter/repo_id`, which anyone who
+  can write `.butter` can change, so records then stop counting, or start
+  counting for a record copied from another repository with the same
+  reviewer. Either way they excuse only contents no visible commit holds.
+- A leftover file the scanner flags by mistake has no way to be marked as
+  not a secret, as `butter unredact` does for timeline text, so push keeps
+  its timeline until a reviewer removes the file.
 - `butter timeline` and `butter push` scan leftover files again each time,
   up to 1 MiB each, without caching what they found. Files left by a timeline that push dropped
   before any of them had a finding stay in the store with nothing referring
