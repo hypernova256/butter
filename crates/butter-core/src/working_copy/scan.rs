@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -11,9 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use butter_store::object::{is_reserved_name, validate_name};
+use butter_store::store::MAX_BLOB_SIZE;
 use butter_store::{EntryKind, ObjectId, Store, Tree, TreeEntry};
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use rayon::prelude::*;
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 
 use super::state::{FileState, State};
 use crate::config::OVERRIDE_CONFIG_FILE;
@@ -63,7 +66,7 @@ struct Found {
 /// changed, so a scan of an unchanged working copy costs one `lstat` per file.
 pub fn scan(store: &Store, root: &Path, previous: State) -> Result<Scan> {
     let time_ns = now_ns();
-    let (mut found, skipped) = walk(root)?;
+    let (mut found, mut skipped) = walk(root)?;
 
     let seen: HashSet<&[u8]> = found.iter().map(|file| file.path.as_slice()).collect();
     let mut still_tracked = Vec::new();
@@ -80,6 +83,16 @@ pub fn scan(store: &Store, root: &Path, previous: State) -> Result<Scan> {
     }
     drop(seen);
     found.extend(still_tracked);
+    found.retain(|file| {
+        let fits = file.size <= MAX_BLOB_SIZE;
+        if !fits {
+            skipped.push(Skipped {
+                path: root.join(OsStr::from_bytes(&file.path)),
+                reason: "it's larger than 4 GiB",
+            });
+        }
+        fits
+    });
 
     let racy_after = previous.snapshot_time_ns.saturating_sub(RACY_WINDOW_NS);
     let unchanged = |file: &Found| {
@@ -216,18 +229,40 @@ fn describe(path: Vec<u8>, metadata: &Metadata) -> Option<Found> {
     })
 }
 
+/// Reads a file's contents, or a symlink's target. Returns `None` if the
+/// file is gone or is no longer the kind the walk saw; the next scan will
+/// see it as it is then.
 fn read_contents(path: &Path, kind: EntryKind) -> Result<Option<Vec<u8>>> {
     let result = match kind {
         EntryKind::Symlink => {
-            fs::read_link(path).map(|target| target.as_os_str().as_bytes().to_vec())
+            fs::read_link(path).map(|target| Some(target.as_os_str().as_bytes().to_vec()))
         }
-        _ => fs::read(path),
+        _ => read_regular_file(path),
     };
     match result {
-        Ok(contents) => Ok(Some(contents)),
-        Err(err) if is_missing(&err) => Ok(None),
+        Ok(contents) => Ok(contents),
+        Err(err) if is_missing(&err) || err.raw_os_error() == Some(Errno::LOOP.raw_os_error()) => {
+            Ok(None)
+        }
         Err(err) => Err(io_error(format!("reading {}", path.display()))(err)),
     }
+}
+
+/// Reads a regular file without following a symlink or blocking on a FIFO
+/// that replaced it since the walk.
+fn read_regular_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut file = fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    Ok(Some(contents))
 }
 
 fn walk(root: &Path) -> Result<(Vec<Found>, Vec<Skipped>)> {

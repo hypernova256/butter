@@ -463,3 +463,20 @@ fn the_next_command_finishes_an_interrupted_checkout() {
     assert!(!root.join("b").exists());
     assert!(Journal::load(repo.dir()).unwrap().is_none());
 }
+
+#[test]
+fn ignores_fifos_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, "file", "x");
+    let status = std::process::Command::new("mkfifo")
+        .arg(root.join("pipe"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    snapshot(&mut repo).unwrap();
+    let paths: Vec<String> = files(&repo).into_keys().collect();
+    assert_eq!(paths, ["file"]);
+}
