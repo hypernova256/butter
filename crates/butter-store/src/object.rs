@@ -379,6 +379,71 @@ fn validate_parents(parents: &[ObjectId]) -> Result<(), DecodeError> {
 pub struct View {
     pub heads: BTreeSet<ObjectId>,
     pub workspaces: BTreeMap<String, Workspace>,
+    /// Local bookmarks: names pointing to commits.
+    pub bookmarks: BTreeMap<String, ObjectId>,
+    /// Each remote's bookmarks as last fetched or pushed, by remote name.
+    pub remote_bookmarks: BTreeMap<String, BTreeMap<String, ObjectId>>,
+}
+
+impl View {
+    /// Moves local bookmarks pointing at `old` to `new`, as when a commit
+    /// is rewritten.
+    pub fn move_bookmarks(&mut self, old: &ObjectId, new: &ObjectId) {
+        for target in self.bookmarks.values_mut() {
+            if target == old {
+                *target = *new;
+            }
+        }
+    }
+}
+
+/// Whether `name` can name a bookmark, by the rules in `docs/protocol.md`:
+/// 1 to 255 bytes of letters, digits, `.`, `_`, `-`, and `/`, split at `/`
+/// into components that are non-empty, don't start with `.` or `-`, and
+/// don't end with `.` or `.lock`.
+pub fn is_valid_bookmark_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'))
+        && name.split('/').all(|component| {
+            !component.is_empty()
+                && !component.starts_with(['.', '-'])
+                && !component.ends_with('.')
+                && !component.ends_with(".lock")
+        })
+}
+
+fn write_bookmarks(w: &mut Writer, bookmarks: &BTreeMap<String, ObjectId>) {
+    w.length(bookmarks.len());
+    for (name, target) in bookmarks {
+        w.str(name);
+        w.object_id(target);
+    }
+}
+
+fn read_bookmarks(r: &mut Reader) -> Result<BTreeMap<String, ObjectId>, DecodeError> {
+    // A one-byte name length, a one-byte name, and an ID.
+    let count = r.count(2 + ObjectId::LEN)?;
+    let mut bookmarks = BTreeMap::new();
+    let mut previous: Option<String> = None;
+    for _ in 0..count {
+        let name = r.str()?.to_owned();
+        if previous.as_ref().is_some_and(|previous| *previous >= name) {
+            return Err(DecodeError::new("bookmark names are not sorted"));
+        }
+        if !is_valid_bookmark_name(&name) {
+            return Err(DecodeError::new(format!("invalid bookmark name {name:?}")));
+        }
+        let target = r.object_id()?;
+        if target == ObjectId::ROOT {
+            return Err(DecodeError::new("a bookmark points at the root commit"));
+        }
+        previous = Some(name.clone());
+        bookmarks.insert(name, target);
+    }
+    Ok(bookmarks)
 }
 
 /// Whether `name` can name a workspace: letters, digits, `.`, `_`, and `-`,
@@ -423,6 +488,10 @@ const VIEW_VERSION: u8 = 1;
 /// segments. Timelines now live outside views, so those entries are skipped.
 const VIEW_VERSION_WITH_TIMELINES: u8 = 2;
 
+/// Views with bookmarks. Views without any are still written as version 1,
+/// so their IDs don't change.
+const VIEW_VERSION_WITH_BOOKMARKS: u8 = 3;
+
 pub(crate) fn write_agent(w: &mut Writer, agent: &Agent) {
     w.str(&agent.name);
     w.str(&agent.model);
@@ -444,7 +513,12 @@ impl StoredObject for View {
 
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u8(VIEW_VERSION);
+        let has_bookmarks = !self.bookmarks.is_empty() || !self.remote_bookmarks.is_empty();
+        w.u8(if has_bookmarks {
+            VIEW_VERSION_WITH_BOOKMARKS
+        } else {
+            VIEW_VERSION
+        });
         write_ids(&mut w, &self.heads.iter().copied().collect::<Vec<_>>());
         w.length(self.workspaces.len());
         for (name, workspace) in &self.workspaces {
@@ -459,13 +533,22 @@ impl StoredObject for View {
                 }
             }
         }
+        if has_bookmarks {
+            write_bookmarks(&mut w, &self.bookmarks);
+            w.length(self.remote_bookmarks.len());
+            for (remote, bookmarks) in &self.remote_bookmarks {
+                w.str(remote);
+                write_bookmarks(&mut w, bookmarks);
+            }
+        }
         w.into_bytes()
     }
 
     fn decode(body: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(body);
-        let has_timelines = match r.u8()? {
-            VIEW_VERSION => false,
+        let version = r.u8()?;
+        let has_timelines = match version {
+            VIEW_VERSION | VIEW_VERSION_WITH_BOOKMARKS => false,
             VIEW_VERSION_WITH_TIMELINES => true,
             version => {
                 return Err(DecodeError::new(format!(
@@ -511,6 +594,35 @@ impl StoredObject for View {
                 r.object_id()?;
             }
         }
+        let mut bookmarks = BTreeMap::new();
+        let mut remote_bookmarks = BTreeMap::new();
+        if version == VIEW_VERSION_WITH_BOOKMARKS {
+            bookmarks = read_bookmarks(&mut r)?;
+            // A one-byte remote name and an empty bookmark list.
+            let remote_count = r.count(3)?;
+            let mut previous: Option<String> = None;
+            for _ in 0..remote_count {
+                let remote = r.str()?.to_owned();
+                if previous
+                    .as_ref()
+                    .is_some_and(|previous| *previous >= remote)
+                {
+                    return Err(DecodeError::new("remote names are not sorted"));
+                }
+                if !is_valid_workspace_name(&remote) {
+                    return Err(DecodeError::new(format!("invalid remote name {remote:?}")));
+                }
+                let remote_marks = read_bookmarks(&mut r)?;
+                if remote_marks.is_empty() {
+                    return Err(DecodeError::new("a remote is listed with no bookmarks"));
+                }
+                previous = Some(remote.clone());
+                remote_bookmarks.insert(remote, remote_marks);
+            }
+            if bookmarks.is_empty() && remote_bookmarks.is_empty() {
+                return Err(DecodeError::new("a version 3 view has no bookmarks"));
+            }
+        }
         r.finish()?;
         if heads.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(DecodeError::new("view heads are not sorted"));
@@ -518,6 +630,8 @@ impl StoredObject for View {
         Ok(Self {
             heads: heads.into_iter().collect(),
             workspaces,
+            bookmarks,
+            remote_bookmarks,
         })
     }
 }
@@ -766,6 +880,31 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_names_follow_the_protocol_rules() {
+        for name in ["main", "feature/parser", "v1.2", "release_2026-12"] {
+            assert!(is_valid_bookmark_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "/main",
+            "main/",
+            "a//b",
+            ".hidden",
+            "-x",
+            "a.",
+            "a.lock",
+            "a/b.lock",
+            "x/.y",
+            "sp ace",
+            "at@",
+            "é",
+            &"a".repeat(256),
+        ] {
+            assert!(!is_valid_bookmark_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
     fn view_and_operation_round_trip() {
         let view = View {
             heads: [id(1), id(2)].into(),
@@ -793,8 +932,22 @@ mod tests {
                 ),
             ]
             .into(),
+            ..View::default()
         };
         assert_eq!(View::decode(&view.encode()).unwrap(), view);
+        assert_eq!(
+            view.encode()[0],
+            1,
+            "views without bookmarks stay version 1"
+        );
+
+        let mut marked = view.clone();
+        marked.bookmarks.insert("main".to_owned(), id(1));
+        marked
+            .remote_bookmarks
+            .insert("origin".to_owned(), [("main".to_owned(), id(2))].into());
+        assert_eq!(marked.encode()[0], 3);
+        assert_eq!(View::decode(&marked.encode()).unwrap(), marked);
 
         // A development build's version 2 view, with a timeline entry,
         // decodes without it.

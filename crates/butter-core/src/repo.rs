@@ -125,6 +125,7 @@ impl Repo {
                 },
             )]
             .into(),
+            ..View::default()
         };
         let operation = Operation {
             parents: Vec::new(),
