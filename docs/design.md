@@ -535,8 +535,11 @@ fixed before sync brings in other people's trees.
 3. **Timelines and provenance.** Done: timeline events, harness hooks for
    Claude Code, Codex, OpenCode, and Pi, and `butter timeline`. The
    filesystem watcher moves to after review.
-4. **Review.** Signed attestations, trust settings, secret scanning, and
-   redaction.
+4. **Review.** In progress. Done: signed review attestations, the root-owned
+   trust root, platform keychains, trust grants, and secret scanning with
+   auto-redaction in `butter timeline`. Left: custom rules in `.butter.toml`,
+   redaction by reviewers, and dropping reviewed timelines, which waits for
+   sync so the host keeps the copy.
 5. **Sync.** Pushing to and fetching from butter hosts such as toasty.sh over
    the HTTPS protocol, with timelines fetched on demand. Converting to and
    from Git remains a separate tool.
