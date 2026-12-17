@@ -173,6 +173,33 @@ fn reverse(
         }
     }
 
+    // Bookmarks go back to where they were, unless one has moved since.
+    revert_bookmarks(&mut current.bookmarks, &before.bookmarks, &after.bookmarks).map_err(
+        |name| {
+            conflict(format!(
+                "bookmark {name} has moved since; move it back first"
+            ))
+        },
+    )?;
+    let remotes: HashSet<&String> = after
+        .remote_bookmarks
+        .keys()
+        .chain(before.remote_bookmarks.keys())
+        .collect();
+    let empty = std::collections::BTreeMap::new();
+    for remote in remotes {
+        let mut marks = current.remote_bookmarks.remove(remote).unwrap_or_default();
+        revert_bookmarks(
+            &mut marks,
+            before.remote_bookmarks.get(remote).unwrap_or(&empty),
+            after.remote_bookmarks.get(remote).unwrap_or(&empty),
+        )
+        .map_err(|name| conflict(format!("{name}@{remote} has changed since; fetch again")))?;
+        if !marks.is_empty() {
+            current.remote_bookmarks.insert(remote.clone(), marks);
+        }
+    }
+
     for head in after.heads.difference(&before.heads) {
         current.heads.remove(head);
     }
@@ -184,5 +211,30 @@ fn reverse(
     let workspace_commits: Vec<ObjectId> =
         current.workspaces.values().map(|ws| ws.commit).collect();
     current.heads.extend(workspace_commits);
+    Ok(())
+}
+
+/// Sets each bookmark that changed from `before` to `after` back to its
+/// value in `before`, or returns the name of one that has changed since.
+fn revert_bookmarks(
+    current: &mut std::collections::BTreeMap<String, ObjectId>,
+    before: &std::collections::BTreeMap<String, ObjectId>,
+    after: &std::collections::BTreeMap<String, ObjectId>,
+) -> std::result::Result<(), String> {
+    let names: HashSet<&String> = before.keys().chain(after.keys()).collect();
+    for name in names {
+        let was = before.get(name);
+        let became = after.get(name);
+        if was == became {
+            continue;
+        }
+        if current.get(name) != became {
+            return Err(name.clone());
+        }
+        match was {
+            Some(target) => current.insert(name.clone(), *target),
+            None => current.remove(name),
+        };
+    }
     Ok(())
 }

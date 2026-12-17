@@ -54,6 +54,13 @@ pub enum Error {
     UnknownWorkspace(String),
     #[error("{0}")]
     Review(String),
+    #[error(
+        "{0:?} isn't a valid bookmark name; use letters, digits, `.`, `_`, `-`, and `/`, \
+         with no part starting with `.` or `-` or ending with `.` or `.lock`"
+    )]
+    InvalidBookmarkName(String),
+    #[error("there's no bookmark named {0:?}")]
+    UnknownBookmark(String),
     #[error("the root commit can't be changed")]
     RootCommit,
     #[error("there is no earlier operation to undo in this workspace")]

@@ -16,11 +16,23 @@ use butter_store::{Commit, ObjectId};
 use crate::error::{Error, Result};
 use crate::repo::Repo;
 
-/// Every commit reachable from the view's heads, children before parents
-/// and newer commits first. The virtual root commit isn't included.
+/// Every commit reachable from the view's heads and bookmarks, children
+/// before parents and newer commits first. The virtual root commit isn't
+/// included.
 pub fn visible_commits(repo: &Repo) -> Result<Vec<(ObjectId, Commit)>> {
     let mut commits: HashMap<ObjectId, Commit> = HashMap::new();
-    let mut pending: Vec<ObjectId> = repo.view().heads.iter().copied().collect();
+    let view = repo.view();
+    let mut pending: Vec<ObjectId> = view
+        .heads
+        .iter()
+        .chain(view.bookmarks.values())
+        .chain(
+            view.remote_bookmarks
+                .values()
+                .flat_map(|marks| marks.values()),
+        )
+        .copied()
+        .collect();
     while let Some(id) = pending.pop() {
         if id == ObjectId::ROOT || commits.contains_key(&id) {
             continue;
@@ -94,6 +106,20 @@ fn resolve_base(repo: &Repo, base: &str, revision: &str) -> Result<ObjectId> {
         "root" => return Ok(ObjectId::ROOT),
         "" => return Err(Error::UnknownRevision(revision.to_owned())),
         _ => {}
+    }
+    // Bookmarks come first, so a bookmark named like an ID prefix still
+    // names its commit.
+    let view = repo.view();
+    if let Some(target) = view.bookmarks.get(base) {
+        return Ok(*target);
+    }
+    if let Some((name, remote)) = base.rsplit_once('@')
+        && let Some(target) = view
+            .remote_bookmarks
+            .get(remote)
+            .and_then(|marks| marks.get(name))
+    {
+        return Ok(*target);
     }
 
     let is_change_id = base.chars().all(|c| ('k'..='z').contains(&c));

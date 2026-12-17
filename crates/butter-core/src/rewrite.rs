@@ -62,6 +62,7 @@ pub fn describe(repo: &mut Repo, id: ObjectId, description: String) -> Result<Ob
     repo.transact(format!("describe commit {short_change}"), None, |view| {
         for (old, new) in &replaced {
             view.heads.remove(old);
+            view.move_bookmarks(old, new);
             if let Some(entry) = view.workspaces.get_mut(&workspace)
                 && entry.commit == *old
             {

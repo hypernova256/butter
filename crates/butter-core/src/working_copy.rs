@@ -106,6 +106,8 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
         new_commit_id = repo.store().write(&rewritten)?;
         let workspace = repo.workspace_name().to_owned();
         operation = Some(repo.transact("snapshot working copy", None, |view| {
+            // A snapshot rewrites the same change, so its bookmarks follow.
+            view.move_bookmarks(&commit_id, &new_commit_id);
             move_workspace(view, &workspace, commit_id, new_commit_id)
         })?);
         recording
