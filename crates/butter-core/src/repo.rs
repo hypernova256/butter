@@ -15,7 +15,7 @@ use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use butter_store::durable::write_atomic;
+use butter_store::durable::{empty_dir, write_atomic};
 use butter_store::{
     ChangeId, Commit, ObjectId, Operation, Signature, Store, Timestamp, Tree, View,
 };
@@ -280,18 +280,7 @@ fn hostname() -> String {
 /// Deletes files a crashed checkout left in its temporary directory.
 fn remove_checkout_leftovers(dir: &Path) -> Result<()> {
     let tmp = dir.join(crate::working_copy::CHECKOUT_TMP_DIR);
-    let entries = match fs::read_dir(&tmp) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(io_error(format!("listing {}", tmp.display()))(err)),
-    };
-    for entry in entries {
-        let path = entry
-            .map_err(io_error(format!("listing {}", tmp.display())))?
-            .path();
-        fs::remove_file(&path).map_err(io_error(format!("removing {}", path.display())))?;
-    }
-    Ok(())
+    empty_dir(&tmp).map_err(io_error(format!("cleaning up {}", tmp.display())))
 }
 
 fn write_op_head(dir: &Path, op_id: &ObjectId) -> Result<()> {

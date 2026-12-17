@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 #[cfg(not(target_os = "linux"))]
 use crate::durable::sync_dir;
-use crate::durable::{random_suffix, sync_files};
+use crate::durable::{empty_dir, random_suffix, sync_files};
 use crate::encoding::DecodeError;
 use crate::id::ObjectId;
 use crate::object::{ObjectKind, StoredObject};
@@ -230,11 +230,26 @@ impl Store {
         if staged.is_empty() {
             return Ok(());
         }
+        let result = self.move_into_place(&staged);
+        if result.is_err() {
+            // Keep the objects that didn't move readable, so a retry can
+            // flush them.
+            let mut still_staged = self.staged();
+            for (id, tmp) in staged {
+                if tmp.exists() {
+                    still_staged.insert(id, tmp);
+                }
+            }
+        }
+        result
+    }
+
+    fn move_into_place(&self, staged: &[(ObjectId, PathBuf)]) -> Result<()> {
         sync_files(&self.tmp_dir, staged.iter().map(|(_, tmp)| tmp.as_path()))
             .map_err(io_error("syncing new objects"))?;
 
         let mut touched_dirs = Vec::new();
-        for (id, tmp) in &staged {
+        for (id, tmp) in staged {
             let path = self.object_path(id);
             let dir = path.parent().expect("object paths have a parent");
             match fs::create_dir(dir) {
@@ -265,15 +280,8 @@ impl Store {
     /// flushing. Only call this while holding the repository lock, so no
     /// other process is writing.
     pub fn remove_stray_files(&self) -> Result<()> {
-        let entries = fs::read_dir(&self.tmp_dir)
-            .map_err(io_error(format!("listing {}", self.tmp_dir.display())))?;
-        for entry in entries {
-            let path = entry
-                .map_err(io_error(format!("listing {}", self.tmp_dir.display())))?
-                .path();
-            fs::remove_file(&path).map_err(io_error(format!("removing {}", path.display())))?;
-        }
-        Ok(())
+        empty_dir(&self.tmp_dir)
+            .map_err(io_error(format!("cleaning up {}", self.tmp_dir.display())))
     }
 }
 
@@ -311,6 +319,7 @@ mod tests {
             reopened.read_blob(&blob),
             Err(StoreError::NotFound(_))
         ));
+        fs::create_dir(dir.path().join("store/tmp/leftover-dir")).unwrap();
         reopened.remove_stray_files().unwrap();
         assert_eq!(
             fs::read_dir(dir.path().join("store/tmp")).unwrap().count(),

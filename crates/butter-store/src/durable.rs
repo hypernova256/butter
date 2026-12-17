@@ -57,6 +57,25 @@ pub(crate) fn sync_files<'a>(
     }
 }
 
+/// Deletes everything inside `dir`, which may not exist. Symlinks are
+/// removed, never followed.
+pub fn empty_dir(dir: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// A random file name for temporary files.
 pub fn random_name() -> String {
     random_suffix()
