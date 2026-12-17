@@ -106,10 +106,8 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
             Ok(())
         }
         Command::Cd { .. } => bail!(
-            "changing directory needs shell integration; add this to your shell's config:\n\n    \
-             eval \"$(butter shell init zsh)\"\n\n\
-             Use bash, fish, or nu instead of zsh to match your shell. Without it, run \
-             `cd \"$(butter workspace path NAME)\"`."
+            "changing directory needs shell integration; see `butter shell init --help`.\n\
+             Without it, run `cd \"$(butter workspace path NAME)\"`."
         ),
     }
 }

@@ -26,6 +26,7 @@ enum Command {
     Op(commands::op::Args),
     Peek(commands::peek::Args),
     Redo(commands::redo::Args),
+    Shell(commands::shell::Args),
     Status(commands::status::Args),
     Undo(commands::undo::Args),
     #[command(alias = "w")]
@@ -43,6 +44,7 @@ fn main() -> ExitCode {
         Command::Op(args) => commands::op::run(&cli.global, args),
         Command::Peek(args) => commands::peek::run(&cli.global, args),
         Command::Redo(args) => commands::redo::run(&cli.global, args),
+        Command::Shell(args) => commands::shell::run(args),
         Command::Status(args) => commands::status::run(&cli.global, args),
         Command::Undo(args) => commands::undo::run(&cli.global, args),
         Command::Workspace(args) => commands::workspace::run(&cli.global, args),

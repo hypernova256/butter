@@ -6,6 +6,7 @@ pub mod new;
 pub mod op;
 pub mod peek;
 pub mod redo;
+pub mod shell;
 pub mod status;
 pub mod undo;
 pub mod workspace;
