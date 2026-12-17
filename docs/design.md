@@ -391,8 +391,6 @@ fixed before sync brings in other people's trees.
 - The store skips writing an object whose file already exists, so a damaged
   object is never repaired. `butter verify` finds damaged and missing
   objects, but sync must also verify objects before storing them.
-- Snapshots compare size, modification time, and inode. They should also
-  compare the change time, which a process can't set back.
 - Checkout doesn't sync new files to disk before saving its state, so after a
   power loss a file can be empty and get recorded as an edit. The previous
   contents remain in the operation log.

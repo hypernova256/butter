@@ -55,6 +55,7 @@ struct Found {
     kind: EntryKind,
     size: u64,
     mtime_ns: i64,
+    ctime_ns: i64,
     inode: u64,
 }
 
@@ -100,6 +101,7 @@ pub fn scan(store: &Store, root: &Path, previous: State) -> Result<Scan> {
             known.kind == file.kind
                 && known.size == file.size
                 && known.mtime_ns == file.mtime_ns
+                && known.ctime_ns == file.ctime_ns
                 && known.inode == file.inode
                 && file.mtime_ns < racy_after
         })
@@ -117,6 +119,7 @@ pub fn scan(store: &Store, root: &Path, previous: State) -> Result<Scan> {
                 kind: file.kind,
                 size: file.size,
                 mtime_ns: file.mtime_ns,
+                ctime_ns: file.ctime_ns,
                 inode: file.inode,
                 id: store.write_blob(&contents)?,
             };
@@ -225,6 +228,10 @@ fn describe(path: Vec<u8>, metadata: &Metadata) -> Option<Found> {
             .mtime()
             .saturating_mul(1_000_000_000)
             .saturating_add(metadata.mtime_nsec()),
+        ctime_ns: metadata
+            .ctime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(metadata.ctime_nsec()),
         inode: metadata.ino(),
     })
 }

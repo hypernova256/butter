@@ -13,13 +13,17 @@ use butter_store::{EntryKind, ObjectId};
 
 use crate::error::{Error, Result, io_error};
 
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileState {
     pub kind: EntryKind,
     pub size: u64,
     pub mtime_ns: i64,
+    /// When the file's metadata last changed. Unlike the modification time,
+    /// no process can set it back, so it catches edits that hide their
+    /// modification time.
+    pub ctime_ns: i64,
     pub inode: u64,
     pub id: ObjectId,
 }
@@ -80,6 +84,7 @@ impl State {
             w.u8(file.kind.tag());
             w.u64(file.size);
             w.i64(file.mtime_ns);
+            w.i64(file.ctime_ns);
             w.u64(file.inode);
             w.object_id(&file.id);
         }
@@ -102,6 +107,7 @@ impl State {
                 kind,
                 size: r.u64()?,
                 mtime_ns: r.i64()?,
+                ctime_ns: r.i64()?,
                 inode: r.u64()?,
                 id: r.object_id()?,
             };
@@ -132,6 +138,7 @@ mod tests {
                 kind: EntryKind::Executable,
                 size: 42,
                 mtime_ns: -5,
+                ctime_ns: 7,
                 inode: 9,
                 id: ObjectId::from_bytes([3; 32]),
             },

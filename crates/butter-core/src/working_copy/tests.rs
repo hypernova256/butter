@@ -189,6 +189,7 @@ fn checkout_refuses_to_write_through_symlinks() {
         kind: EntryKind::File,
         size: 0,
         mtime_ns: 0,
+        ctime_ns: 0,
         inode: 0,
         id: blob,
     };
@@ -323,6 +324,7 @@ fn tree_of(repo: &Repo, entries: &[(&str, EntryKind, &str)]) -> butter_store::Ob
                 kind: *kind,
                 size: 0,
                 mtime_ns: 0,
+                ctime_ns: 0,
                 inode: 0,
                 id: repo.store().write_blob(contents.as_bytes()).unwrap(),
             };
@@ -484,4 +486,30 @@ fn ignores_fifos_without_blocking() {
     snapshot(&mut repo).unwrap();
     let paths: Vec<String> = files(&repo).into_keys().collect();
     assert_eq!(paths, ["file"]);
+}
+
+#[test]
+fn notices_edits_that_restore_the_modification_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let set_old_mtime = || {
+        fs::File::options()
+            .write(true)
+            .open(root.join("file"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+
+    write(root, "file", "aaa");
+    set_old_mtime();
+    snapshot(&mut repo).unwrap();
+
+    // Same size, same inode, and the modification time put back.
+    fs::write(root.join("file"), "bbb").unwrap();
+    set_old_mtime();
+    snapshot(&mut repo).unwrap();
+    assert_eq!(files(&repo)["file"], file("bbb"));
 }

@@ -152,6 +152,7 @@ fn write_file(
         kind: entry.kind,
         size: size(&stat),
         mtime_ns: mtime_ns(&stat),
+        ctime_ns: ctime_ns(&stat),
         inode: inode(&stat),
         id: entry.id,
     };
@@ -264,6 +265,7 @@ fn check_on_disk(
             let known = files.get(&change.path).ok_or_else(in_the_way)?;
             let matches = known.size == size(&stat)
                 && known.mtime_ns == mtime_ns(&stat)
+                && known.ctime_ns == ctime_ns(&stat)
                 && known.inode == inode(&stat)
                 && (known.kind == EntryKind::Symlink) == (file_type == FileType::Symlink);
             if !matches {
@@ -358,6 +360,13 @@ fn mtime_ns(stat: &Stat) -> i64 {
     (stat.st_mtime as i64)
         .saturating_mul(1_000_000_000)
         .saturating_add(stat.st_mtime_nsec as i64)
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn ctime_ns(stat: &Stat) -> i64 {
+    (stat.st_ctime as i64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(stat.st_ctime_nsec as i64)
 }
 
 #[allow(clippy::unnecessary_cast)]

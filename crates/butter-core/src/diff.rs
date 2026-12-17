@@ -182,6 +182,7 @@ mod tests {
                     kind: EntryKind::File,
                     size: 0,
                     mtime_ns: 0,
+                    ctime_ns: 0,
                     inode: 0,
                     id: store.write_blob(contents.as_bytes()).unwrap(),
                 };
