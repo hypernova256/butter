@@ -50,11 +50,14 @@ pub fn truncate(scanner: &Scanner, text: String, max: usize) -> String {
     if text.len() <= max {
         return text;
     }
-    let secrets: Vec<String> = scanner
+    // Each secret once: a text repeating one would otherwise be searched
+    // for it as many times.
+    let secrets: BTreeSet<String> = scanner
         .scan(&text)
         .into_iter()
-        .map(|finding| text[finding.start..finding.end].to_owned())
+        .filter_map(|finding| text.get(finding.start..finding.end).map(str::to_owned))
         .collect();
+    let secrets: Vec<String> = secrets.into_iter().collect();
     truncate_avoiding(text, max, &secrets)
 }
 
@@ -97,7 +100,7 @@ pub fn truncate_avoiding(mut text: String, max: usize, secrets: &[String]) -> St
 /// quote after it, so a cut can leave a secret whole while the stored text
 /// no longer shows it as one. Secrets found before cutting are recorded
 /// wherever they still appear.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct KnownSecret {
     pub rule: String,
     pub text: String,
@@ -106,29 +109,72 @@ pub struct KnownSecret {
 /// The secrets in a tool's JSON input, in every form they can take there:
 /// as written, as the decoded string, and as that string written again, so
 /// they're found after strings in it are cut and it's written out anew.
+///
+/// A secret spanning several strings, such as a key passed as an array of
+/// lines, is known by each string's part too, since strings are cut one by
+/// one: parts shorter than [`MIN_PART_LEN`] aren't.
 pub fn known_secrets_in_json(scanner: &Scanner, input: &str) -> Vec<KnownSecret> {
-    let mut known = Vec::new();
+    let strings = json_strings(input);
+    let mut known = BTreeSet::new();
     for finding in scanner.scan_json(input) {
-        let raw = &input[finding.start..finding.end];
-        let decoded = serde_json::from_str::<String>(&format!("\"{raw}\""))
-            .unwrap_or_else(|_| raw.to_owned());
-        let encoded = serde_json::to_string(&decoded).unwrap_or_default();
-        let encoded = encoded
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .unwrap_or_default()
-            .to_owned();
-        for text in [raw.to_owned(), decoded, encoded] {
-            let secret = KnownSecret {
-                rule: finding.rule.clone(),
-                text,
-            };
-            if !secret.text.is_empty() && !known.contains(&secret) {
-                known.push(secret);
+        let Some(raw) = input.get(finding.start..finding.end) else {
+            continue;
+        };
+        let mut raws = vec![raw];
+        let parts: Vec<&str> = strings
+            .iter()
+            .map(|string| (string.start.max(finding.start), string.end.min(finding.end)))
+            .filter(|(start, end)| start < end && (*start, *end) != (finding.start, finding.end))
+            .filter_map(|(start, end)| input.get(start..end))
+            .filter(|part| part.len() >= MIN_PART_LEN)
+            .collect();
+        raws.extend(parts);
+        for raw in raws {
+            let decoded = serde_json::from_str::<String>(&format!("\"{raw}\""))
+                .unwrap_or_else(|_| raw.to_owned());
+            let encoded = serde_json::to_string(&decoded).unwrap_or_default();
+            let encoded = encoded
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .unwrap_or_default()
+                .to_owned();
+            for text in [raw.to_owned(), decoded, encoded] {
+                if !text.is_empty() {
+                    known.insert(KnownSecret {
+                        rule: finding.rule.clone(),
+                        text,
+                    });
+                }
             }
         }
     }
-    known
+    known.into_iter().collect()
+}
+
+/// The shortest part of a secret, within one JSON string, that's looked for
+/// on its own. Shorter ones would redact common text wherever it appears.
+pub const MIN_PART_LEN: usize = 8;
+
+/// The byte ranges of the contents of every string in a JSON text, between
+/// its quotes.
+fn json_strings(input: &str) -> Vec<std::ops::Range<usize>> {
+    let mut strings = Vec::new();
+    let mut start = None;
+    let mut escaped = false;
+    for (at, byte) in input.bytes().enumerate() {
+        match start {
+            None if byte == b'"' => start = Some(at + 1),
+            None => {}
+            Some(_) if escaped => escaped = false,
+            Some(_) if byte == b'\\' => escaped = true,
+            Some(begin) if byte == b'"' => {
+                strings.push(begin..at);
+                start = None;
+            }
+            Some(_) => {}
+        }
+    }
+    strings
 }
 
 /// The secrets in an event's full text.
@@ -137,16 +183,45 @@ fn known_secrets(scanner: &Scanner, kind: &EventKind) -> Vec<KnownSecret> {
         EventKind::ToolCall { input, .. } => known_secrets_in_json(scanner, input),
         _ => {
             let text = kind.text().unwrap_or_default();
-            scanner
+            let known: BTreeSet<KnownSecret> = scanner
                 .scan(text)
                 .into_iter()
-                .map(|finding| KnownSecret {
-                    rule: finding.rule,
-                    text: text[finding.start..finding.end].to_owned(),
+                .filter_map(|finding| {
+                    text.get(finding.start..finding.end)
+                        .map(|secret| KnownSecret {
+                            rule: finding.rule,
+                            text: secret.to_owned(),
+                        })
                 })
-                .collect()
+                .collect();
+            known.into_iter().collect()
         }
     }
+}
+
+/// The most findings an event keeps, which bounds its record's size.
+const MAX_FINDINGS: usize = 256;
+
+/// `text` with every secret in it replaced, for text that has no findings
+/// of its own, such as a tool's name.
+fn redact_in_place(scanner: &Scanner, text: String) -> String {
+    let mut findings = scanner.scan(&text);
+    if findings.is_empty() {
+        return text;
+    }
+    findings.sort_by_key(|finding| finding.start);
+    let mut shown = String::new();
+    let mut at = 0;
+    for finding in findings {
+        if finding.start < at {
+            continue;
+        }
+        shown.push_str(&text[at..finding.start]);
+        shown.push_str(&format!("[auto-redacted: {}]", finding.rule));
+        at = finding.end;
+    }
+    shown.push_str(&text[at..]);
+    shown
 }
 
 /// A finding for every place `known` secrets appear in an event's text.
@@ -192,6 +267,8 @@ fn scan(scanner: &Scanner, kind: &EventKind) -> Vec<Finding> {
 /// Every finding in an event's text: those stored when it was recorded and
 /// those a scan with the current rules finds, since stored findings can be
 /// missing from older events or removed by anyone who can write the journal.
+/// A secret found only in the full text, before it was cut, is covered by
+/// stored findings alone.
 pub fn findings(scanner: &Scanner, event: &Event) -> Vec<Finding> {
     let mut findings = event.findings.clone();
     findings.extend(scan(scanner, &event.kind));
@@ -275,10 +352,37 @@ pub fn event_knowing(
         },
         other => other,
     };
+    let kind = match kind {
+        // A tool's name is shown as it is; it has no findings of its own.
+        EventKind::ToolCall { tool, input } => EventKind::ToolCall {
+            tool: redact_in_place(scanner, tool),
+            input,
+        },
+        other => other,
+    };
     let mut findings = scan(scanner, &kind);
     findings.extend(occurrences(&kind, known));
-    findings.sort_by(|a, b| (a.start, a.end, &a.rule).cmp(&(b.start, b.end, &b.rule)));
-    findings.dedup();
+    // One finding per span, naming the most specific rule, as the scanner
+    // does, so one unredaction shows it.
+    findings.sort_by(|a, b| {
+        let generic = |finding: &Finding| finding.rule.starts_with("generic");
+        (a.start, a.end, generic(a), &a.rule).cmp(&(b.start, b.end, generic(b), &b.rule))
+    });
+    findings.dedup_by(|later, kept| (later.start, later.end) == (kept.start, kept.end));
+    // So many that recording them would overflow the journal's record:
+    // the whole text is redacted instead.
+    if findings.len() > MAX_FINDINGS {
+        let len = match &kind {
+            EventKind::ToolCall { input, .. } => input.len(),
+            _ => kind.text().unwrap_or_default().len(),
+        };
+        let rule = findings[0].rule.clone();
+        findings = vec![Finding {
+            rule,
+            start: 0,
+            end: len as u32,
+        }];
+    }
     Event {
         time: now(),
         actor,
@@ -395,6 +499,15 @@ pub fn record(repo: &Repo, change: &ChangeId, events: &[Event]) -> Result<()> {
         return Ok(());
     }
     let path = journal_path(repo, change);
+    // Written, it would read as damage, and lose this event and the rest.
+    if events
+        .iter()
+        .any(|event| event.encode().len() > MAX_RECORD_LEN)
+    {
+        return Err(io_error(format!("recording in {}", path.display()))(
+            io::Error::other("an event is too large to record"),
+        ));
+    }
     let context = || format!("recording in {}", path.display());
     let dir = path.parent().expect("journal paths have a parent");
     fs::DirBuilder::new()
@@ -827,5 +940,101 @@ mod tests {
         let (shown, rules) = redact(&scanner, &recorded, &[]);
         assert!(!shown.kind.text().unwrap().contains(secret));
         assert_eq!(rules, ["tail-token"]);
+    }
+
+    /// A scanner with one rule, whose first group is the secret.
+    fn custom(id: &str, regex: &str, keyword: &str) -> Scanner {
+        Scanner::new(butter_scan::RuleSet {
+            rules: vec![butter_scan::Rule {
+                id: id.to_owned(),
+                regex: Some(regex.to_owned()),
+                secret_group: Some(1),
+                keywords: vec![keyword.to_owned()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn an_event_with_too_many_secrets_is_redacted_whole_and_still_recorded() {
+        let scanner = custom("k", "k=([a-z0-9]{20});", "k=");
+        // Twenty secrets, each found many times over in a long text.
+        let period = "a1b2c3d4e5f6g7h8i9j0";
+        let mut text = period.repeat(60_000 / period.len());
+        text.push('\n');
+        for shift in 0..period.len() {
+            text.push_str(&format!("k={}{};\n", &period[shift..], &period[..shift]));
+        }
+        let recorded = event(
+            &scanner,
+            Actor::Agent(Agent::default()),
+            EventKind::Prompt { text },
+        );
+        assert_eq!(recorded.findings.len(), 1);
+        assert_eq!(recorded.findings[0].start, 0);
+        let (shown, _) = redact(&scanner, &recorded, &[]);
+        assert!(!shown.kind.text().unwrap().contains(period));
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let change = ChangeId::random();
+        record(&repo, &change, &[summary("before"), recorded]).unwrap();
+        record(&repo, &change, &[summary("after")]).unwrap();
+        assert_eq!(events(&repo, &change).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_rule_matching_part_of_a_character_never_panics() {
+        let scanner = custom("pw", "pw=(.{8})", "pw=");
+        let text = "pw=abcdefgé and more";
+        for finding in scanner.scan(text) {
+            assert!(text.is_char_boundary(finding.start) && text.is_char_boundary(finding.end));
+        }
+        let recorded = event(
+            &scanner,
+            Actor::Agent(Agent::default()),
+            EventKind::Prompt {
+                text: text.to_owned(),
+            },
+        );
+        let (shown, _) = redact(&scanner, &recorded, &[]);
+        assert!(!shown.kind.text().unwrap().contains("abcdefg"));
+        assert!(!known_secrets_in_json(&scanner, "{\"c\":\"pw=abcdefgé and more\"}").is_empty());
+    }
+
+    #[test]
+    fn a_secret_in_a_tool_name_is_redacted_when_recorded() {
+        let recorded = event(
+            Scanner::default_rules(),
+            Actor::Agent(Agent::default()),
+            EventKind::ToolCall {
+                tool: format!("deploy {TOKEN}"),
+                input: "{}".to_owned(),
+            },
+        );
+        let EventKind::ToolCall { tool, .. } = &recorded.kind else {
+            unreachable!();
+        };
+        assert!(!tool.contains(&TOKEN[4..20]), "{tool}");
+        assert!(tool.contains("[auto-redacted: github-pat]"), "{tool}");
+    }
+
+    #[test]
+    fn a_secret_found_by_two_rules_gets_one_finding() {
+        let scanner = Scanner::default_rules();
+        let recorded = event(
+            scanner,
+            Actor::Agent(Agent::default()),
+            EventKind::Reply {
+                text: format!("token = {TOKEN}"),
+            },
+        );
+        let mut spans: Vec<(u32, u32)> =
+            recorded.findings.iter().map(|f| (f.start, f.end)).collect();
+        let all = spans.len();
+        spans.dedup();
+        assert_eq!(spans.len(), all, "{:?}", recorded.findings);
     }
 }

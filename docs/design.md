@@ -657,8 +657,14 @@ descendants, which nothing depends on, since sync uses bookmarks.
 - Text is scanned whole before it's cut to fit, the cut never goes through
   a secret, and each secret found is recorded wherever it's left in the
   stored text, even when the cut took what identified it, such as its key
-  or a closing quote. A rule matching only with text past the cut finds
-  nothing to record; nothing short of keeping the full text could.
+  or a closing quote. A secret spread over several strings of a tool's
+  input, such as a key passed as lines, is looked for in each string's
+  part. A rule matching only with text past the cut finds nothing to
+  record; nothing short of keeping the full text could. Those secrets are
+  kept redacted by the findings stored with the event alone, so anyone who
+  can rewrite the journal can uncover them. An event with more than 256
+  findings is redacted whole. A tool's name has its secrets replaced when
+  it's recorded; an agent's name, model, and session aren't scanned.
 - Deleting a journal removes the file, but SSDs, copy-on-write filesystems,
   and backups can keep the old data. Butter can't promise secure erasure.
 - Read commands hold the workspace lock while printing, so `butter log`

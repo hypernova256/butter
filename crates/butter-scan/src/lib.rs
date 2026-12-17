@@ -322,10 +322,21 @@ impl Scanner {
                     .chain(&rule.allowlists)
                     .any(|allowlist| allowlist.allows(secret.as_bytes(), whole.as_bytes(), line));
                 if !allowed {
+                    // Rules match bytes, so a span can start or end inside
+                    // a character; widened to whole characters, every user
+                    // can slice the text with it.
+                    let mut start = secret.start();
+                    while !text.is_char_boundary(start) {
+                        start -= 1;
+                    }
+                    let mut end = secret.end();
+                    while !text.is_char_boundary(end) {
+                        end += 1;
+                    }
                     findings.push(Finding {
                         rule: rule.id.clone(),
-                        start: secret.start(),
-                        end: secret.end(),
+                        start,
+                        end,
                     });
                 }
             }

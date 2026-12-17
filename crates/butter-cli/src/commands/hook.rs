@@ -474,3 +474,42 @@ fn setup(harness: Harness) -> &'static str {
         Harness::Pi => include_str!("hook/pi.md"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use butter_core::timeline::redact;
+    use butter_store::Agent;
+
+    use super::*;
+
+    #[test]
+    fn a_secret_spread_over_several_strings_is_never_shown_in_part() {
+        let scanner = Scanner::default_rules();
+        let line = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdz";
+        let mut lines = vec!["-----BEGIN OPENSSH PRIVATE KEY-----".to_owned()];
+        lines.extend((0..40).map(|n| format!("{line}{n:02}QUJDREVG")));
+        lines.push("-----END OPENSSH PRIVATE KEY-----".to_owned());
+        // Enough else that strings are cut to 32 bytes.
+        let other: Vec<String> = (0..400)
+            .map(|n| format!("item {n} {}", "w".repeat(60)))
+            .collect();
+        let input = serde_json::json!({"lines": lines, "other": other});
+        let (text, known) = fit(scanner, input);
+        let recorded = event_knowing(
+            scanner,
+            Actor::Agent(Agent::default()),
+            EventKind::ToolCall {
+                tool: "Bash".to_owned(),
+                input: text,
+            },
+            &known,
+        );
+        let (shown, _) = redact(scanner, &recorded, &[]);
+        let shown = shown.kind.text().unwrap().to_owned();
+        assert!(
+            !shown.contains(&line[..12]),
+            "{}",
+            &shown[..shown.len().min(300)]
+        );
+    }
+}
