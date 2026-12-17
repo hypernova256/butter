@@ -530,8 +530,14 @@ The response lists every bookmark after the push:
 {"bookmarks": {"main": "8d4b...", "new-feature": "51ce..."}}
 ```
 
-A push larger than `max_push_bytes` can't be sent in one request. This
-version has no way to split one; that's a known limit.
+A push larger than `max_push_bytes` can't be sent in one request. The
+butter client splits one: it sends earlier parts as pushes that create
+temporary bookmarks named `butter-upload/<random>/<n>`, each pointing at
+commits whose history that part completes, then moves the real bookmarks
+in a final push, then deletes the temporary ones in another. A host treats
+these as ordinary bookmarks, but SHOULD NOT run checks or notifications on
+them, and MAY hide them from people browsing the repository. A part left
+behind by an interrupted push is deleted by that client's next push.
 
 ### Timeline segments
 

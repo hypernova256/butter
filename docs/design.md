@@ -610,8 +610,10 @@ descendants, which nothing depends on, since sync uses bookmarks.
   signed host redaction names a segment and position the host chose, so a
   hostile host could show it beside a different removed event; it could
   delete anything it stores anyway.
-- A push larger than the host's `max_push_bytes` can't be split, and a
-  push holds its whole pack in a temporary file.
+- A push larger than the host's `max_push_bytes` goes in parts held by
+  temporary `butter-upload/` bookmarks, so the real bookmarks move once.
+  A single commit that adds more than the limit can't be pushed, and an
+  interrupted push leaves its upload bookmarks until the next push.
 - A host that sends one byte just under every two minutes keeps a command,
   and its workspace's lock, waiting. Butter checks for stalls, not slow
   throughput.
@@ -647,8 +649,9 @@ descendants, which nothing depends on, since sync uses bookmarks.
 5. **Sync.** In progress. Done: the protocol spec and test vectors,
    bookmarks, `butter remote`, `fetch`, and `push`, SSH sign-in, and
    dropping reviewed timelines once a host shows it has them, and
-   `butter redact --remote` for events already pushed. Left: splitting large
-   pushes, and a first run against the toasty.sh host. Converting to and from Git remains a separate tool.
+   `butter redact --remote` for events already pushed, and splitting pushes
+   larger than a host accepts. Left: a first run against the toasty.sh
+   host. Converting to and from Git remains a separate tool.
 
 ## Open questions
 

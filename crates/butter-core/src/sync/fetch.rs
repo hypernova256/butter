@@ -82,7 +82,12 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
         .max_fetch_gib
         .unwrap_or(DEFAULT_MAX_FETCH_GIB);
     let mut budget = gib.saturating_mul(1 << 30);
-    let bookmarks = client.bookmarks()?;
+    // Other people's split pushes in progress aren't anyone's work yet.
+    let bookmarks: BTreeMap<String, ObjectId> = client
+        .bookmarks()?
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with(super::push::UPLOAD_PREFIX))
+        .collect();
     let view = repo.view();
     let before = view
         .remote_bookmarks

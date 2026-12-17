@@ -356,6 +356,22 @@ impl Store {
         Ok(ids)
     }
 
+    /// How many bytes an object takes compressed, which is close to what it
+    /// takes in a pack.
+    pub fn stored_size(&self, id: &ObjectId) -> Result<u64> {
+        let path = self
+            .staged()
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| self.object_path(id));
+        fs::metadata(&path)
+            .map(|metadata| metadata.len())
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::NotFound => StoreError::NotFound(*id),
+                _ => io_error(format!("reading {}", path.display()))(err),
+            })
+    }
+
     /// The kind of a stored object, from the first decompressed byte only,
     /// so it's cheap even for a large blob. Staged objects count. It
     /// doesn't check the object's hash; [`Store::check`] does.

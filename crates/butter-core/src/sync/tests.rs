@@ -31,8 +31,11 @@ struct Recorded {
 }
 
 /// A scripted answer: status, content type, body, and whether it claims a
-/// content encoding.
+/// content encoding. A status of 0 means: answer a push by showing every
+/// bookmark in its header where it was sent.
 type Answer = (u16, &'static str, Vec<u8>, bool);
+
+const ECHO_PUSH: u16 = 0;
 
 /// Scripted answers, in order, and the requests received.
 #[derive(Default)]
@@ -59,6 +62,10 @@ impl Script {
         self
     }
 
+    fn echo_push(self) -> Self {
+        self.raw(ECHO_PUSH, "application/json", Vec::new(), false)
+    }
+
     fn pack(self, pack: Vec<u8>) -> Self {
         self.raw(200, "application/x-butter-pack", pack, false)
     }
@@ -81,11 +88,23 @@ impl Transport for Script {
             headers: request.headers,
             body,
         });
-        let (status, content_type, body, encoded) = self
+        let (mut status, content_type, mut body, encoded) = self
             .answers
             .borrow_mut()
             .pop_front()
             .expect("the test scripted an answer for every request");
+        if status == ECHO_PUSH {
+            let recorded = self.requests.borrow();
+            let (header, _) = read_push(&recorded.last().unwrap().body);
+            let mut bookmarks = serde_json::Map::new();
+            for update in header["bookmarks"].as_array().unwrap() {
+                if let Some(new) = update["new"].as_str() {
+                    bookmarks.insert(update["name"].as_str().unwrap().to_owned(), json!(new));
+                }
+            }
+            status = 200;
+            body = json!({"bookmarks": bookmarks}).to_string().into_bytes();
+        }
         Ok(Response {
             status,
             content_type: content_type.to_owned(),
@@ -911,4 +930,190 @@ fn a_segment_id_that_could_inject_a_line_is_refused() {
     let client = signed_in(&script, "mohammad");
     let err = super::redact::plan(&repo, &client, &change, 0).unwrap_err();
     assert!(err.to_string().contains("malformed timeline"), "{err}");
+}
+
+fn info_with_limit(max_push_bytes: u64) -> Value {
+    json!({"protocol": 1, "limits": {
+        "max_object_bytes": 67108864, "max_push_bytes": max_push_bytes,
+        "max_pack_objects": 10000000, "max_timeline_bytes": 16777216
+    }})
+}
+
+/// A repository with `count` commits in a line, each adding a file of
+/// `size` bytes that doesn't compress, with `main` on the last.
+fn repo_with_history(dir: &std::path::Path, count: usize, size: usize) -> (Repo, ObjectId) {
+    let mut repo = Repo::init(dir, None).unwrap();
+    for index in 0..count {
+        let mut contents = Vec::with_capacity(size);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&index.to_be_bytes());
+        let mut reader = hasher.finalize_xof();
+        contents.resize(size, 0);
+        reader.fill(&mut contents);
+        std::fs::write(dir.join(format!("file{index}")), contents).unwrap();
+        snapshot(&mut repo).unwrap();
+        crate::rewrite::new_commit(&mut repo, String::new()).unwrap();
+    }
+    let parent = repo
+        .read_commit(&repo.working_copy_commit_id().unwrap())
+        .unwrap()
+        .parents[0];
+    bookmark::set(&mut repo, "main", parent).unwrap();
+    (repo, parent)
+}
+
+#[test]
+fn a_push_too_large_for_the_host_goes_in_parts_held_by_upload_bookmarks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, main) = repo_with_history(dir.path(), 5, 4000);
+    let limit = 10_000;
+    let script = Script::default()
+        .json(200, info_with_limit(limit))
+        .echo_push()
+        .echo_push()
+        .echo_push()
+        .echo_push()
+        .echo_push();
+    let client = Client::new(&script, base());
+    push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+
+    let requests = script.requests.borrow();
+    let pushes: Vec<(Value, Vec<Entry>, usize)> = requests
+        .iter()
+        .filter(|request| request.url.ends_with("/push"))
+        .map(|request| {
+            let (header, entries) = read_push(&request.body);
+            (header, entries, request.body.len())
+        })
+        .collect();
+    assert!(pushes.len() >= 3, "parts, the real update, and the cleanup");
+    let names = |header: &Value| -> Vec<String> {
+        header["bookmarks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|update| update["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (parts, rest) = pushes.split_at(pushes.len() - 2);
+    for (header, _, size) in parts {
+        assert!(*size as u64 <= limit, "a part of {size} bytes");
+        assert!(
+            names(header)
+                .iter()
+                .all(|name| name.starts_with(push::UPLOAD_PREFIX))
+        );
+        assert!(
+            header["bookmarks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|u| u["old"].is_null())
+        );
+    }
+    // The real bookmark moves once, then the uploads are deleted.
+    assert_eq!(names(&rest[0].0), ["main"]);
+    assert_eq!(rest[0].0["bookmarks"][0]["new"], main.to_hex());
+    let deleted = &rest[1].0["bookmarks"];
+    assert!(
+        deleted
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| u["new"].is_null())
+    );
+    assert_eq!(
+        deleted.as_array().unwrap().len(),
+        parts.iter().map(|(h, _, _)| names(h).len()).sum::<usize>()
+    );
+
+    // Every object went exactly once.
+    let mut ids = Vec::new();
+    for (_, entries, _) in &pushes {
+        for entry in entries {
+            if let Entry::Object { id, .. } = entry {
+                ids.push(*id);
+            }
+        }
+    }
+    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len());
+    assert!(unique.contains(&main));
+
+    // Upload bookmarks aren't recorded, and none are left to delete.
+    let recorded = &repo.view().remote_bookmarks["origin"];
+    assert_eq!(recorded.keys().collect::<Vec<_>>(), ["main"]);
+    let state: Value =
+        serde_json::from_slice(&std::fs::read(repo.repo_dir().join("sync/origin.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["uploads"], json!({}));
+}
+
+#[test]
+fn a_commit_larger_than_the_host_accepts_is_refused_up_front() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, _) = repo_with_history(dir.path(), 1, 20_000);
+    let script = Script::default().json(200, info_with_limit(10_000));
+    let err = push::push(
+        &mut repo,
+        "origin",
+        &Client::new(&script, base()),
+        &["main".to_owned()],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("alone adds"), "{err}");
+    assert_eq!(script.requests.borrow().len(), 1, "nothing was pushed");
+}
+
+#[test]
+fn upload_bookmarks_an_interrupted_push_left_are_deleted_next_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, main) = repo_with_history(dir.path(), 5, 4000);
+    // Only the first part goes through.
+    let script = Script::default()
+        .json(200, info_with_limit(10_000))
+        .echo_push()
+        .json(
+            500,
+            json!({"error": {"code": "internal", "message": "down"}}),
+        );
+    assert!(
+        push::push(
+            &mut repo,
+            "origin",
+            &Client::new(&script, base()),
+            &["main".to_owned()]
+        )
+        .is_err()
+    );
+    let leftover = {
+        let requests = script.requests.borrow();
+        let (header, _) = read_push(&requests[1].body);
+        header["bookmarks"][0].clone()
+    };
+
+    let mut on_host = serde_json::Map::new();
+    on_host.insert(
+        leftover["name"].as_str().unwrap().to_owned(),
+        leftover["new"].clone(),
+    );
+    let script = Script::default()
+        .json(200, info_with_limit(1_000_000))
+        .json(200, json!({"bookmarks": on_host}))
+        .json(200, json!({"bookmarks": {}}))
+        .json(200, bookmarks_json(&main));
+    push::push(
+        &mut repo,
+        "origin",
+        &Client::new(&script, base()),
+        &["main".to_owned()],
+    )
+    .unwrap();
+    let requests = script.requests.borrow();
+    let (cleanup, _) = read_push(&requests[2].body);
+    assert_eq!(
+        cleanup,
+        json!({"bookmarks": [{"name": leftover["name"], "old": leftover["new"], "new": null}]})
+    );
 }
