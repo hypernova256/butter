@@ -1,0 +1,190 @@
+mod common;
+
+use std::io::Write;
+use std::process::Stdio;
+
+use common::TestRepo;
+use serde_json::{Value, json};
+
+/// Runs `butter hook <args>` with `payload` on standard input, and returns
+/// its exit success and standard error.
+fn hook(repo: &TestRepo, args: &[&str], payload: &str) -> (bool, String) {
+    let mut full_args = vec!["hook"];
+    full_args.extend_from_slice(args);
+    let mut child = repo
+        .std_command(&full_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn claude(repo: &TestRepo, payload: Value) {
+    let (ok, stderr) = hook(repo, &["claude-code"], &payload.to_string());
+    assert!(ok && stderr.is_empty(), "{stderr}");
+}
+
+fn timeline(repo: &TestRepo) -> Vec<Value> {
+    let output = repo.butter(&["timeline", "--json"]);
+    serde_json::from_str::<Value>(&output)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn records_a_claude_code_session() {
+    let repo = TestRepo::new();
+    let cwd = repo.root.to_str().unwrap();
+    let common = |event: &str| json!({"session_id": "ses_1", "cwd": cwd, "hook_event_name": event});
+
+    repo.write("notes.txt", "written by hand before the prompt");
+    let mut prompt = common("UserPromptSubmit");
+    prompt["prompt"] = json!("Add a greeting");
+    claude(&repo, prompt);
+
+    repo.write("hello.txt", "hello");
+    let mut tool = common("PostToolUse");
+    tool["tool_name"] = json!("Write");
+    tool["tool_input"] = json!({"file_path": "hello.txt", "content": "hello"});
+    tool["tool_response"] = json!({"secret": "tool output is never recorded"});
+    claude(&repo, tool);
+
+    let mut stop = common("Stop");
+    stop["last_assistant_message"] = json!("I added hello.txt.");
+    claude(&repo, stop);
+
+    // Events butter doesn't record are ignored.
+    claude(&repo, common("Notification"));
+
+    let events = timeline(&repo);
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        ["edit", "marker", "prompt", "tool", "edit", "reply"],
+        "{events:#?}"
+    );
+
+    assert_eq!(events[0]["actor"]["type"], "person");
+    assert_eq!(events[0]["files"][0]["path"], "notes.txt");
+    assert_eq!(events[2]["text"], "Add a greeting");
+    assert_eq!(events[2]["actor"]["name"], "Test User");
+    assert_eq!(events[3]["tool"], "Write");
+    assert_eq!(events[3]["actor"]["harness"], "claude-code");
+    assert_eq!(events[3]["actor"]["session"], "ses_1");
+    assert_eq!(events[4]["actor"]["type"], "agent");
+    assert_eq!(events[4]["files"][0]["path"], "hello.txt");
+    assert_eq!(events[5]["text"], "I added hello.txt.");
+    let all = serde_json::to_string(&events).unwrap();
+    assert!(!all.contains("never recorded"), "tool output leaked: {all}");
+
+    let text = repo.butter(&["timeline"]);
+    assert!(
+        text.contains("Person: Test User <test@example.com>"),
+        "{text}"
+    );
+    assert!(text.contains("Agent:  claude-code, ses_1"), "{text}");
+    assert!(text.contains("── turn ──"), "{text}");
+    assert!(text.contains("tool: Write {"), "{text}");
+    assert!(text.contains("edit: A hello.txt"), "{text}");
+}
+
+#[test]
+fn records_butter_events_from_plugins() {
+    let repo = TestRepo::new();
+    repo.butter(&[
+        "workspace",
+        "add",
+        "agent1",
+        "--agent",
+        "Builder",
+        "--model",
+        "gpt-6",
+    ]);
+    let path = repo.butter(&["w", "path", "agent1"]);
+    let cwd = path.trim_end();
+
+    let send = |payload: Value| {
+        let (ok, stderr) = hook(&repo, &["event"], &payload.to_string());
+        assert!(ok && stderr.is_empty(), "{stderr}");
+    };
+    send(
+        json!({"event": "prompt", "text": "Refactor", "harness": "opencode", "session": "s9", "cwd": cwd}),
+    );
+    std::fs::write(format!("{cwd}/lib.rs"), "fn main() {}").unwrap();
+    send(
+        json!({"event": "tool", "tool": "edit", "input": {"path": "lib.rs"}, "harness": "opencode", "cwd": cwd}),
+    );
+    send(json!({"event": "reply", "text": "Done", "harness": "opencode", "cwd": cwd}));
+
+    let output = repo.butter(&["-R", cwd, "timeline", "--json"]);
+    let events: Vec<Value> = serde_json::from_str(&output).unwrap();
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["marker", "prompt", "tool", "edit", "reply"]);
+    // The workspace's recorded agent fills in what the plugin didn't send.
+    assert_eq!(events[2]["actor"]["name"], "Builder");
+    assert_eq!(events[2]["actor"]["model"], "gpt-6");
+    assert_eq!(events[2]["actor"]["harness"], "opencode");
+    assert_eq!(events[2]["input"], "{\"path\":\"lib.rs\"}");
+
+    // The default workspace's timeline is untouched.
+    assert!(timeline(&repo).is_empty());
+}
+
+#[test]
+fn hooks_never_fail_the_agent() {
+    let repo = TestRepo::empty();
+    let outside = json!({"cwd": repo.root.to_str().unwrap(), "hook_event_name": "Stop"});
+    let (ok, stderr) = hook(&repo, &["claude-code"], &outside.to_string());
+    assert!(ok && stderr.is_empty(), "{stderr}");
+
+    let repo = TestRepo::new();
+    let (ok, stderr) = hook(&repo, &["claude-code"], "not json");
+    assert!(ok);
+    assert!(stderr.contains("isn't JSON"), "{stderr}");
+    let (ok, stderr) = hook(&repo, &["event"], &json!({"event": "dance"}).to_string());
+    assert!(ok);
+    assert!(stderr.contains("unknown event"), "{stderr}");
+}
+
+#[test]
+fn notes_and_marks_go_in_the_timeline() {
+    let repo = TestRepo::new();
+    repo.butter(&["mark", "step one"]);
+    repo.write("a.txt", "a");
+    repo.butter(&["note", "Wrote a"]);
+    let events = timeline(&repo);
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["marker", "edit", "summary"]);
+    assert_eq!(events[2]["text"], "Wrote a");
+
+    let text = repo.butter(&["timeline"]);
+    assert!(text.contains("── step one ──"), "{text}");
+}
+
+#[test]
+fn setup_prints_instructions_for_each_harness() {
+    let repo = TestRepo::new();
+    for (harness, needle) in [
+        ("claude-code", "\"args\": [\"hook\", \"claude-code\"]"),
+        ("codex", "butter hook codex"),
+        ("opencode", "Plugin.define"),
+        ("pi", "pi.on(\"agent_end\""),
+    ] {
+        let output = repo.butter(&["hook", "setup", harness]);
+        assert!(output.contains(needle), "{harness}: {output}");
+    }
+}

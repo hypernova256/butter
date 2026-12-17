@@ -1,0 +1,217 @@
+use std::io::Write;
+
+use anyhow::Result;
+use butter_core::Repo;
+use butter_core::diff::diff_trees;
+use butter_core::revision::resolve;
+use butter_core::timeline::{contributors, events};
+use butter_store::{Actor, Event, EventKind};
+use serde::Serialize;
+
+use crate::ui;
+
+/// Show the prompts, replies, tool calls, and edits behind a change.
+#[derive(clap::Args)]
+pub struct Args {
+    /// The commit whose change to show.
+    #[arg(short, long, default_value = "@")]
+    revision: String,
+
+    /// Print JSON with the full text of every event.
+    #[arg(long)]
+    json: bool,
+}
+
+/// The longest text shown per event in the text view.
+const PREVIEW_LEN: usize = 120;
+
+pub fn run(global: &ui::Global, args: Args) -> Result<()> {
+    let repo = ui::open_repo(global)?;
+    let id = resolve(&repo, &args.revision)?;
+    let commit = repo.read_commit(&id)?;
+    let events = events(&repo, &commit.change_id)?;
+    let mut out = ui::stdout();
+
+    if args.json {
+        let entries = events
+            .iter()
+            .map(|event| json_event(&repo, event))
+            .collect::<Result<Vec<_>>>()?;
+        serde_json::to_writer_pretty(&mut out, &entries)?;
+        writeln!(out)?;
+        out.flush()?;
+        return Ok(());
+    }
+
+    writeln!(out, "Change {}", ui::commit_line(&repo, &id)?)?;
+    let who = contributors(&events);
+    for (name, email) in &who.people {
+        writeln!(out, "Person: {}", ui::author(&person(name, email)))?;
+    }
+    for agent in &who.agents {
+        writeln!(out, "Agent:  {}", ui::agent(agent))?;
+    }
+    if events.is_empty() {
+        writeln!(out, "No events recorded.")?;
+    }
+    for event in &events {
+        if let EventKind::Marker { label } = &event.kind {
+            writeln!(out, "── {} ──", ui::printable(label))?;
+            continue;
+        }
+        let (kind, text) = describe(&repo, &event.kind)?;
+        writeln!(
+            out,
+            "{}  {:<12} {kind}: {}",
+            ui::format_time(&event.time),
+            ui::printable(&actor_name(&event.actor)),
+            preview(&text)
+        )?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn person(name: &str, email: &str) -> butter_store::Signature {
+    butter_store::Signature {
+        name: name.to_owned(),
+        email: email.to_owned(),
+        timestamp: butter_store::Timestamp {
+            millis: 0,
+            tz_offset_minutes: 0,
+        },
+    }
+}
+
+fn actor_name(actor: &Actor) -> String {
+    match actor {
+        Actor::Person { name, email } if name.is_empty() => email.clone(),
+        Actor::Person { name, .. } => name.clone(),
+        Actor::Agent(agent) if !agent.name.is_empty() => agent.name.clone(),
+        Actor::Agent(agent) => agent.harness.clone(),
+    }
+}
+
+/// The event's kind and its text, with an edit described by its changed
+/// files.
+fn describe(repo: &Repo, kind: &EventKind) -> Result<(&'static str, String)> {
+    Ok(match kind {
+        EventKind::Prompt { text } => ("prompt", text.clone()),
+        EventKind::Reply { text } => ("reply", text.clone()),
+        EventKind::Summary { text } => ("summary", text.clone()),
+        EventKind::Marker { label } => ("marker", label.clone()),
+        EventKind::ToolCall { tool, input } => ("tool", format!("{tool} {input}")),
+        EventKind::Edit { before, after } => {
+            let files: Vec<String> = diff_trees(repo.store(), before, after)?
+                .iter()
+                .map(|change| {
+                    format!(
+                        "{} {}",
+                        change.status_letter(),
+                        String::from_utf8_lossy(&change.path)
+                    )
+                })
+                .collect();
+            ("edit", files.join(", "))
+        }
+    })
+}
+
+/// The first line of `text`, cut to fit.
+fn preview(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    let mut shown: String = line.chars().take(PREVIEW_LEN).collect();
+    if shown.len() < text.len() {
+        shown.push('…');
+    }
+    ui::printable(&shown)
+}
+
+#[derive(Serialize)]
+struct JsonEvent {
+    time_millis: i64,
+    tz_offset_minutes: i16,
+    actor: JsonActor,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<Vec<JsonFile>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum JsonActor {
+    Person {
+        name: String,
+        email: String,
+    },
+    Agent {
+        name: String,
+        model: String,
+        harness: String,
+        session: String,
+    },
+}
+
+#[derive(Serialize)]
+struct JsonFile {
+    path: String,
+    status: &'static str,
+}
+
+fn json_event(repo: &Repo, event: &Event) -> Result<JsonEvent> {
+    let actor = match &event.actor {
+        Actor::Person { name, email } => JsonActor::Person {
+            name: name.clone(),
+            email: email.clone(),
+        },
+        Actor::Agent(agent) => JsonActor::Agent {
+            name: agent.name.clone(),
+            model: agent.model.clone(),
+            harness: agent.harness.clone(),
+            session: agent.session.clone(),
+        },
+    };
+    let mut entry = JsonEvent {
+        time_millis: event.time.millis,
+        tz_offset_minutes: event.time.tz_offset_minutes,
+        actor,
+        kind: "",
+        text: None,
+        tool: None,
+        input: None,
+        files: None,
+    };
+    match &event.kind {
+        EventKind::Prompt { text } => (entry.kind, entry.text) = ("prompt", Some(text.clone())),
+        EventKind::Reply { text } => (entry.kind, entry.text) = ("reply", Some(text.clone())),
+        EventKind::Summary { text } => (entry.kind, entry.text) = ("summary", Some(text.clone())),
+        EventKind::Marker { label } => (entry.kind, entry.text) = ("marker", Some(label.clone())),
+        EventKind::ToolCall { tool, input } => {
+            entry.kind = "tool";
+            entry.tool = Some(tool.clone());
+            entry.input = Some(input.clone());
+        }
+        EventKind::Edit { before, after } => {
+            entry.kind = "edit";
+            let files = diff_trees(repo.store(), before, after)?
+                .iter()
+                .map(|change| JsonFile {
+                    path: String::from_utf8_lossy(&change.path).into_owned(),
+                    status: match change.status_letter() {
+                        'A' => "added",
+                        'D' => "deleted",
+                        _ => "modified",
+                    },
+                })
+                .collect();
+            entry.files = Some(files);
+        }
+    }
+    Ok(entry)
+}
