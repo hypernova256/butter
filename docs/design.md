@@ -312,7 +312,9 @@ it's you counts too:
   `share/polkit-1/rules.d/00-butter.rules`, and name the helper and pkexec
   in `/etc/butter/butter.toml` with `[review] helper = "..."` and
   `pkexec = "..."`. Then run `butter review --setup` to make your key and
-  print its reviewer entry, which says `signer = "system-password"`. Such
+  print its reviewer entry, which says `signer = "system-password"`. The
+  rules file needs polkit 0.106 or later; older systems only get the
+  action's defaults. Such
   entries count only in the root-owned system config, since only root can
   vouch that the key is out of your reach. Setting up PAM to accept a
   fingerprint through fprintd makes this stronger, since a fingerprint can't
@@ -394,14 +396,19 @@ no positions. Tool input is JSON, so its strings are also scanned decoded,
 and a secret is found as it would be in the command itself.
 
 `butter unredact <event> <rule>` signs a statement that an auto-redacted
-finding isn't a secret, and the timeline shows it again. Only the author can
+finding isn't a secret, and the timeline shows it again. The statement
+names the finding by its rule and a hash of the matched text, so it can't
+approve a different secret later put in the same place. When a rule found
+several things in an event, `--which` picks one, and the text is shown
+before signing. Only the author can
 unredact before a push, because only the author's machine has the original.
 It needs a reviewer's signature, so an agent can't use it to push a real
 secret.
 
 Reviewers can redact anything else while reviewing: `butter redact <event>`
-deletes an event's text from the local timeline and appends a signed
-redaction, so the timeline shows who removed something and when. A
+deletes an event's text from the local timeline, and from damaged copies
+kept for recovery, and appends a signed redaction, so the timeline shows who
+removed something and when. A
 redaction or unredaction whose signature doesn't check out is shown as such
 and ignored. Event numbers come from `butter timeline`.
 
@@ -591,6 +598,11 @@ fixed before sync brings in other people's trees.
   `/etc/butter/butter.toml` it wrote looks owned by root. Local checks are
   for the person's own commands; any decision that matters, such as whether
   a push may land, must be made by the host with its own reviewer list.
+- Redactions and unredactions name events by their position in the
+  timeline. Anyone who can rewrite the journal can move events, so a
+  `[redacted]` event put at a redacted position shows as removed by that
+  reviewer. Sync must decide whether positions match on the host or bind
+  marks to something stable.
 - A key in `/var/lib/butter-review-keys` belongs to a user ID. If the user
   is deleted and the ID reused, the new account gets the old key, so delete
   the key with the user.
