@@ -11,6 +11,8 @@ use assert_cmd::Command;
 pub struct TestRepo {
     _dir: tempfile::TempDir,
     pub root: PathBuf,
+    /// The home directory butter sees, which holds the workspaces folder.
+    pub home: PathBuf,
     config_home: PathBuf,
 }
 
@@ -20,7 +22,9 @@ impl TestRepo {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         let config_home = dir.path().join("config");
+        let home = dir.path().join("home");
         fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(config_home.join("butter")).unwrap();
         fs::write(
             config_home.join("butter/butter.toml"),
@@ -30,6 +34,7 @@ impl TestRepo {
         Self {
             _dir: dir,
             root,
+            home,
             config_home,
         }
     }
@@ -39,6 +44,20 @@ impl TestRepo {
         let repo = Self::empty();
         repo.butter(&["init"]);
         repo
+    }
+
+    /// Runs butter in `dir` instead of the repository root.
+    pub fn butter_in(&self, dir: &Path, args: &[&str]) -> String {
+        let mut command = self.std_command(args);
+        command.current_dir(dir);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "butter {args:?} in {} failed:\n{}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
     }
 
     pub fn command(&self, args: &[&str]) -> Command {
@@ -52,7 +71,7 @@ impl TestRepo {
             .args(args)
             .current_dir(&self.root)
             .env("XDG_CONFIG_HOME", &self.config_home)
-            .env_remove("HOME");
+            .env("HOME", &self.home);
         command
     }
 

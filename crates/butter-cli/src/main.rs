@@ -26,6 +26,8 @@ enum Command {
     Op(commands::op::Args),
     Status(commands::status::Args),
     Undo(commands::undo::Args),
+    #[command(alias = "w")]
+    Workspace(commands::workspace::Args),
 }
 
 fn main() -> ExitCode {
@@ -39,6 +41,7 @@ fn main() -> ExitCode {
         Command::Op(args) => commands::op::run(&cli.global, args),
         Command::Status(args) => commands::status::run(&cli.global, args),
         Command::Undo(args) => commands::undo::run(&cli.global, args),
+        Command::Workspace(args) => commands::workspace::run(&cli.global, args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
