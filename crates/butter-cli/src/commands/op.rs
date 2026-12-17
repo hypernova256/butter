@@ -30,18 +30,15 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
 
 fn log(global: &ui::Global, limit: Option<usize>) -> Result<()> {
     let repo = ui::open_repo(global)?;
-    let operations = butter_core::operation::log(&repo)?;
+    let operations = butter_core::operation::walk(&repo).take(limit.unwrap_or(usize::MAX));
     let mut out = ui::stdout();
-    for (index, (id, operation)) in operations
-        .iter()
-        .take(limit.unwrap_or(usize::MAX))
-        .enumerate()
-    {
+    for (index, entry) in operations.enumerate() {
+        let (id, operation) = entry?;
         let marker = if index == 0 { '@' } else { '○' };
         writeln!(
             out,
             "{marker}  {} {}@{} {}",
-            ui::short_commit_id(id),
+            ui::short_commit_id(&id),
             ui::printable(&operation.user),
             ui::printable(&operation.host),
             ui::format_time(&operation.time),
