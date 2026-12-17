@@ -15,16 +15,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    Describe(commands::describe::Args),
     Init(commands::init::Args),
     Log(commands::log::Args),
+    New(commands::new::Args),
     Status(commands::status::Args),
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        Command::Describe(args) => commands::describe::run(args),
         Command::Init(args) => commands::init::run(args),
         Command::Log(args) => commands::log::run(args),
+        Command::New(args) => commands::new::run(args),
         Command::Status(args) => commands::status::run(args),
     };
     match result {
