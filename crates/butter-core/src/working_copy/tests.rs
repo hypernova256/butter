@@ -582,3 +582,45 @@ fn snapshots_record_edits_and_events_in_the_timeline() {
     crate::operation::undo(&mut repo).unwrap();
     assert_eq!(crate::timeline::events(&repo, &change).unwrap().len(), 3);
 }
+
+#[test]
+fn a_snapshot_saves_a_state_from_before_in_the_current_form() {
+    use butter_store::encoding::Writer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, "a.txt", "a");
+    snapshot(&mut repo).unwrap();
+    let state = State::load(repo.workspace_dir()).unwrap();
+
+    // The same state, as version 2 wrote it.
+    let mut whole = Writer::default();
+    whole.u8(2);
+    whole.object_id(&state.commit_id);
+    whole.object_id(&state.tree_id);
+    whole.i64(state.snapshot_time_ns);
+    whole.length(state.files.len());
+    for (path, file) in &state.files {
+        whole.bytes(path);
+        whole.u8(file.kind.tag());
+        whole.u64(file.size);
+        whole.i64(file.mtime_ns);
+        whole.i64(file.ctime_ns);
+        whole.u64(file.inode);
+        whole.object_id(&file.id);
+    }
+    fs::write(
+        repo.workspace_dir().join("working_copy/state"),
+        whole.into_bytes(),
+    )
+    .unwrap();
+    assert!(!state::is_current_form(repo.workspace_dir()));
+
+    snapshot(&mut repo).unwrap();
+    assert!(state::is_current_form(repo.workspace_dir()));
+    assert_eq!(
+        State::load(repo.workspace_dir()).unwrap().files,
+        state.files
+    );
+}

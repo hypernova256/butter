@@ -9,7 +9,7 @@ use butter_store::{Actor, Commit, Event, ObjectId, View};
 
 pub(crate) use checkout::CHECKOUT_TMP_DIR;
 pub use scan::{Skipped, write_tree};
-pub use state::{FileState, State};
+pub use state::{FileState, State, StateIndex};
 pub use state::{load_watch_token, save_watch_token};
 
 use self::checkout::Expect;
@@ -90,7 +90,13 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
         (Some(_), Some((_, full_scan))) => *full_scan,
         _ => now,
     };
-    let snapshot = snapshot_scanning(repo, recording, changed)?;
+    let snapshot = match changed.and_then(scan::Scope::new) {
+        Some(scope) => match watched_index(repo)? {
+            Some(index) => snapshot_watched(repo, recording, index, scope)?,
+            None => snapshot_scanning(repo, recording)?,
+        },
+        None => snapshot_scanning(repo, recording)?,
+    };
     // Saved after the state, so a crash between leaves an older token,
     // whose answer lists more than needed, never less.
     save_watch_token(repo.workspace_dir(), token.as_ref(), full_scan);
@@ -100,13 +106,50 @@ pub fn snapshot_with(repo: &mut Repo, recording: Recording) -> Result<Snapshot> 
     })
 }
 
-/// Snapshots, scanning only `changed` and what's under them if a watcher
-/// listed what changed.
-fn snapshot_scanning(
+/// The saved state, opened for a snapshot of only what a watcher saw
+/// change, if nothing calls for more: no checkout stopped partway, the
+/// state is in the current form, and it belongs to the working-copy commit.
+fn watched_index(repo: &Repo) -> Result<Option<StateIndex>> {
+    if Journal::load(repo.workspace_dir())?.is_some() {
+        return Ok(None);
+    }
+    let Some(index) = StateIndex::open(repo.workspace_dir())? else {
+        return Ok(None);
+    };
+    Ok((index.commit_id == repo.working_copy_commit_id()?).then_some(index))
+}
+
+/// Snapshots by looking only at the paths in `scope`, and saving only what
+/// changed.
+fn snapshot_watched(
     repo: &mut Repo,
     recording: Recording,
-    changed: Option<Vec<Vec<u8>>>,
+    index: StateIndex,
+    scope: scan::Scope,
 ) -> Result<Snapshot> {
+    let changes = scan::scan_scope(repo.store(), repo.root(), &index, scope)?;
+    let commit_id = index.commit_id;
+    let (operation, new_commit_id, events) =
+        record_tree(repo, commit_id, changes.tree_id, recording)?;
+    if !changes.files.is_empty() || new_commit_id != commit_id {
+        index.save(
+            repo.workspace_dir(),
+            new_commit_id,
+            changes.tree_id,
+            changes.time_ns,
+            changes.files,
+        )?;
+    }
+    Ok(Snapshot {
+        operation,
+        skipped: changes.skipped,
+        timeline_error: record_events(repo, &events),
+        watched: false,
+    })
+}
+
+/// Snapshots by scanning every file.
+fn snapshot_scanning(repo: &mut Repo, recording: Recording) -> Result<Snapshot> {
     if let Some(journal) = Journal::load(repo.workspace_dir())? {
         // The files are partway between two trees. Finish moving them, so
         // the half-updated files are never recorded as edits.
@@ -115,11 +158,7 @@ fn snapshot_scanning(
     let state = State::load(repo.workspace_dir())?;
     let previous_commit = state.commit_id;
     let previous_tree = state.tree_id;
-    let scope = changed.and_then(scan::Scope::new);
-    let scan = match scope {
-        Some(scope) => scan::scan_scope(repo.store(), repo.root(), state, scope)?,
-        None => scan::scan(repo.store(), repo.root(), state)?,
-    };
+    let scan = scan::scan(repo.store(), repo.root(), state)?;
 
     let commit_id = repo.working_copy_commit_id()?;
     if previous_commit != commit_id && scan.tree_id == previous_tree {
@@ -146,38 +185,11 @@ fn snapshot_scanning(
         });
     }
 
-    let commit = repo.read_commit(&commit_id)?;
-    let mut new_commit_id = commit_id;
-    let mut operation = None;
-    let events: Vec<Event> = if scan.tree_id != commit.tree {
-        let edit = timeline::edit_event(recording.editor, commit.tree, scan.tree_id);
-        let rewritten = Commit {
-            tree: scan.tree_id,
-            committer: repo.signature(),
-            ..commit
-        };
-        new_commit_id = repo.store().write(&rewritten)?;
-        let workspace = repo.workspace_name().to_owned();
-        operation = Some(repo.transact("snapshot working copy", None, |view| {
-            // A snapshot rewrites the same change, so its bookmarks follow.
-            view.move_bookmarks(&commit_id, &new_commit_id);
-            move_workspace(view, &workspace, commit_id, new_commit_id)
-        })?);
-        recording
-            .before_edit
-            .into_iter()
-            .chain([edit])
-            .chain(recording.after_edit)
-            .collect()
-    } else {
-        recording
-            .before_edit
-            .into_iter()
-            .chain(recording.after_edit)
-            .collect()
-    };
-
-    if scan.changed || new_commit_id != previous_commit {
+    let (operation, new_commit_id, events) = record_tree(repo, commit_id, scan.tree_id, recording)?;
+    // An older form is saved in the current one, so the next snapshot can
+    // read just what a watcher says changed.
+    let upgrade = !state::is_current_form(repo.workspace_dir());
+    if scan.changed || new_commit_id != previous_commit || upgrade {
         State {
             commit_id: new_commit_id,
             tree_id: scan.tree_id,
@@ -197,6 +209,48 @@ fn snapshot_scanning(
     })
 }
 
+/// Records `tree_id`, the files as scanned, in the working-copy commit
+/// `commit_id` if they differ from its tree: rewrites the commit, and moves
+/// the workspace and its bookmarks in one operation. Returns the operation,
+/// the commit now checked out, and the events to record, with the edit
+/// among them.
+fn record_tree(
+    repo: &mut Repo,
+    commit_id: ObjectId,
+    tree_id: ObjectId,
+    recording: Recording,
+) -> Result<(Option<ObjectId>, ObjectId, Vec<Event>)> {
+    let commit = repo.read_commit(&commit_id)?;
+    if tree_id == commit.tree {
+        let events = recording
+            .before_edit
+            .into_iter()
+            .chain(recording.after_edit)
+            .collect();
+        return Ok((None, commit_id, events));
+    }
+    let edit = timeline::edit_event(recording.editor, commit.tree, tree_id);
+    let rewritten = Commit {
+        tree: tree_id,
+        committer: repo.signature(),
+        ..commit
+    };
+    let new_commit_id = repo.store().write(&rewritten)?;
+    let workspace = repo.workspace_name().to_owned();
+    let operation = repo.transact("snapshot working copy", None, |view| {
+        // A snapshot rewrites the same change, so its bookmarks follow.
+        view.move_bookmarks(&commit_id, &new_commit_id);
+        move_workspace(view, &workspace, commit_id, new_commit_id)
+    })?;
+    let events = recording
+        .before_edit
+        .into_iter()
+        .chain([edit])
+        .chain(recording.after_edit)
+        .collect();
+    Ok((Some(operation), new_commit_id, events))
+}
+
 /// Records `events` in the working-copy change's timeline, if there are any,
 /// and returns why that failed, if it did.
 fn record_events(repo: &Repo, events: &[Event]) -> Option<String> {
@@ -214,9 +268,12 @@ fn record_events(repo: &Repo, events: &[Event]) -> Option<String> {
 /// this after an operation that moves the working copy to another tree, once
 /// the operation is recorded, so a crash can't lose track of the files.
 pub fn update_files(repo: &Repo) -> Result<()> {
-    let mut state = State::load(repo.workspace_dir())?;
     let commit_id = repo.working_copy_commit_id()?;
     let tree_id = repo.read_commit(&commit_id)?.tree;
+    if set_commit_if_same_tree(repo, commit_id, tree_id)? {
+        return Ok(());
+    }
+    let mut state = State::load(repo.workspace_dir())?;
     if state.tree_id == tree_id {
         state.commit_id = commit_id;
         return state.save(repo.workspace_dir());
@@ -272,11 +329,35 @@ fn finish_checkout(repo: &Repo, journal: &Journal, expect: Expect) -> Result<()>
 /// Records that the working copy now belongs to the view's working-copy
 /// commit, after an operation that changed the commit but not its tree.
 pub(crate) fn record_unchanged_tree(repo: &Repo) -> Result<()> {
-    let mut state = State::load(repo.workspace_dir())?;
     let commit_id = repo.working_copy_commit_id()?;
-    debug_assert_eq!(repo.read_commit(&commit_id)?.tree, state.tree_id);
+    let tree_id = repo.read_commit(&commit_id)?.tree;
+    if set_commit_if_same_tree(repo, commit_id, tree_id)? {
+        return Ok(());
+    }
+    let mut state = State::load(repo.workspace_dir())?;
+    debug_assert_eq!(tree_id, state.tree_id);
     state.commit_id = commit_id;
     state.save(repo.workspace_dir())
+}
+
+/// Records that the files on disk belong to `commit_id`, if they're
+/// recorded as `tree_id` already and the state is in the current form,
+/// rewriting only the small part of it. Returns whether it did.
+fn set_commit_if_same_tree(repo: &Repo, commit_id: ObjectId, tree_id: ObjectId) -> Result<bool> {
+    match StateIndex::open(repo.workspace_dir())? {
+        Some(index) if index.tree_id == tree_id => {
+            let time = index.snapshot_time_ns;
+            index.save(
+                repo.workspace_dir(),
+                commit_id,
+                tree_id,
+                time,
+                Default::default(),
+            )?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Moves a workspace from commit `old` to `new`, which replaces `old` as a

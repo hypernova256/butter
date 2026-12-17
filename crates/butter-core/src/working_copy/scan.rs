@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
-use super::state::{FileState, State};
+use super::state::{FileState, PreviousState, State};
 use crate::config::OVERRIDE_CONFIG_FILE;
 use crate::error::{Error, Result, io_error};
 use crate::tree::{MAX_DEPTH, MAX_PATH_LEN};
@@ -124,115 +124,32 @@ impl Scope {
 /// Only changed files are read, and the trees are only rebuilt if something
 /// changed, so a scan of an unchanged working copy costs one `lstat` per file.
 pub fn scan(store: &Store, root: &Path, previous: State) -> Result<Scan> {
-    scan_in(store, root, previous, None)
-}
-
-/// Like [`scan`], but looks only at the paths in `scope`, trusting that
-/// nothing else changed since `previous` was saved, as a watcher reported.
-pub fn scan_scope(store: &Store, root: &Path, previous: State, scope: Scope) -> Result<Scan> {
-    scan_in(store, root, previous, Some(Arc::new(scope)))
-}
-
-fn scan_in(store: &Store, root: &Path, previous: State, scope: Option<Arc<Scope>>) -> Result<Scan> {
     let time_ns = now_ns();
-    let (mut found, mut skipped) = walk(root, scope.clone())?;
+    let (mut found, mut skipped) = walk(root, None)?;
 
     let seen: HashSet<&[u8]> = found.iter().map(|file| file.path.as_slice()).collect();
     let mut still_tracked = Vec::new();
     let mut removed = Vec::new();
-    let in_scope = |path: &[u8]| scope.as_ref().is_none_or(|scope| scope.covers(path));
     for path in previous
         .files
         .keys()
-        .filter(|path| in_scope(path) && !seen.contains(path.as_slice()))
+        .filter(|path| !seen.contains(path.as_slice()))
     {
         match stat_tracked(root, path)? {
             Some(file) => still_tracked.push(file),
             None => removed.push(path.clone()),
         }
     }
-    // Tracked files outside the scope that are other names of a file that
-    // changed: one the walk found, a tracked one now gone or ignored, or a
-    // changed name the walk leaves out, such as an ignored one.
-    if let Some(scope) = &scope {
-        let mut linked: HashSet<u64> = found
-            .iter()
-            .chain(&still_tracked)
-            .filter(|file| file.links > 1)
-            .map(|file| file.inode)
-            .collect();
-        linked.extend(
-            removed
-                .iter()
-                .filter_map(|path| previous.files.get(path))
-                .map(|known| known.inode),
-        );
-        for path in &scope.changed {
-            if seen.contains(path.as_slice()) || previous.files.contains_key(path) {
-                continue;
-            }
-            if let Ok(metadata) = fs::symlink_metadata(root.join(OsStr::from_bytes(path)))
-                && metadata.is_file()
-                && metadata.nlink() > 1
-            {
-                linked.insert(metadata.ino());
-            }
-        }
-        if !linked.is_empty() {
-            for (path, known) in &previous.files {
-                if !scope.covers(path) && linked.contains(&known.inode) {
-                    match stat_tracked(root, path)? {
-                        Some(file) => still_tracked.push(file),
-                        None => removed.push(path.clone()),
-                    }
-                }
-            }
-        }
-    }
     drop(seen);
     found.extend(still_tracked);
-    found.retain(|file| {
-        let fits = file.size <= MAX_BLOB_SIZE;
-        if !fits {
-            skipped.push(Skipped {
-                path: root.join(OsStr::from_bytes(&file.path)),
-                reason: "it's larger than 4 GiB",
-            });
-        }
-        fits
-    });
+    leave_out_large(root, &mut found, &mut skipped);
 
     let racy_after = previous.snapshot_time_ns.saturating_sub(RACY_WINDOW_NS);
-    let unchanged = |file: &Found| {
-        previous.files.get(&file.path).is_some_and(|known| {
-            known.kind == file.kind
-                && known.size == file.size
-                && known.mtime_ns == file.mtime_ns
-                && known.ctime_ns == file.ctime_ns
-                && known.inode == file.inode
-                && file.mtime_ns < racy_after
-        })
-    };
-    let updates: Vec<(Vec<u8>, Option<FileState>)> = found
-        .into_par_iter()
-        .filter(|file| !unchanged(file))
-        .map(|file| {
-            let full_path = root.join(OsStr::from_bytes(&file.path));
-            let Some(id) = store_contents(store, &full_path, file.kind)? else {
-                // Deleted since the walk found it.
-                return Ok((file.path, None));
-            };
-            let state = FileState {
-                kind: file.kind,
-                size: file.size,
-                mtime_ns: file.mtime_ns,
-                ctime_ns: file.ctime_ns,
-                inode: file.inode,
-                id,
-            };
-            Ok((file.path, Some(state)))
-        })
-        .collect::<Result<_>>()?;
+    let candidates: Vec<Found> = found
+        .into_iter()
+        .filter(|file| !is_unchanged(previous.files.get(&file.path), file, racy_after))
+        .collect();
+    let updates = store_files(store, root, candidates)?;
 
     let changed = !updates.is_empty() || !removed.is_empty();
     let mut tree_changed = !removed.is_empty();
@@ -267,6 +184,190 @@ fn scan_in(store: &Store, root: &Path, previous: State, scope: Option<Arc<Scope>
         changed,
         skipped,
     })
+}
+
+/// What a partial scan found: only what changed.
+pub struct Changes {
+    /// The tree the files on disk now match.
+    pub tree_id: ObjectId,
+    /// When the scan started, in nanoseconds since the epoch.
+    pub time_ns: i64,
+    /// Each tracked file that changed, and `None` for each no longer
+    /// tracked. Includes files whose metadata changed but contents didn't.
+    pub files: BTreeMap<Vec<u8>, Option<FileState>>,
+    /// Files and directories left out, and why.
+    pub skipped: Vec<Skipped>,
+}
+
+/// Looks only at the paths in `scope`, trusting that nothing else changed
+/// since `previous` was saved, as a watcher reported. Reads only the saved
+/// entries in the scope, and writes only the trees on the way to changes.
+pub fn scan_scope(
+    store: &Store,
+    root: &Path,
+    previous: &impl PreviousState,
+    scope: Scope,
+) -> Result<Changes> {
+    let time_ns = now_ns();
+    let scope = Arc::new(scope);
+    let (mut found, mut skipped) = walk(root, Some(Arc::clone(&scope)))?;
+
+    let mut known: BTreeMap<Vec<u8>, FileState> = BTreeMap::new();
+    for path in &scope.changed {
+        known.extend(previous.under(path)?);
+    }
+    let seen: HashSet<Vec<u8>> = found.iter().map(|file| file.path.clone()).collect();
+    let mut still_tracked = Vec::new();
+    let mut removed = Vec::new();
+    for path in known.keys().filter(|path| !seen.contains(*path)) {
+        match stat_tracked(root, path)? {
+            Some(file) => still_tracked.push(file),
+            None => removed.push(path.clone()),
+        }
+    }
+
+    // Tracked files outside the scope that are other names of a file that
+    // changed: one the walk found, a tracked one now gone or ignored, or a
+    // changed name the walk leaves out, such as an ignored one.
+    let mut linked: HashSet<u64> = found
+        .iter()
+        .chain(&still_tracked)
+        .filter(|file| file.links > 1)
+        .map(|file| file.inode)
+        .collect();
+    linked.extend(
+        removed
+            .iter()
+            .filter_map(|path| known.get(path))
+            .map(|file| file.inode),
+    );
+    for path in &scope.changed {
+        if seen.contains(path) || known.contains_key(path) {
+            continue;
+        }
+        if let Ok(metadata) = fs::symlink_metadata(root.join(OsStr::from_bytes(path)))
+            && metadata.is_file()
+            && metadata.nlink() > 1
+        {
+            linked.insert(metadata.ino());
+        }
+    }
+    if !linked.is_empty() {
+        for (path, file) in previous.with_inodes(&linked)? {
+            if scope.covers(&path) {
+                continue;
+            }
+            match stat_tracked(root, &path)? {
+                Some(found) => still_tracked.push(found),
+                None => removed.push(path.clone()),
+            }
+            known.insert(path, file);
+        }
+    }
+    found.extend(still_tracked);
+    leave_out_large(root, &mut found, &mut skipped);
+
+    let racy_after = previous.snapshot_time_ns().saturating_sub(RACY_WINDOW_NS);
+    let candidates: Vec<Found> = found
+        .into_iter()
+        .filter(|file| !is_unchanged(known.get(&file.path), file, racy_after))
+        .collect();
+    let mut files: BTreeMap<Vec<u8>, Option<FileState>> = BTreeMap::new();
+    for path in removed {
+        files.insert(path, None);
+    }
+    for (path, update) in store_files(store, root, candidates)? {
+        if update.is_some() || known.contains_key(&path) {
+            files.insert(path, update);
+        }
+    }
+
+    let tree_changes: BTreeMap<Vec<u8>, TreeChange> = files
+        .iter()
+        .filter(|(path, update)| {
+            let before = known.get(*path).map(|file| (file.kind, file.id));
+            let after = update.as_ref().map(|file| (file.kind, file.id));
+            before != after
+        })
+        .map(|(path, update)| {
+            (
+                path.clone(),
+                update.as_ref().map(|file| (file.kind, file.id)),
+            )
+        })
+        .collect();
+    let tree_id = if tree_changes.is_empty() {
+        previous.tree_id()
+    } else {
+        update_tree(store, &previous.tree_id(), &tree_changes)?
+    };
+    Ok(Changes {
+        tree_id,
+        time_ns,
+        files,
+        skipped,
+    })
+}
+
+/// Leaves out files too large to store, noting why.
+fn leave_out_large(root: &Path, found: &mut Vec<Found>, skipped: &mut Vec<Skipped>) {
+    found.retain(|file| {
+        let fits = file.size <= MAX_BLOB_SIZE;
+        if !fits {
+            skipped.push(Skipped {
+                path: root.join(OsStr::from_bytes(&file.path)),
+                reason: "it's larger than 4 GiB",
+            });
+        }
+        fits
+    });
+}
+
+/// Whether `file` is surely as `known` recorded it: same metadata, and
+/// modified long enough before the last scan that a later write within the
+/// filesystem's timestamp granularity would show.
+fn is_unchanged(known: Option<&FileState>, file: &Found, racy_after: i64) -> bool {
+    known.is_some_and(|known| {
+        known.kind == file.kind
+            && known.size == file.size
+            && known.mtime_ns == file.mtime_ns
+            && known.ctime_ns == file.ctime_ns
+            && known.inode == file.inode
+            && file.mtime_ns < racy_after
+    })
+}
+
+/// Fewer files than this are read on one thread; starting a thread pool
+/// costs more than it saves.
+const PARALLEL_FROM: usize = 64;
+
+/// Stores the contents of `files`. Returns each one's new state, or `None`
+/// for one deleted since the walk found it.
+fn store_files(
+    store: &Store,
+    root: &Path,
+    files: Vec<Found>,
+) -> Result<Vec<(Vec<u8>, Option<FileState>)>> {
+    let store_one = |file: Found| {
+        let full_path = root.join(OsStr::from_bytes(&file.path));
+        let Some(id) = store_contents(store, &full_path, file.kind)? else {
+            return Ok((file.path, None));
+        };
+        let state = FileState {
+            kind: file.kind,
+            size: file.size,
+            mtime_ns: file.mtime_ns,
+            ctime_ns: file.ctime_ns,
+            inode: file.inode,
+            id,
+        };
+        Ok((file.path, Some(state)))
+    };
+    if files.len() < PARALLEL_FROM {
+        files.into_iter().map(store_one).collect()
+    } else {
+        files.into_par_iter().map(store_one).collect()
+    }
 }
 
 /// Looks up a tracked file that the walk didn't find, either because an
@@ -404,7 +505,8 @@ fn walk(root: &Path, scope: Option<Arc<Scope>>) -> Result<(Vec<Found>, Vec<Skipp
     let root_len = root.as_os_str().len();
     let filter_scope = scope.clone();
     let filter_root = root.to_owned();
-    let walker = WalkBuilder::new(root)
+    let mut builder = WalkBuilder::new(root);
+    builder
         .hidden(false)
         .ignore(false)
         .parents(false)
@@ -450,15 +552,34 @@ fn walk(root: &Path, scope: Option<Arc<Scope>>) -> Result<(Vec<Found>, Vec<Skipp
                     reason,
                 });
             false
-        })
-        .build_parallel();
+        });
 
-    walker.visit(&mut CollectorBuilder {
-        root,
-        scope: scope.as_deref(),
-        found: &found,
-        first_error: &first_error,
-    });
+    // A few changed paths are walked on this thread: starting the parallel
+    // walker's threads costs more than the walk.
+    let few = scope
+        .as_ref()
+        .is_some_and(|scope| scope.changed.len() < PARALLEL_FROM);
+    if few {
+        let mut collector = Collector {
+            root,
+            scope: scope.as_deref(),
+            local: Vec::new(),
+            found: &found,
+            first_error: &first_error,
+        };
+        for result in builder.build() {
+            if matches!(collector.visit(result), WalkState::Quit) {
+                break;
+            }
+        }
+    } else {
+        builder.build_parallel().visit(&mut CollectorBuilder {
+            root,
+            scope: scope.as_deref(),
+            found: &found,
+            first_error: &first_error,
+        });
+    }
 
     if let Some(message) = first_error
         .into_inner()
@@ -600,6 +721,106 @@ fn write_dir(store: &Store, dir: Dir) -> Result<ObjectId> {
     Ok(store.write(&tree)?)
 }
 
+/// A tracked file's new kind and contents, or `None` once it's gone.
+pub type TreeChange = Option<(EntryKind, ObjectId)>;
+
+/// The tree `tree_id` with `changes` applied, writing only the trees on
+/// the way to them; every other subtree is reused as it is. Directories
+/// left empty disappear, as in [`write_tree`].
+pub fn update_tree(
+    store: &Store,
+    tree_id: &ObjectId,
+    changes: &BTreeMap<Vec<u8>, TreeChange>,
+) -> Result<ObjectId> {
+    let changes: Vec<(&[u8], TreeChange)> = changes
+        .iter()
+        .map(|(path, change)| (path.as_slice(), *change))
+        .collect();
+    Ok(update_dir(store, Some(tree_id), &changes)?.unwrap_or_else(Tree::empty_id))
+}
+
+/// Applies `changes`, paths relative to the directory, to the tree `old`,
+/// or to an empty directory. Returns `None` if the result is empty.
+fn update_dir(
+    store: &Store,
+    old: Option<&ObjectId>,
+    changes: &[(&[u8], TreeChange)],
+) -> Result<Option<ObjectId>> {
+    let mut entries: BTreeMap<Vec<u8>, TreeEntry> = match old {
+        Some(id) => store
+            .read::<Tree>(id)?
+            .entries()
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.clone()))
+            .collect(),
+        None => BTreeMap::new(),
+    };
+    let original = entries.clone();
+    let mut nested: BTreeMap<&[u8], Vec<(&[u8], TreeChange)>> = BTreeMap::new();
+    // Files first, so a file replaced by a directory, or the reverse, ends
+    // up as what's on disk now.
+    for (path, change) in changes {
+        match path.iter().position(|&byte| byte == b'/') {
+            Some(slash) => nested
+                .entry(&path[..slash])
+                .or_default()
+                .push((&path[slash + 1..], *change)),
+            None => match change {
+                Some((kind, id)) => {
+                    entries.insert(
+                        path.to_vec(),
+                        TreeEntry {
+                            name: path.to_vec(),
+                            kind: *kind,
+                            id: *id,
+                        },
+                    );
+                }
+                None => {
+                    if entries
+                        .get(*path)
+                        .is_some_and(|entry| entry.kind != EntryKind::Tree)
+                    {
+                        entries.remove(*path);
+                    }
+                }
+            },
+        }
+    }
+    for (name, changes) in nested {
+        let old_subtree = original
+            .get(name)
+            .filter(|entry| entry.kind == EntryKind::Tree)
+            .map(|entry| entry.id);
+        match update_dir(store, old_subtree.as_ref(), &changes)? {
+            Some(id) => {
+                entries.insert(
+                    name.to_vec(),
+                    TreeEntry {
+                        name: name.to_vec(),
+                        kind: EntryKind::Tree,
+                        id,
+                    },
+                );
+            }
+            None => {
+                if entries
+                    .get(name)
+                    .is_some_and(|entry| entry.kind == EntryKind::Tree)
+                {
+                    entries.remove(name);
+                }
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let tree = Tree::new(entries.into_values().collect())
+        .map_err(|err| Error::Damaged(err.to_string()))?;
+    Ok(Some(store.write(&tree)?))
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
@@ -622,6 +843,28 @@ mod tests {
             snapshot_time_ns: scan.time_ns,
             files: scan.files,
         }
+    }
+
+    /// What a partial scan leaves: its tree, and every tracked file once
+    /// its changes are applied to `previous`.
+    struct Applied {
+        tree_id: ObjectId,
+        files: BTreeMap<Vec<u8>, FileState>,
+    }
+
+    fn partial_scan(store: &Store, root: &Path, previous: State, scope: Scope) -> Result<Applied> {
+        let changes = scan_scope(store, root, &previous, scope)?;
+        let mut files = previous.files;
+        for (path, change) in changes.files {
+            match change {
+                Some(file) => files.insert(path, file),
+                None => files.remove(&path),
+            };
+        }
+        Ok(Applied {
+            tree_id: changes.tree_id,
+            files,
+        })
     }
 
     fn scope(paths: &[&str]) -> Scope {
@@ -655,7 +898,7 @@ mod tests {
         write(root, "tracked/ignored.log", "tracked, and edited");
 
         let full = scan(repo.store(), root, previous.clone()).unwrap();
-        let partial = scan_scope(
+        let partial = partial_scan(
             repo.store(),
             root,
             previous,
@@ -691,7 +934,8 @@ mod tests {
         let previous = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
         write(root, "a.txt", "a, edited");
         write(root, "b.txt", "b, edited");
-        let partial = scan_scope(repo.store(), root, previous.clone(), scope(&["a.txt"])).unwrap();
+        let partial =
+            partial_scan(repo.store(), root, previous.clone(), scope(&["a.txt"])).unwrap();
         assert_ne!(
             partial.files[b"a.txt".as_slice()],
             previous.files[b"a.txt".as_slice()]
@@ -711,7 +955,7 @@ mod tests {
         fs::hard_link(root.join("a.txt"), root.join("b.txt")).unwrap();
         let previous = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
         write(&root, "a.txt", "shared, edited");
-        let partial = scan_scope(repo.store(), &root, previous, scope(&["a.txt"])).unwrap();
+        let partial = partial_scan(repo.store(), &root, previous, scope(&["a.txt"])).unwrap();
         assert_eq!(
             partial.files[b"a.txt".as_slice()].id,
             partial.files[b"b.txt".as_slice()].id
@@ -737,7 +981,7 @@ mod tests {
         write(&root, "c.txt", "shared, edited");
         fs::remove_file(root.join("c.txt")).unwrap();
         write(&root, "hidden.log", "also shared, edited");
-        let partial = scan_scope(
+        let partial = partial_scan(
             repo.store(),
             &root,
             previous,
@@ -757,5 +1001,65 @@ mod tests {
         assert!(paths(&[".butterignore"]));
         assert!(paths(&[""]));
         assert!(!paths(&["src/main.rs", "src/gitignore"]));
+    }
+
+    #[test]
+    fn updating_a_tree_matches_writing_it_whole() {
+        use butter_store::EntryKind::{Executable, File as Plain, Symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let store = repo.store();
+        let blob = |text: &str| store.write_blob(text.as_bytes()).unwrap();
+        let state = |kind, text: &str| FileState {
+            kind,
+            size: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            inode: 0,
+            id: blob(text),
+        };
+        let mut files: BTreeMap<Vec<u8>, FileState> = [
+            ("a", Plain, "a"),
+            ("dir/b", Plain, "b"),
+            ("dir/deep/c", Executable, "c"),
+            ("gone/d", Plain, "d"),
+            ("swap", Plain, "file"),
+            ("other/e", Symlink, "e"),
+        ]
+        .into_iter()
+        .map(|(path, kind, text)| (path.as_bytes().to_vec(), state(kind, text)))
+        .collect();
+        let before = write_tree(store, &files).unwrap();
+
+        let mut changes: BTreeMap<Vec<u8>, TreeChange> = BTreeMap::new();
+        let mut change = |path: &str, new: Option<FileState>| {
+            changes.insert(
+                path.as_bytes().to_vec(),
+                new.as_ref().map(|file| (file.kind, file.id)),
+            );
+            match new {
+                Some(file) => files.insert(path.as_bytes().to_vec(), file),
+                None => files.remove(path.as_bytes()),
+            };
+        };
+        change("a", Some(state(Executable, "a2")));
+        change("dir/deep/c", None);
+        change("gone/d", None);
+        change("new/x/y", Some(state(Plain, "y")));
+        // A file becomes a directory, and a directory a file.
+        change("swap", None);
+        change("swap/inside", Some(state(Plain, "inside")));
+        change("other/e", None);
+        change("other", Some(state(Plain, "other is a file now")));
+
+        let updated = update_tree(store, &before, &changes).unwrap();
+        assert_eq!(updated, write_tree(store, &files).unwrap());
+        let emptied: BTreeMap<Vec<u8>, TreeChange> =
+            files.keys().map(|path| (path.clone(), None)).collect();
+        assert_eq!(
+            update_tree(store, &updated, &emptied).unwrap(),
+            Tree::empty_id()
+        );
     }
 }
