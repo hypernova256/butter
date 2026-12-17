@@ -230,10 +230,25 @@ fn is_limit(err: &notify::Error) -> bool {
         || matches!(&err.kind, notify::ErrorKind::Io(io) if io.raw_os_error() == Some(28))
 }
 
-/// Watches `paths`, relative to the root, each on its own. A directory that
-/// can't be read is listed in every answer instead; one gone, or no longer a
-/// directory, is left out. Reaching the system's limit gives up. Returns the
-/// ones now watched.
+/// Whether `err` means the path is gone or no longer a directory, so there
+/// is nothing to watch.
+fn is_gone(err: &notify::Error) -> bool {
+    match &err.kind {
+        notify::ErrorKind::PathNotFound => true,
+        notify::ErrorKind::Io(io) => {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) || io.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+        }
+        _ => false,
+    }
+}
+
+/// Watches `paths`, relative to the root, each on its own. A directory gone,
+/// or no longer a directory, is left out; one that can't be watched for any
+/// other reason is listed in every answer instead. Reaching the system's
+/// limit, or losing the watcher, gives up. Returns the ones now watched.
 fn watch(shared: &Shared, paths: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let Some(watcher) = shared.watcher.get() else {
         return Vec::new();
@@ -255,24 +270,28 @@ fn watch(shared: &Shared, paths: &[Vec<u8>]) -> Vec<Vec<u8>> {
         let Err(err) = result else {
             break;
         };
+        let path = match &err.origin {
+            Some(PathOp::Watch(path, _)) => path.clone(),
+            // Not about one path: the watcher itself failed.
+            _ => {
+                let reason = is_limit(&err.source).then(|| WATCH_LIMIT.to_owned());
+                give_up(shared, reason);
+                return Vec::new();
+            }
+        };
         if is_limit(&err.source) {
-            shared.log().give_up(Some(WATCH_LIMIT.to_owned()));
-            shared.wake.notify_all();
+            give_up(shared, Some(WATCH_LIMIT.to_owned()));
             return Vec::new();
         }
-        if let Some(PathOp::Watch(path, _)) = &err.origin {
-            let denied = matches!(
-                &err.source.kind,
-                notify::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied
-            );
-            if denied && let Ok(relative) = path.strip_prefix(&shared.root) {
-                shared
-                    .log()
-                    .unwatchable
-                    .insert(relative.as_os_str().as_bytes().to_vec());
-            }
-            failed.insert(path.clone());
+        if !is_gone(&err.source)
+            && let Ok(relative) = path.strip_prefix(&shared.root)
+        {
+            shared
+                .log()
+                .unwatchable
+                .insert(relative.as_os_str().as_bytes().to_vec());
         }
+        failed.insert(path);
         ops = err.remaining;
     }
     paths
@@ -280,6 +299,11 @@ fn watch(shared: &Shared, paths: &[Vec<u8>]) -> Vec<Vec<u8>> {
         .filter(|path| !failed.contains(&absolute(path)))
         .cloned()
         .collect()
+}
+
+fn give_up(shared: &Shared, reason: Option<String>) {
+    shared.log().give_up(reason);
+    shared.wake.notify_all();
 }
 
 /// Stops watching `paths`, relative to the root.
@@ -291,25 +315,32 @@ fn unwatch(shared: &Shared, paths: &[Vec<u8>]) {
         .iter()
         .map(|path| PathOp::unwatch(shared.root.join(OsStr::from_bytes(path))))
         .collect();
-    // A watch already gone, such as for a removed directory, is fine.
+    // A watch already gone, such as for a removed directory, is fine; the
+    // watcher failing isn't.
     while !ops.is_empty() {
-        match watcher
+        let result = watcher
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .update_paths(ops)
-        {
+            .update_paths(ops);
+        match result {
             Ok(()) => break,
-            Err(err) => ops = err.remaining,
+            Err(err) if err.origin.is_some() => ops = err.remaining,
+            Err(_) => {
+                give_up(shared, None);
+                break;
+            }
         }
     }
 }
 
 /// Watches `missing`, then lists again under what's newly watched and
 /// watches what's there that isn't yet, until nothing new turns up.
-/// Returns every directory newly watched.
+/// `watched` is what's watched, kept up to date. Returns every directory
+/// newly watched.
 fn watch_all(
     shared: &Shared,
     tracked: &BTreeSet<Vec<u8>>,
+    watched: &mut BTreeSet<Vec<u8>>,
     mut missing: BTreeSet<Vec<u8>>,
 ) -> Vec<Vec<u8>> {
     let mut tried: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -318,18 +349,17 @@ fn watch_all(
         let batch: Vec<Vec<u8>> = missing.into_iter().collect();
         tried.extend(batch.iter().cloned());
         let added = watch(shared, &batch);
-        let watched = watched_now(shared);
-        missing = BTreeSet::new();
-        for directory in &added {
-            for path in directories(&shared.root, Some(directory))
-                .into_iter()
-                .chain(tracked_under(tracked, directory))
-            {
-                if !watched.contains(&path) && !tried.contains(&path) {
-                    missing.insert(path);
-                }
-            }
-        }
+        watched.extend(added.iter().cloned());
+        // One walk under everything just watched.
+        missing = directories(&shared.root, Some(&added))
+            .into_iter()
+            .chain(
+                added
+                    .iter()
+                    .flat_map(|directory| tracked_under(tracked, directory)),
+            )
+            .filter(|path| !watched.contains(path) && !tried.contains(path))
+            .collect();
         newly.extend(added);
     }
     // A directory swapped for a symlink between listing and watching would
@@ -339,16 +369,41 @@ fn watch_all(
         .into_iter()
         .partition(|path| is_real_directory(&shared.root, path, &mut known));
     unwatch(shared, &swapped);
+    for path in &swapped {
+        watched.remove(path);
+    }
     real
+}
+
+/// Makes the watcher give up if the rewatching thread ends while it's
+/// still wanted, such as by a panic: without it, nothing would be watched
+/// as directories appear, and answers would wait on it.
+struct GiveUpUnlessDone<'a> {
+    shared: &'a Shared,
+    done: bool,
+}
+
+impl Drop for GiveUpUnlessDone<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            give_up(self.shared, None);
+        }
+    }
 }
 
 /// Carries out rewatches until the watcher stops.
 pub(super) fn run(shared: &Shared, requests: &Receiver<Rewatch>) {
+    let mut guard = GiveUpUnlessDone {
+        shared,
+        done: false,
+    };
     let mut tracked = tracked_directories(&shared.root);
     let mut last_everything: Option<Instant> = None;
+    let mut watched = watched_now(shared);
     let initial = wanted(&shared.root, &tracked);
-    let newly = watch_all(shared, &tracked, initial);
-    finish(shared, newly, 0);
+    // Nothing to report at the start: no question can ask about earlier.
+    watch_all(shared, &tracked, &mut watched, initial);
+    finish(shared, &watched, Vec::new(), 0);
     shared.started_watching();
 
     while let Ok(first) = requests.recv() {
@@ -371,7 +426,7 @@ pub(super) fn run(shared: &Shared, requests: &Receiver<Rewatch>) {
         if awaited == 0 && !recent {
             continue;
         }
-        let watched = watched_now(shared);
+        watched = watched_now(shared);
         let missing: BTreeSet<Vec<u8>> = if everything {
             last_everything = Some(Instant::now());
             tracked = tracked_directories(&shared.root);
@@ -381,7 +436,9 @@ pub(super) fn run(shared: &Shared, requests: &Receiver<Rewatch>) {
             // its old name, and must go before its new name is watched.
             let stale: Vec<Vec<u8>> = watched.difference(&wanted).cloned().collect();
             unwatch(shared, &stale);
-            let watched = watched_now(shared);
+            for path in &stale {
+                watched.remove(path);
+            }
             wanted.difference(&watched).cloned().collect()
         } else {
             let mut missing = BTreeSet::new();
@@ -393,28 +450,34 @@ pub(super) fn run(shared: &Shared, requests: &Receiver<Rewatch>) {
                 tracked = tracked_directories(&shared.root);
                 missing.extend(tracked.iter().cloned());
             }
-            for request in &batch {
-                if let Rewatch::Directory(path) = request {
-                    missing.extend(directories(&shared.root, Some(path)));
-                    missing.extend(tracked_under(&tracked, path));
-                }
+            let appeared: Vec<Vec<u8>> = batch
+                .iter()
+                .filter_map(|request| match request {
+                    Rewatch::Directory(path) => Some(path.clone()),
+                    _ => None,
+                })
+                .collect();
+            missing.extend(directories(&shared.root, Some(&appeared)));
+            for path in &appeared {
+                missing.extend(tracked_under(&tracked, path));
             }
             missing.retain(|path| !watched.contains(path));
             missing
         };
-        let newly = watch_all(shared, &tracked, missing);
-        finish(shared, newly, awaited);
+        let newly = watch_all(shared, &tracked, &mut watched, missing);
+        finish(shared, &watched, newly, awaited);
     }
+    guard.done = true;
 }
 
-/// Records what's watched now, reports what's newly watched as changed, and
-/// counts `done` rewatches as carried out.
-fn finish(shared: &Shared, newly: Vec<Vec<u8>>, done: usize) {
+/// Records `watched` as what's watched, reports what's newly watched as
+/// changed, and counts `done` rewatches as carried out.
+fn finish(shared: &Shared, watched: &BTreeSet<Vec<u8>>, newly: Vec<Vec<u8>>, done: usize) {
     let root = &shared.root;
     shared.set_watched(
-        watched_now(shared)
-            .into_iter()
-            .map(|path| root.join(OsStr::from_bytes(&path))),
+        watched
+            .iter()
+            .map(|path| root.join(OsStr::from_bytes(path))),
     );
     let mut log = shared.log();
     for path in newly {

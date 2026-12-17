@@ -602,15 +602,13 @@ fn walker(
 }
 
 /// The directories a scan would walk: every one not ignored, leaving out
-/// butter's, Git's, and jj's own, or only those at and under `under`.
-/// Paths are relative to `root`. A directory that can't be read is listed,
-/// but not what's in it.
-pub fn directories(root: &Path, under: Option<&[u8]>) -> Vec<Vec<u8>> {
+/// butter's, Git's, and jj's own, or only those at and under the paths in
+/// `under`, in one walk. Paths are relative to `root`. A directory that
+/// can't be read is listed, but not what's in it.
+pub fn directories(root: &Path, under: Option<&[Vec<u8>]>) -> Vec<Vec<u8>> {
     let scope = match under {
-        Some(path) => match Scope::new([path.to_vec()]) {
-            Some(scope) => Some(Arc::new(scope)),
-            None => return Vec::new(),
-        },
+        Some([]) => return Vec::new(),
+        Some(paths) => Scope::new(paths.iter().cloned()).map(Arc::new),
         None => None,
     };
     let builder = walker(root, scope.clone(), Arc::new(Mutex::new(Vec::new())));
