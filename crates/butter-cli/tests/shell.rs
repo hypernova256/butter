@@ -82,3 +82,14 @@ fn other_commands_pass_through_the_wrapper() {
         "{output}"
     );
 }
+
+#[test]
+fn the_wrapper_only_handles_cd_to_a_name() {
+    let repo = TestRepo::new();
+    let help = run_in_shell(&repo, "bash", "butter w cd --help\npwd").unwrap();
+    assert!(help.contains("Change to a workspace's directory"), "{help}");
+    assert!(
+        help.ends_with(&format!("{}\n", repo.root.display())),
+        "{help}"
+    );
+}

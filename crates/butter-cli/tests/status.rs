@@ -71,3 +71,29 @@ fn verify_reports_an_intact_repository() {
     assert!(output.starts_with("Checked "), "{output}");
     assert!(output.ends_with("everything is intact.\n"), "{output}");
 }
+
+#[test]
+fn repository_option_resolves_parent_directories_for_real() {
+    let repo = TestRepo::new();
+    std::fs::create_dir_all(repo.root.join("sub")).unwrap();
+    let outside = repo.root.parent().unwrap().join("notrepo");
+    std::fs::create_dir(&outside).unwrap();
+
+    // From repo/sub, ../../notrepo is outside the repository.
+    let error = repo
+        .std_command(&["-R", "../../notrepo", "status"])
+        .current_dir(repo.root.join("sub"))
+        .output()
+        .unwrap();
+    assert!(!error.status.success());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("no butter repository"));
+
+    let missing = repo.butter_fails(&["-R", "does-not-exist", "status"]);
+    assert!(missing.contains("can't use does-not-exist"), "{missing}");
+
+    let path = repo.butter(&["workspace", "path"]);
+    assert_eq!(
+        path.trim_end(),
+        repo.root.canonicalize().unwrap().to_str().unwrap()
+    );
+}

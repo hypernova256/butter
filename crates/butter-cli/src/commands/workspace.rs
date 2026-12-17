@@ -96,9 +96,12 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
             Ok(())
         }
         Command::Path { name } => {
-            let repo = ui::open_repo(global)?;
+            let repo = ui::open_repo_for_reading(global)?;
             let name = name.unwrap_or_else(|| repo.workspace_name().to_owned());
             let path = workspace::path(&repo, &name)?;
+            if !path.is_absolute() {
+                bail!("workspace {name} has a relative path, {}", path.display());
+            }
             let mut out = ui::stdout();
             out.write_all(path.as_os_str().as_bytes())?;
             out.write_all(b"\n")?;

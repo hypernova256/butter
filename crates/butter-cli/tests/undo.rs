@@ -101,7 +101,7 @@ fn undo_only_affects_the_current_workspace() {
     assert_eq!(repo.read("human.txt"), "human work");
 
     let error = repo.butter_fails(&["undo", "-R", "/nonexistent"]);
-    assert!(error.contains("no butter repository"), "{error}");
+    assert!(error.contains("can't use /nonexistent"), "{error}");
 }
 
 #[test]

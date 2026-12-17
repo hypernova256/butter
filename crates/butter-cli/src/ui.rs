@@ -3,7 +3,7 @@
 use std::env;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use butter_core::Repo;
 use butter_core::config::global_config_path;
 use butter_core::working_copy::snapshot;
@@ -30,11 +30,26 @@ impl Global {
     /// The directory the command works in.
     pub fn dir(&self) -> Result<PathBuf> {
         let cwd = env::current_dir()?;
-        Ok(match &self.repository {
-            Some(path) => cwd.join(path),
-            None => cwd,
-        })
+        match &self.repository {
+            // Resolve `..` and symlinks for real, so `-R ../x` means the
+            // directory `x` and not whatever its path looks like.
+            Some(path) => cwd
+                .join(path)
+                .canonicalize()
+                .with_context(|| format!("can't use {}", path.display())),
+            None => Ok(cwd),
+        }
     }
+}
+
+/// Opens the repository to read its view, without snapshotting or waiting
+/// for other commands.
+pub fn open_repo_for_reading(global: &Global) -> Result<Repo> {
+    let dir = global.dir()?;
+    Ok(Repo::open_for_reading(
+        &dir,
+        global_config_path().as_deref(),
+    )?)
 }
 
 /// Opens the repository containing the working directory and snapshots the
