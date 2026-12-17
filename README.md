@@ -116,6 +116,24 @@ The people whose reviews count are listed in `/etc/butter/butter.toml`,
 which only root can change. `butter trust add <agent>` lets an agent's work
 skip review. See `docs/design.md` for the details.
 
+### Bookmarks and sync
+
+Bookmarks name commits: `butter bookmark set main` points `main` at the
+working copy, and `main` works anywhere a revision does.
+
+butter syncs with hosts that implement [docs/protocol.md](docs/protocol.md):
+
+```sh
+butter remote add origin https://toasty.sh/essam/project
+butter fetch            # records the host's bookmarks as main@origin
+butter push -b main     # sends main, its reviews, and redacted timelines
+```
+
+Pushing signs in with your SSH key: `[sync] key` in your config, or
+`~/.ssh/id_ed25519.pub`, signed through ssh-agent. Fetching never moves
+your own bookmarks or working copies. Once a reviewed change's whole
+timeline is on the host, butter drops its local copy.
+
 ## Development
 
 | Task | Command |
