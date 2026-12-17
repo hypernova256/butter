@@ -544,23 +544,19 @@ workspaces run at the same time.
 
 ## Known gaps
 
-A security review of milestone 1 found these remaining items. Each should be
-fixed before sync brings in other people's trees.
+Security reviews found these remaining items. Before sync, the store learned
+to replace a damaged copy when the same object is received, checkout to
+refuse any directory that is `.butter` by identity, not just by name, and
+the protocol to never carry views, so another machine's workspace paths
+can't arrive. A view's heads can still include commits with visible
+descendants, which nothing depends on, since sync uses bookmarks.
 
-- The store skips writing an object whose file already exists, so a damaged
-  object is never repaired. `butter verify` finds damaged and missing
-  objects, but sync must also verify objects before storing them.
 - On macOS, checkout detects names that differ only in case, but not names
   that differ only in Unicode normalization.
-- Workspace paths and agents in views are local to one machine. Sync must
-  never import another machine's views, or a view could name any directory
-  for butter to open or delete.
 - Butter relies on file locks, which network filesystems such as NFS don't
   provide reliably. Repositories and workspaces must be on local disks.
 - Undo and redo read the whole operation log each time. That will get slow
   for long-lived repositories.
-- A view's heads can include commits that have visible descendants, such as
-  after an undo. Nothing depends on heads being minimal yet, but sync will.
 - Timeline events aren't authenticated. Any local process can run
   `butter hook`, and an edit an agent makes through a shell command between
   hooks can be credited to the person. Review must never treat a person in a
@@ -617,8 +613,6 @@ fixed before sync brings in other people's trees.
   every parent.
 - `butter review` has only been run against a stand-in for ssh-keygen and
   software-made security key signatures, not a hardware key.
-- Checkout relies on name checks to stay out of `.butter`. It should also
-  refuse to enter any directory with the same device and inode as `.butter`.
 
 ## Milestones
 
