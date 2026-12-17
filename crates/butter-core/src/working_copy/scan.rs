@@ -1,6 +1,6 @@
 //! Turning the files on disk into a tree.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io;
@@ -149,6 +149,7 @@ pub fn scan(store: &Store, root: &Path, previous: State, rebuild: bool) -> Resul
     }
     drop(seen);
     found.extend(still_tracked);
+    share_links(&mut found);
     leave_out_large(root, &mut found, &mut skipped);
 
     let racy_after = previous.snapshot_time_ns.saturating_sub(RACY_WINDOW_NS);
@@ -269,8 +270,22 @@ pub fn scan_scope(
             linked.insert(metadata.ino());
         }
     }
+    // An edit through a name recorded as linked, with all of the file's
+    // names listed, needn't read every entry to find the others: the
+    // inode's names, and how many the file has now.
+    let mut vouched: HashMap<u64, u64> = HashMap::new();
+    for file in found.iter().chain(&still_tracked) {
+        if file.links > 1
+            && known
+                .get(&file.path)
+                .is_some_and(|known| known.linked && known.inode == file.inode)
+        {
+            let names = vouched.entry(file.inode).or_default();
+            *names = (*names).max(file.links);
+        }
+    }
     if !linked.is_empty() {
-        for (path, file) in previous.with_inodes(&linked)? {
+        for (path, file) in previous.with_inodes(&linked, &vouched)? {
             if scope.covers(&path) {
                 continue;
             }
@@ -282,6 +297,7 @@ pub fn scan_scope(
         }
     }
     found.extend(still_tracked);
+    share_links(&mut found);
     leave_out_large(root, &mut found, &mut skipped);
 
     let racy_after = previous.snapshot_time_ns().saturating_sub(RACY_WINDOW_NS);
@@ -324,6 +340,23 @@ pub fn scan_scope(
         files,
         skipped,
     })
+}
+
+/// Counts a file as linked if any name found for its inode has more than
+/// one link. A link made partway through a scan shows only in the names
+/// looked at after it, and every name of a linked file must be recorded as
+/// linked for its others to be found by the index of linked files.
+fn share_links(found: &mut [Found]) {
+    let linked: HashMap<u64, u64> = found
+        .iter()
+        .filter(|file| file.links > 1)
+        .map(|file| (file.inode, file.links))
+        .collect();
+    for file in found.iter_mut() {
+        if let Some(links) = linked.get(&file.inode) {
+            file.links = file.links.max(*links);
+        }
+    }
 }
 
 /// Leaves out files too large to store, noting why.
@@ -1169,5 +1202,99 @@ mod tests {
             update_tree(store, &updated, &emptied).unwrap(),
             Tree::empty_id()
         );
+    }
+
+    /// A partial scan through the saved state's index, as watched
+    /// snapshots make, saving what it found. Returns the tree.
+    fn indexed_scan(repo: &Repo, workspace: &Path, paths: &[&str]) -> ObjectId {
+        let index = crate::working_copy::StateIndex::open(workspace)
+            .unwrap()
+            .unwrap();
+        let changes = scan_scope(repo.store(), repo.root(), &index, scope(paths)).unwrap();
+        let tree = changes.tree_id;
+        index
+            .save(
+                workspace,
+                ObjectId::ROOT,
+                tree,
+                changes.time_ns,
+                changes.files,
+            )
+            .unwrap();
+        tree
+    }
+
+    #[test]
+    fn edits_through_hard_links_are_seen_through_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let root = repo.root().to_owned();
+        write(&root, "a.txt", "shared");
+        write(&root, "c.txt", "alone");
+        rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT))
+            .save(workspace.path())
+            .unwrap();
+        let full = || rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT)).tree_id;
+
+        // A link made to a file recorded alone, then edits through either.
+        fs::hard_link(root.join("a.txt"), root.join("b.txt")).unwrap();
+        assert_eq!(indexed_scan(&repo, workspace.path(), &["b.txt"]), full());
+        write(&root, "b.txt", "shared, edited through b");
+        assert_eq!(indexed_scan(&repo, workspace.path(), &["b.txt"]), full());
+        write(&root, "a.txt", "shared, edited through a");
+        assert_eq!(indexed_scan(&repo, workspace.path(), &["a.txt"]), full());
+        // A third name.
+        fs::hard_link(root.join("a.txt"), root.join("d.txt")).unwrap();
+        assert_eq!(indexed_scan(&repo, workspace.path(), &["d.txt"]), full());
+        write(&root, "a.txt", "shared by three");
+        assert_eq!(indexed_scan(&repo, workspace.path(), &["a.txt"]), full());
+    }
+
+    /// A name recorded as alone though linked, as a link made partway
+    /// through a scan once left it: the next look at the file finds it.
+    #[test]
+    fn a_linked_name_recorded_as_alone_is_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path(), None).unwrap();
+        let root = repo.root().to_owned();
+        write(&root, "a.txt", "shared");
+        fs::hard_link(root.join("a.txt"), root.join("b.txt")).unwrap();
+        let mut state = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
+        state.files.get_mut(b"a.txt".as_slice()).unwrap().linked = false;
+        state.save(workspace.path()).unwrap();
+
+        indexed_scan(&repo, workspace.path(), &["b.txt"]);
+        write(&root, "b.txt", "shared, edited");
+        let partial = indexed_scan(&repo, workspace.path(), &["b.txt"]);
+        let full = rescan(&repo, State::new(ObjectId::ROOT, ObjectId::ROOT));
+        assert_eq!(partial, full.tree_id);
+    }
+
+    #[test]
+    fn every_name_found_for_a_linked_file_is_recorded_as_linked() {
+        let mut found = vec![
+            Found {
+                path: b"a".to_vec(),
+                kind: EntryKind::File,
+                size: 1,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                inode: 7,
+                links: 1,
+            },
+            Found {
+                path: b"b".to_vec(),
+                kind: EntryKind::File,
+                size: 1,
+                mtime_ns: 0,
+                ctime_ns: 0,
+                inode: 7,
+                links: 2,
+            },
+        ];
+        share_links(&mut found);
+        assert!(found.iter().all(|file| file.links == 2));
     }
 }

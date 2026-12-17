@@ -14,7 +14,7 @@
 //!   replaced whole on each save. Once it holds many changes, the next save
 //!   writes a new base instead.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -37,9 +37,10 @@ const FORMAT_VERSION: u8 = 5;
 /// base.
 const FORMAT_VERSION_WITHOUT_LINKED_INDEX: u8 = 4;
 
-/// The most hard-linked files `state` lists. Past it, finding a linked
-/// file's other names reads the base.
-const MAX_LINKED: usize = 4096;
+/// The most hard-linked files `state` lists, which keeps it small, since
+/// it's rewritten on every save. Past it, finding a linked file's other
+/// names reads the base.
+const MAX_LINKED: usize = 1024;
 
 /// Version 2 kept every entry in `state` itself. It still loads, and the
 /// next save writes the current form.
@@ -291,13 +292,18 @@ fn decode_saved(data: &[u8]) -> std::result::Result<Saved, DecodeError> {
                     0 => None,
                     1 => {
                         let count = r.length()?;
+                        if count > MAX_LINKED {
+                            return Err(DecodeError::new("too many linked files"));
+                        }
                         let mut linked = BTreeMap::new();
                         for _ in 0..count {
                             let path = r.bytes()?.to_vec();
                             if !is_valid_path(&path) {
                                 return Err(DecodeError::new("an invalid path"));
                             }
-                            linked.insert(path, r.u64()?);
+                            if linked.insert(path, r.u64()?).is_some() {
+                                return Err(DecodeError::new("a linked file listed twice"));
+                            }
                         }
                         Some(linked)
                     }
@@ -637,8 +643,14 @@ pub trait PreviousState {
     fn snapshot_time_ns(&self) -> i64;
     /// The tracked files at `path` and under it.
     fn under(&self, path: &[u8]) -> Result<BTreeMap<Vec<u8>, FileState>>;
-    /// Every tracked file whose inode is in `inodes`.
-    fn with_inodes(&self, inodes: &HashSet<u64>) -> Result<BTreeMap<Vec<u8>, FileState>>;
+    /// Every tracked file whose inode is in `inodes`. `vouched` gives, for
+    /// inodes found through a name recorded as linked, how many names the
+    /// file has now.
+    fn with_inodes(
+        &self,
+        inodes: &HashSet<u64>,
+        vouched: &HashMap<u64, u64>,
+    ) -> Result<BTreeMap<Vec<u8>, FileState>>;
 }
 
 impl PreviousState for State {
@@ -665,7 +677,11 @@ impl PreviousState for State {
         Ok(found)
     }
 
-    fn with_inodes(&self, inodes: &HashSet<u64>) -> Result<BTreeMap<Vec<u8>, FileState>> {
+    fn with_inodes(
+        &self,
+        inodes: &HashSet<u64>,
+        _vouched: &HashMap<u64, u64>,
+    ) -> Result<BTreeMap<Vec<u8>, FileState>> {
         Ok(self
             .files
             .iter()
@@ -688,8 +704,12 @@ impl PreviousState for StateIndex {
         StateIndex::under(self, path)
     }
 
-    fn with_inodes(&self, inodes: &HashSet<u64>) -> Result<BTreeMap<Vec<u8>, FileState>> {
-        StateIndex::with_inodes(self, inodes)
+    fn with_inodes(
+        &self,
+        inodes: &HashSet<u64>,
+        vouched: &HashMap<u64, u64>,
+    ) -> Result<BTreeMap<Vec<u8>, FileState>> {
+        StateIndex::with_inodes(self, inodes, vouched)
     }
 }
 
@@ -787,13 +807,30 @@ impl StateIndex {
         Ok(None)
     }
 
-    /// Every tracked file whose inode is in `inodes`. If every one is a
-    /// hard-linked file's, the index of those answers; otherwise, such as
-    /// for a file just linked that was recorded alone, it reads the base.
-    pub fn with_inodes(&self, inodes: &HashSet<u64>) -> Result<BTreeMap<Vec<u8>, FileState>> {
+    /// Every tracked file whose inode is in `inodes`.
+    ///
+    /// The index of linked files answers if, for every inode, the file was
+    /// found through a name recorded as linked, and the index lists at
+    /// least as many names for it as the file has now, in `vouched`. Then
+    /// none can be missing: inode numbers alone repeat across devices, and
+    /// a name recorded alone may since have been linked. Otherwise, such as
+    /// for a name just linked, it reads the base.
+    pub fn with_inodes(
+        &self,
+        inodes: &HashSet<u64>,
+        vouched: &HashMap<u64, u64>,
+    ) -> Result<BTreeMap<Vec<u8>, FileState>> {
         if let Some(linked) = &self.linked {
-            let indexed: HashSet<u64> = linked.values().copied().collect();
-            if inodes.iter().all(|inode| indexed.contains(inode)) {
+            let mut listed: HashMap<u64, u64> = HashMap::new();
+            for inode in linked.values() {
+                *listed.entry(*inode).or_default() += 1;
+            }
+            let complete = inodes.iter().all(|inode| {
+                vouched
+                    .get(inode)
+                    .is_some_and(|names| listed.get(inode).is_some_and(|count| count >= names))
+            });
+            if complete {
                 let mut found = BTreeMap::new();
                 for (path, inode) in linked {
                     if inodes.contains(inode)
@@ -996,7 +1033,9 @@ mod tests {
         let under: Vec<Vec<u8>> = index.under(b"a").unwrap().into_keys().collect();
         assert_eq!(under, [b"a".to_vec(), b"a/b".to_vec(), b"a/c/d".to_vec()]);
         assert!(index.under(b"c").unwrap().is_empty());
-        let linked = index.with_inodes(&HashSet::from([2, 5])).unwrap();
+        let linked = index
+            .with_inodes(&HashSet::from([2, 5]), &HashMap::new())
+            .unwrap();
         assert_eq!(
             linked.into_keys().collect::<Vec<_>>(),
             [b"a/b".to_vec(), b"b".to_vec()]
@@ -1215,12 +1254,13 @@ mod tests {
             [&b"x".to_vec(), &b"y/x".to_vec()]
         );
         let inodes = HashSet::from([50]);
-        let from_index = index.with_inodes(&inodes).unwrap();
+        let both = HashMap::from([(50, 2)]);
+        let from_index = index.with_inodes(&inodes, &both).unwrap();
         assert_eq!(from_index, index.with_inodes_from_base(&inodes).unwrap());
         assert_eq!(from_index.len(), 2);
-        // An inode not in the index reads the base.
+        // An inode not found through a linked name reads the base.
         let mixed = HashSet::from([50, 1]);
-        assert_eq!(index.with_inodes(&mixed).unwrap().len(), 3);
+        assert_eq!(index.with_inodes(&mixed, &both).unwrap().len(), 3);
 
         // A link made, one removed, and one recorded as no longer linked.
         let changes = BTreeMap::from([
@@ -1239,9 +1279,33 @@ mod tests {
         );
         let inodes = HashSet::from([60]);
         assert_eq!(
-            index.with_inodes(&inodes).unwrap(),
+            index
+                .with_inodes(&inodes, &HashMap::from([(60, 1)]))
+                .unwrap(),
             index.with_inodes_from_base(&inodes).unwrap()
         );
+    }
+
+    /// The same inode number on two devices, or a name recorded alone and
+    /// linked since: the index lists fewer names than the file has, so the
+    /// base is read and finds the one recorded alone.
+    #[test]
+    fn an_index_listing_fewer_names_than_the_file_has_reads_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_with(&[]);
+        state.files.insert(b"m1/p".to_vec(), linked_file(50, 1));
+        state.files.insert(b"m2/q".to_vec(), file(50, 2));
+        state.save(dir.path()).unwrap();
+        let index = StateIndex::open(dir.path()).unwrap().unwrap();
+        let inodes = HashSet::from([50]);
+        let found = index
+            .with_inodes(&inodes, &HashMap::from([(50, 2)]))
+            .unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        let found = index
+            .with_inodes(&inodes, &HashMap::from([(50, 1)]))
+            .unwrap();
+        assert_eq!(found.keys().collect::<Vec<_>>(), [&b"m1/p".to_vec()]);
     }
 
     #[test]
@@ -1256,7 +1320,13 @@ mod tests {
         state.save(dir.path()).unwrap();
         let index = StateIndex::open(dir.path()).unwrap().unwrap();
         assert!(index.linked.is_none());
-        assert_eq!(index.with_inodes(&HashSet::from([7])).unwrap().len(), 1);
+        assert_eq!(
+            index
+                .with_inodes(&HashSet::from([7]), &HashMap::from([(7, 1)]))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

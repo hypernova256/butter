@@ -739,7 +739,7 @@ descendants, which nothing depends on, since sync uses bookmarks.
 - Linking a tracked file that was recorded alone reads the whole table of
   the working-copy state once to find its other names, about 13 ms on
   100,000 files, and so does every edit to a hard-linked file in a
-  workspace tracking more than 4,096 of them. An edit through a link made
+  workspace tracking more than 1,024 of them. An edit through a link made
   and removed between two commands, such as
   `ln a t; echo x >> t; rm t`, waits for the next full scan, since nothing
   left says which file `t` was.
