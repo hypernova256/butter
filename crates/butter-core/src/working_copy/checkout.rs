@@ -6,22 +6,25 @@
 //! copy. Tree entry names were validated when the trees were read, so no
 //! component is empty, `.`, `..`, or contains a slash.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use butter_store::durable::random_name;
+use butter_store::object::{ObjectKind, names_match};
 use butter_store::{EntryKind, ObjectId, Store};
-use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 
 use super::state::FileState;
-use crate::diff::diff_trees;
+use crate::config::OVERRIDE_CONFIG_FILE;
+use crate::diff::{Change, diff_trees};
 use crate::error::{Error, Result};
+use crate::tree::{FileEntry, flatten};
 
 /// Where new files are written before being renamed into place. It's inside
 /// `.butter`, on the same filesystem as the working copy, and out of sight
@@ -40,8 +43,22 @@ fn checkout_error(path: &[u8], action: &str, err: impl std::fmt::Display) -> Err
     ))
 }
 
+/// What checkout expects to find on disk at the paths it changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expect {
+    /// The files `files` describes, as a snapshot just recorded them.
+    Tracked,
+    /// Each file as it is in either tree, because an earlier checkout
+    /// between them stopped partway.
+    EitherTree,
+}
+
 /// Changes the files in `root` from `from` to `to`, and returns the updated
 /// state of every tracked file.
+///
+/// Before changing anything, checkout checks that it won't overwrite or
+/// delete a file it doesn't know about and that every new file can be
+/// written, so problems it can predict leave the files untouched.
 pub(crate) fn checkout(
     store: &Store,
     root: &Path,
@@ -49,6 +66,7 @@ pub(crate) fn checkout(
     from: &ObjectId,
     to: &ObjectId,
     files: &BTreeMap<Vec<u8>, FileState>,
+    expect: Expect,
 ) -> Result<BTreeMap<Vec<u8>, FileState>> {
     let changes = diff_trees(store, from, to)?;
     let root_dir = rustix::fs::open(root, DIR_FLAGS, Mode::empty())
@@ -68,6 +86,7 @@ pub(crate) fn checkout(
     let tmp_dir = rustix::fs::open(&tmp_path, DIR_FLAGS, Mode::empty())
         .map_err(|err| checkout_error(tmp_path.as_os_str().as_bytes(), "open", err))?;
 
+    preflight(store, &root_dir, &tmp_dir, to, &changes, files, expect)?;
     let mut files = files.clone();
 
     // Remove deleted files first, so a directory can take the place of a
@@ -118,16 +137,226 @@ pub(crate) fn checkout(
             change.path.clone(),
             FileState {
                 kind: entry.kind,
-                size: stat.st_size as u64,
-                mtime_ns: (stat.st_mtime as i64)
-                    .saturating_mul(1_000_000_000)
-                    .saturating_add(stat.st_mtime_nsec as i64),
-                inode: stat.st_ino as u64,
+                size: size(&stat),
+                mtime_ns: mtime_ns(&stat),
+                inode: inode(&stat),
                 id: entry.id,
             },
         );
     }
     Ok(files)
+}
+
+/// Checks everything that could make the checkout fail or lose data, before
+/// it changes anything.
+fn preflight(
+    store: &Store,
+    root_dir: &OwnedFd,
+    tmp_dir: &OwnedFd,
+    to: &ObjectId,
+    changes: &[Change],
+    files: &BTreeMap<Vec<u8>, FileState>,
+    expect: Expect,
+) -> Result<()> {
+    let removed: HashSet<&[u8]> = changes
+        .iter()
+        .filter(|change| change.after.is_none())
+        .map(|change| change.path.as_slice())
+        .collect();
+
+    for change in changes {
+        check_on_disk(root_dir, change, files, expect)?;
+        let Some(entry) = change.after else {
+            continue;
+        };
+        if !change.path.contains(&b'/') && names_match(&change.path, OVERRIDE_CONFIG_FILE) {
+            return Err(checkout_error(
+                &change.path,
+                "check out",
+                "it would replace your personal config",
+            ));
+        }
+        if entry.kind == EntryKind::Symlink {
+            let target = store.read_blob(&entry.id)?;
+            if target.is_empty() || target.contains(&0) {
+                return Err(checkout_error(
+                    &change.path,
+                    "check out",
+                    "invalid symlink target",
+                ));
+            }
+        } else if !store.contains(&entry.id) {
+            return Err(butter_store::StoreError::NotFound(entry.id).into());
+        }
+        // Every directory above a new file must be a directory, or a file
+        // this checkout deletes.
+        let mut ancestor = split_parent(&change.path).0;
+        while !ancestor.is_empty() {
+            if let Some(stat) = stat_at(root_dir, ancestor)?
+                && FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+                && !removed.contains(ancestor)
+            {
+                return Err(checkout_error(
+                    &change.path,
+                    "create",
+                    format!(
+                        "{} is a file, not a directory",
+                        String::from_utf8_lossy(ancestor)
+                    ),
+                ));
+            }
+            ancestor = split_parent(ancestor).0;
+        }
+    }
+
+    if is_case_insensitive(tmp_dir)? {
+        let mut seen: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        for path in flatten(store, to)?.into_keys() {
+            if let Some(other) = seen.insert(path.to_ascii_lowercase(), path.clone()) {
+                return Err(Error::Checkout(format!(
+                    "can't check out both {} and {}: this filesystem ignores case",
+                    String::from_utf8_lossy(&other),
+                    String::from_utf8_lossy(&path)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that the file on disk at a changed path is one checkout expects,
+/// so it never overwrites or deletes anything it can't restore.
+fn check_on_disk(
+    root_dir: &OwnedFd,
+    change: &Change,
+    files: &BTreeMap<Vec<u8>, FileState>,
+    expect: Expect,
+) -> Result<()> {
+    let Some(stat) = stat_at(root_dir, &change.path)? else {
+        return Ok(());
+    };
+    let file_type = FileType::from_raw_mode(stat.st_mode);
+    if file_type == FileType::Directory {
+        // Holds files this checkout removes; a leftover untracked file makes
+        // the final rename fail without losing anything.
+        return Ok(());
+    }
+    let in_the_way = || {
+        checkout_error(
+            &change.path,
+            "replace",
+            "the file on disk isn't the version butter recorded",
+        )
+    };
+    match expect {
+        Expect::Tracked => {
+            let known = files.get(&change.path).ok_or_else(in_the_way)?;
+            let matches = known.size == size(&stat)
+                && known.mtime_ns == mtime_ns(&stat)
+                && known.inode == inode(&stat)
+                && (known.kind == EntryKind::Symlink) == (file_type == FileType::Symlink);
+            if !matches {
+                return Err(in_the_way());
+            }
+        }
+        Expect::EitherTree => {
+            let on_disk = read_on_disk(root_dir, &change.path, file_type)
+                .map_err(|err| checkout_error(&change.path, "read", err))?;
+            let matches = |entry: &Option<FileEntry>| {
+                entry.is_some_and(|entry| {
+                    Some((entry.kind == EntryKind::Symlink, entry.id)) == on_disk
+                })
+            };
+            if !matches(&change.before) && !matches(&change.after) {
+                return Err(in_the_way());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Hashes the file at `path` as a blob, noting whether it's a symlink.
+fn read_on_disk(
+    root_dir: &OwnedFd,
+    path: &[u8],
+    file_type: FileType,
+) -> io::Result<Option<(bool, ObjectId)>> {
+    let (parent, name) = split_parent(path);
+    let Ok(Some(dir)) = open_dir(root_dir, parent, false) else {
+        return Ok(None);
+    };
+    let name = OsStr::from_bytes(name);
+    let contents = match file_type {
+        FileType::Symlink => rustix::fs::readlinkat(&dir, name, Vec::new())?.into_bytes(),
+        FileType::RegularFile => {
+            let fd = rustix::fs::openat(
+                &dir,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            let mut contents = Vec::new();
+            File::from(fd).read_to_end(&mut contents)?;
+            contents
+        }
+        _ => return Ok(None),
+    };
+    let id = ObjectId::hash(ObjectKind::Blob, &contents);
+    Ok(Some((file_type == FileType::Symlink, id)))
+}
+
+/// `lstat` of `path` below the root, or `None` if it doesn't exist.
+fn stat_at(root_dir: &OwnedFd, path: &[u8]) -> Result<Option<Stat>> {
+    let (parent, name) = split_parent(path);
+    let dir = match open_dir(root_dir, parent, false) {
+        Ok(Some(dir)) => dir,
+        // A missing parent, or a file where the parent should be, means
+        // nothing exists at `path`.
+        Ok(None) | Err(Error::Checkout(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    match rustix::fs::statat(&dir, OsStr::from_bytes(name), AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(stat)),
+        Err(Errno::NOENT | Errno::NOTDIR) => Ok(None),
+        Err(err) => Err(checkout_error(path, "read", err)),
+    }
+}
+
+/// Whether the filesystem holding `dir` treats names that differ only in
+/// case as the same file, as macOS usually does.
+fn is_case_insensitive(dir: &OwnedFd) -> Result<bool> {
+    let name = format!("case-probe-{}", random_name());
+    let probe = |err| checkout_error(b"a case probe file", "create", err);
+    rustix::fs::openat(
+        dir,
+        name.as_str(),
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(probe)?;
+    let upper = name.to_ascii_uppercase();
+    let insensitive = rustix::fs::statat(dir, upper.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
+    let _ = rustix::fs::unlinkat(dir, name.as_str(), AtFlags::empty());
+    Ok(insensitive)
+}
+
+// `Stat` field types differ between Linux and macOS, so these casts are
+// only redundant on some platforms.
+#[allow(clippy::unnecessary_cast)]
+fn mtime_ns(stat: &Stat) -> i64 {
+    (stat.st_mtime as i64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(stat.st_mtime_nsec as i64)
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn size(stat: &Stat) -> u64 {
+    stat.st_size as u64
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn inode(stat: &Stat) -> u64 {
+    stat.st_ino as u64
 }
 
 fn split_parent(path: &[u8]) -> (&[u8], &[u8]) {

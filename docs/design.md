@@ -321,6 +321,10 @@ tool can't convert to Git:
   rename.
 - Butter snapshots the working copy before any operation that could overwrite
   it.
+- Before a checkout changes any file, butter checks that it won't overwrite or
+  delete a file it didn't record, and writes a journal. If the checkout
+  stops partway, the next command finishes it instead of recording the
+  half-updated files as edits.
 - Killing butter at any point leaves a valid repository. The operation log
   makes every operation recoverable.
 - Tests include fuzzing, property tests for merge, squash, and split, and

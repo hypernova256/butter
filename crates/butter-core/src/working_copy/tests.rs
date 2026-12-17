@@ -3,7 +3,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
-use butter_store::EntryKind;
+use butter_store::{Commit, EntryKind};
 
 use super::*;
 use crate::tree::flatten;
@@ -202,6 +202,7 @@ fn checkout_refuses_to_write_through_symlinks() {
         &crate::repo::empty_tree_id(),
         &tree,
         &BTreeMap::new(),
+        checkout::Expect::Tracked,
     );
     assert!(
         matches!(result, Err(crate::Error::Checkout(_))),
@@ -307,4 +308,158 @@ fn rejects_hostile_trees_that_are_too_deep() {
         crate::diff::diff_trees(store, &crate::repo::empty_tree_id(), &tree_id),
         Err(crate::Error::PathTooLong(_))
     ));
+}
+
+/// Builds a tree from `(path, kind, contents)` entries.
+fn tree_of(repo: &Repo, entries: &[(&str, EntryKind, &str)]) -> butter_store::ObjectId {
+    let files = entries
+        .iter()
+        .map(|(path, kind, contents)| {
+            let state = FileState {
+                kind: *kind,
+                size: 0,
+                mtime_ns: 0,
+                inode: 0,
+                id: repo.store().write_blob(contents.as_bytes()).unwrap(),
+            };
+            (path.as_bytes().to_vec(), state)
+        })
+        .collect();
+    write_tree(repo.store(), &files).unwrap()
+}
+
+/// Snapshots, then checks out `to` the way undo would.
+fn checkout_to(repo: &mut Repo, to: butter_store::ObjectId) -> crate::Result<()> {
+    super::snapshot(repo)?;
+    let state = State::load(repo.dir())?;
+    checkout::checkout(
+        repo.store(),
+        repo.root(),
+        repo.dir(),
+        &state.tree_id,
+        &to,
+        &state.files,
+        checkout::Expect::Tracked,
+    )
+    .map(|_| ())
+}
+
+#[test]
+fn checkout_refuses_to_replace_personal_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, ".butter.override.toml", "[user]\nname = \"Me\"\n");
+    let hostile = tree_of(
+        &repo,
+        &[(
+            ".Butter.Override.toml",
+            EntryKind::File,
+            "[user]\nname = \"Impostor\"\n",
+        )],
+    );
+    let result = checkout_to(&mut repo, hostile);
+    assert!(
+        matches!(result, Err(crate::Error::Checkout(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".butter.override.toml")).unwrap(),
+        "[user]\nname = \"Me\"\n"
+    );
+}
+
+#[test]
+fn checkout_checks_everything_before_changing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, "keep", "tracked");
+    let bad_symlink = tree_of(
+        &repo,
+        &[("a", EntryKind::File, "new"), ("z", EntryKind::Symlink, "")],
+    );
+    let result = checkout_to(&mut repo, bad_symlink);
+    assert!(
+        matches!(result, Err(crate::Error::Checkout(_))),
+        "{result:?}"
+    );
+    assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "tracked");
+    assert!(!root.join("a").exists());
+}
+
+#[test]
+fn checkout_never_overwrites_untracked_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, ".gitignore", ".env\n");
+    write(root, ".env", "SECRET=1");
+    let replaces_env = tree_of(
+        &repo,
+        &[
+            (".gitignore", EntryKind::File, ".env\n"),
+            (".env", EntryKind::File, "SECRET=hostile"),
+        ],
+    );
+    let result = checkout_to(&mut repo, replaces_env);
+    assert!(
+        matches!(result, Err(crate::Error::Checkout(_))),
+        "{result:?}"
+    );
+    assert_eq!(fs::read_to_string(root.join(".env")).unwrap(), "SECRET=1");
+}
+
+#[test]
+fn the_next_command_finishes_an_interrupted_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, "a", "old a");
+    write(root, "b", "old b");
+    super::snapshot(&mut repo).unwrap();
+    let from = State::load(repo.dir()).unwrap().tree_id;
+    let to = tree_of(
+        &repo,
+        &[
+            ("a", EntryKind::File, "new a"),
+            ("c", EntryKind::File, "new c"),
+        ],
+    );
+
+    // Point the working-copy commit at `to`, then "crash" after changing
+    // only some of the files.
+    let commit_id = repo.working_copy_commit_id().unwrap();
+    let commit = Commit {
+        tree: to,
+        ..repo.read_commit(&commit_id).unwrap()
+    };
+    let new_commit = repo.store().write(&commit).unwrap();
+    let mut view = repo.view().clone();
+    replace_commit(&mut view, commit_id, new_commit);
+    repo.commit_operation(view, "move", None).unwrap();
+    Journal {
+        from_tree: from,
+        to_tree: to,
+        commit_id: new_commit,
+    }
+    .save(repo.dir())
+    .unwrap();
+    write(root, "a", "new a");
+    fs::remove_file(root.join("b")).unwrap();
+
+    let result = super::snapshot(&mut repo).unwrap();
+    assert!(
+        result.operation.is_none(),
+        "nothing was recorded as an edit"
+    );
+    assert_eq!(
+        repo.read_commit(&repo.working_copy_commit_id().unwrap())
+            .unwrap()
+            .tree,
+        to
+    );
+    assert_eq!(fs::read_to_string(root.join("c")).unwrap(), "new c");
+    assert!(!root.join("b").exists());
+    assert!(Journal::load(repo.dir()).unwrap().is_none());
 }
