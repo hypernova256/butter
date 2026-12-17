@@ -20,7 +20,9 @@ enum Command {
     Init(commands::init::Args),
     Log(commands::log::Args),
     New(commands::new::Args),
+    Op(commands::op::Args),
     Status(commands::status::Args),
+    Undo(commands::undo::Args),
 }
 
 fn main() -> ExitCode {
@@ -31,7 +33,9 @@ fn main() -> ExitCode {
         Command::Init(args) => commands::init::run(args),
         Command::Log(args) => commands::log::run(args),
         Command::New(args) => commands::new::run(args),
+        Command::Op(args) => commands::op::run(args),
         Command::Status(args) => commands::status::run(args),
+        Command::Undo(args) => commands::undo::run(args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

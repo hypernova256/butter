@@ -1,0 +1,48 @@
+use anyhow::Result;
+use clap::Subcommand;
+
+use crate::ui;
+
+/// Inspect the operation log.
+#[derive(clap::Args)]
+pub struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show the operation log, newest first.
+    Log {
+        /// Show at most this many operations.
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+    },
+}
+
+pub fn run(args: Args) -> Result<()> {
+    match args.command {
+        Command::Log { limit } => log(limit),
+    }
+}
+
+fn log(limit: Option<usize>) -> Result<()> {
+    let repo = ui::open_repo()?;
+    let operations = butter_core::operation::log(&repo)?;
+    for (index, (id, operation)) in operations
+        .iter()
+        .take(limit.unwrap_or(usize::MAX))
+        .enumerate()
+    {
+        let marker = if index == 0 { '@' } else { '○' };
+        println!(
+            "{marker}  {} {}@{} {}",
+            ui::short_commit_id(id),
+            operation.user,
+            operation.host,
+            ui::format_time(&operation.time),
+        );
+        println!("│  {}", operation.description);
+    }
+    Ok(())
+}
