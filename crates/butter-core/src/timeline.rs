@@ -14,9 +14,10 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
+use butter_store::durable::{random_name, sync_dir};
 use butter_store::{Actor, Agent, ChangeId, Event, EventKind};
 
 use crate::error::{Result, io_error};
@@ -100,36 +101,86 @@ fn checksum(data: &[u8]) -> [u8; CHECKSUM_LEN] {
         .expect("BLAKE3 hashes are 32 bytes")
 }
 
+/// What follows the readable records in a journal.
+#[derive(Debug, PartialEq, Eq)]
+enum Tail {
+    /// Nothing: every record is readable.
+    Clean,
+    /// The start of a record that was never finished, such as after a
+    /// crash. Safe to cut off.
+    Incomplete,
+    /// A complete record that fails its checksum or doesn't decode, and
+    /// possibly good records after it. Never cut off.
+    Damaged,
+}
+
 /// Splits journal bytes into events, stopping at the first record that's
-/// incomplete or damaged. Returns the events and the length of the valid
-/// prefix.
-fn parse(data: &[u8]) -> (Vec<Event>, usize) {
+/// incomplete or damaged. Returns the events, the length of the readable
+/// prefix, and what follows it.
+fn parse(data: &[u8]) -> (Vec<Event>, usize, Tail) {
     let mut events = Vec::new();
     let mut offset = 0;
-    while data.len() - offset >= HEADER_LEN {
+    loop {
+        let rest = data.len() - offset;
+        if rest == 0 {
+            return (events, offset, Tail::Clean);
+        }
+        if rest < HEADER_LEN {
+            return (events, offset, Tail::Incomplete);
+        }
         let header = &data[offset..offset + HEADER_LEN];
         let len = u32::from_be_bytes(header[..4].try_into().expect("4 bytes")) as usize;
         let start = offset + HEADER_LEN;
-        if len > MAX_RECORD_LEN || data.len() - start < len {
-            break;
+        if len > MAX_RECORD_LEN {
+            return (events, offset, Tail::Damaged);
+        }
+        if data.len() - start < len {
+            return (events, offset, Tail::Incomplete);
         }
         let body = &data[start..start + len];
         if checksum(body) != header[4..] {
-            break;
+            return (events, offset, Tail::Damaged);
         }
         match Event::decode(body) {
             Ok(event) => events.push(event),
-            Err(_) => break,
+            Err(_) => return (events, offset, Tail::Damaged),
         }
         offset = start + len;
     }
-    (events, offset)
+}
+
+/// Opens and locks the journal at `path`, creating it if needed. Returns the
+/// file and whether it was just created.
+///
+/// Redaction may replace the journal while this waits for the lock, so after
+/// locking, it checks that the file it holds is still the one at `path`.
+fn open_locked(path: &Path) -> io::Result<(File, bool)> {
+    loop {
+        let created = !path.exists();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        file.lock()?;
+        let current = fs::symlink_metadata(path);
+        match current {
+            Ok(current) if current.ino() == file.metadata()?.ino() => return Ok((file, created)),
+            // Replaced or removed while waiting: open whatever is there now.
+            _ => continue,
+        }
+    }
 }
 
 /// Appends `events` to a change's timeline. Does nothing if there are none.
 ///
 /// The journal is locked while appending, so events from concurrent commands
-/// never interleave. A partial record left by a crash is cut off first.
+/// never interleave. A partial record left by a crash is cut off first. A
+/// damaged record is never cut off: the journal is moved aside to
+/// `<change>.damaged-<random>` for recovery, and a new one starts with the
+/// records before the damage.
 pub fn record(repo: &Repo, change: &ChangeId, events: &[Event]) -> Result<()> {
     if events.is_empty() {
         return Ok(());
@@ -143,22 +194,34 @@ pub fn record(repo: &Repo, change: &ChangeId, events: &[Event]) -> Result<()> {
         .create(dir)
         .map_err(io_error(context()))?;
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&path)
-        .map_err(io_error(context()))?;
-    file.lock().map_err(io_error(context()))?;
-
+    let (mut file, created) = open_locked(&path).map_err(io_error(context()))?;
     let mut existing = Vec::new();
     file.read_to_end(&mut existing)
         .map_err(io_error(context()))?;
-    let (_, valid) = parse(&existing);
-    if valid != existing.len() {
-        file.set_len(valid as u64).map_err(io_error(context()))?;
+    let (_, valid, tail) = parse(&existing);
+    match tail {
+        Tail::Clean => {}
+        Tail::Incomplete => file.set_len(valid as u64).map_err(io_error(context()))?,
+        Tail::Damaged => {
+            let aside =
+                path.with_file_name(format!("{}.damaged-{}", change.to_letters(), random_name()));
+            // Keep the damaged journal, start a new one with the readable
+            // records, then put it in place while still holding the lock.
+            let fresh_path =
+                path.with_file_name(format!(".{}.tmp-{}", change.to_letters(), random_name()));
+            let mut fresh = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&fresh_path)
+                .map_err(io_error(context()))?;
+            fresh
+                .write_all(&existing[..valid])
+                .map_err(io_error(context()))?;
+            fs::hard_link(&path, &aside).map_err(io_error(context()))?;
+            fs::rename(&fresh_path, &path).map_err(io_error(context()))?;
+            file = fresh;
+        }
     }
     file.seek(SeekFrom::Start(valid as u64))
         .map_err(io_error(context()))?;
@@ -172,6 +235,10 @@ pub fn record(repo: &Repo, change: &ChangeId, events: &[Event]) -> Result<()> {
     }
     file.write_all(&records).map_err(io_error(context()))?;
     file.sync_data().map_err(io_error(context()))?;
+    if created || tail == Tail::Damaged {
+        // A new file's directory entry must be durable too.
+        sync_dir(dir).map_err(io_error(context()))?;
+    }
     Ok(())
 }
 
@@ -300,16 +367,38 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_record_ends_the_timeline() {
+    fn a_damaged_record_is_kept_aside_and_never_cut_off() {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repo::init(dir.path(), None).unwrap();
         let change = ChangeId::random();
-        record(&repo, &change, &[summary("first"), summary("second")]).unwrap();
+        record(
+            &repo,
+            &change,
+            &[summary("first"), summary("second"), summary("third")],
+        )
+        .unwrap();
         let path = journal_path(&repo, &change);
+
+        // Damage the second record's body.
         let mut data = fs::read(&path).unwrap();
-        let last = data.len() - 1;
-        data[last] ^= 0xff;
-        fs::write(&path, data).unwrap();
+        let second_body = {
+            let len = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+            HEADER_LEN + len + HEADER_LEN
+        };
+        data[second_body] ^= 0xff;
+        fs::write(&path, &data).unwrap();
         assert_eq!(texts(&events(&repo, &change).unwrap()), ["first"]);
+
+        record(&repo, &change, &[summary("fourth")]).unwrap();
+        assert_eq!(texts(&events(&repo, &change).unwrap()), ["first", "fourth"]);
+        // The damaged journal, with the third event, is kept for recovery.
+        let aside: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains(".damaged-"))
+            .collect();
+        assert_eq!(aside.len(), 1);
+        let kept = fs::read(path.with_file_name(&aside[0])).unwrap();
+        assert_eq!(kept, data);
     }
 }
