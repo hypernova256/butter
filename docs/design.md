@@ -561,6 +561,11 @@ tool can't convert to Git:
   delete a file it didn't record, and writes a journal. If the checkout
   stops partway, the next command finishes it instead of recording the
   half-updated files as edits.
+- An operation that moves the workspace is recorded before the files and
+  the working-copy state catch up. If butter stops in between, the next
+  command looks at the operation that moved the workspace: after a
+  snapshot, the files on disk are what someone made, and are scanned as
+  they are; after anything else, it finishes checking out the new files.
 - Killing butter at any point leaves a valid repository. The operation log
   makes every operation recoverable.
 - Tests include fuzzing, property tests for merge, squash, and split, and
@@ -726,10 +731,6 @@ descendants, which nothing depends on, since sync uses bookmarks.
   through a link made and removed between two commands, such as
   `ln a t; echo x >> t; rm t`, waits for the next full scan, since nothing
   left says which file `t` was.
-- If butter stops between recording a snapshot's commit and saving the
-  working-copy state, and the files are then changed back exactly, the next
-  command takes them for an unfinished checkout and redoes the edit. The
-  edited contents are still in the store.
 
 ## Milestones
 

@@ -5,7 +5,7 @@ mod journal;
 pub(crate) mod scan;
 mod state;
 
-use butter_store::{Actor, Commit, Event, ObjectId, View};
+use butter_store::{Actor, Commit, Event, ObjectId, Operation, View};
 
 pub(crate) use checkout::CHECKOUT_TMP_DIR;
 pub use scan::{Skipped, write_tree};
@@ -160,6 +160,42 @@ fn snapshot_watched(
     })
 }
 
+/// What every snapshot's operation is called. Recovery tells a snapshot
+/// whose working-copy state wasn't saved by it.
+const SNAPSHOT_OPERATION: &str = "snapshot working copy";
+
+/// The most operations recovery looks back through.
+const MAX_OPERATIONS_BACK: usize = 10_000;
+
+/// Whether the workspace was moved from `saved` to the working-copy commit
+/// `commit_id` by a snapshot of its files, which stopped before saving the
+/// working-copy state.
+///
+/// Without this, the next snapshot couldn't tell that from an operation
+/// that moved the workspace and stopped before checking out the new files:
+/// if the files had since been changed back to exactly the saved tree, it
+/// would check out the snapshot's files over them.
+fn snapshot_left_unsaved(repo: &Repo, saved: ObjectId, commit_id: ObjectId) -> Result<bool> {
+    let workspace = repo.workspace_name();
+    let mut operation = repo.operation().clone();
+    for _ in 0..MAX_OPERATIONS_BACK {
+        let Some(parent_id) = operation.parents.first() else {
+            return Ok(false);
+        };
+        let parent: Operation = repo.store().read(parent_id)?;
+        let before: View = repo.store().read(&parent.view)?;
+        let before = before.workspaces.get(workspace).map(|entry| entry.commit);
+        if before != Some(commit_id) {
+            // `operation` is the one that moved the workspace here.
+            return Ok(operation.description == SNAPSHOT_OPERATION
+                && operation.workspace == workspace
+                && before == Some(saved));
+        }
+        operation = parent;
+    }
+    Ok(false)
+}
+
 /// How many changed paths a watched snapshot looks up one by one.
 const MANY_PATHS: usize = 256;
 
@@ -170,12 +206,18 @@ fn snapshot_scanning(repo: &mut Repo, recording: Recording, rebuild: bool) -> Re
         // the half-updated files are never recorded as edits.
         finish_checkout(repo, &journal, Expect::EitherTree)?;
     }
-    let state = State::load(repo.workspace_dir())?;
+    let mut state = State::load(repo.workspace_dir())?;
+    let commit_id = repo.working_copy_commit_id()?;
+    if state.commit_id != commit_id && snapshot_left_unsaved(repo, state.commit_id, commit_id)? {
+        // The working-copy commit is a snapshot of these files whose state
+        // wasn't saved. The files on disk are what someone made, not a
+        // checkout to finish: scan them as belonging to that commit.
+        state.commit_id = commit_id;
+    }
     let previous_commit = state.commit_id;
     let previous_tree = state.tree_id;
     let scan = scan::scan(repo.store(), repo.root(), state, rebuild)?;
 
-    let commit_id = repo.working_copy_commit_id()?;
     if previous_commit != commit_id && scan.tree_id == previous_tree {
         // An operation changed the working-copy commit, but butter stopped
         // before updating the files. Finish updating them.
@@ -252,7 +294,7 @@ fn record_tree(
     };
     let new_commit_id = repo.store().write(&rewritten)?;
     let workspace = repo.workspace_name().to_owned();
-    let operation = repo.transact("snapshot working copy", None, |view| {
+    let operation = repo.transact(SNAPSHOT_OPERATION, None, |view| {
         // A snapshot rewrites the same change, so its bookmarks follow.
         view.move_bookmarks(&commit_id, &new_commit_id);
         move_workspace(view, &workspace, commit_id, new_commit_id)

@@ -626,3 +626,73 @@ fn a_snapshot_saves_a_state_from_before_in_the_current_form() {
         state.files
     );
 }
+
+/// Records what a snapshot of the files as they are now would, then
+/// "crashes" before saving the working-copy state.
+fn snapshot_without_saving_the_state(repo: &mut Repo) {
+    let state = State::load(repo.workspace_dir()).unwrap();
+    let scan = scan::scan(repo.store(), repo.root(), state, false).unwrap();
+    let commit_id = repo.working_copy_commit_id().unwrap();
+    let editor = timeline::person(repo);
+    let (operation, _, _) =
+        record_tree(repo, commit_id, scan.tree_id, Recording::edits_by(editor)).unwrap();
+    assert!(operation.is_some(), "the snapshot recorded an operation");
+}
+
+#[test]
+fn an_exact_revert_after_a_snapshot_that_stopped_before_saving_the_state_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, "file", "v1");
+    snapshot(&mut repo).unwrap();
+    let saved_tree = State::load(repo.workspace_dir()).unwrap().tree_id;
+
+    write(root, "file", "v2 is longer");
+    snapshot_without_saving_the_state(&mut repo);
+    // Changed back exactly, so the files match the saved state's tree.
+    write(root, "file", "v1");
+
+    let result = snapshot(&mut repo).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("file")).unwrap(),
+        "v1",
+        "the revert stays"
+    );
+    assert!(
+        result.operation.is_some(),
+        "the revert is recorded as an edit"
+    );
+    let commit = repo
+        .read_commit(&repo.working_copy_commit_id().unwrap())
+        .unwrap();
+    assert_eq!(commit.tree, saved_tree);
+    assert_eq!(
+        State::load(repo.workspace_dir()).unwrap().commit_id,
+        repo.working_copy_commit_id().unwrap()
+    );
+}
+
+#[test]
+fn a_snapshot_that_stopped_before_saving_the_state_is_taken_up_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    write(root, "file", "v1");
+    snapshot(&mut repo).unwrap();
+    write(root, "file", "v2 is longer");
+    snapshot_without_saving_the_state(&mut repo);
+    let recorded = repo.working_copy_commit_id().unwrap();
+
+    let result = snapshot(&mut repo).unwrap();
+    assert!(result.operation.is_none(), "nothing new to record");
+    assert_eq!(repo.working_copy_commit_id().unwrap(), recorded);
+    assert_eq!(
+        fs::read_to_string(root.join("file")).unwrap(),
+        "v2 is longer"
+    );
+    assert_eq!(
+        State::load(repo.workspace_dir()).unwrap().commit_id,
+        recorded
+    );
+}
