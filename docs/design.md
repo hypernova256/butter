@@ -299,7 +299,10 @@ OpenSSH's security key providers. They all sign as `sk-ecdsa` keys:
   as a USB security key, so no butter setting is needed.
 
 Whose reviews count is set in `/etc/butter/butter.toml`, which must be owned
-by root and writable only by root, along with its directory. An agent
+by root and writable only by root, along with its directory. A symlink, such
+as NixOS's `environment.etc` makes, counts if the file it points to and every
+directory on the way are root's; sticky directories like `/nix/store` are
+fine. An agent
 running as you can't change that file, so it can't add a key it controls.
 List everyone, including yourself:
 
@@ -307,6 +310,7 @@ List everyone, including yourself:
 [[review.reviewers]]
 name = "Mohammad"
 key = "sk-ssh-ed25519@openssh.com AAAA..."
+grants = true
 
 [[review.reviewers]]
 name = "Essam"
@@ -335,7 +339,10 @@ pass for a grant, and stores it in `~/.butter/trust`. A grant applies in
 every repository. `butter trust list` shows grants, and `butter trust
 remove` deletes them.
 
-A grant counts only if a trusted reviewer signed it, like a review. A
+A grant counts only if a trusted reviewer with `grants = true` signed it,
+so someone else's grant copied to your machine doesn't count. Trust also
+needs the change's last edit to have produced the commit's tree, so files
+that arrived without an edit event aren't trusted. A
 commit whose edits were all made by trusted agents shows as "trusted: Docs
 bot" in `butter log`, never as reviewed. Agent names come from timeline
 events, which any program running as the user can record, so a grant
@@ -354,6 +361,14 @@ Findings never block a push. Butter redacts each finding automatically, and
 the CLI and web UI show it as "Auto-redacted" along with the scanner rule that
 matched. The original content stays in the author's local timeline and is
 never pushed.
+
+Butter scans each event as it's recorded and stores what it found with the
+event. Those findings are only a cache: `butter timeline` scans again with
+the current rules and redacts everything either scan found, since older
+events have no findings and anyone who can write the journal can remove
+them. Push will do the same and send the redacted text with rule names, but
+no positions. Tool input is JSON, so its strings are also scanned decoded,
+and a secret is found as it would be in the command itself.
 
 `butter unredact` restores an auto-redacted finding that wasn't a secret.
 Only the author can unredact, because only the author's machine has the
@@ -517,6 +532,9 @@ fixed before sync brings in other people's trees.
   next touch, such as for an SSH login, to sign a review. Keys made with
   `-O verify-required` also need a PIN, which an agent can't supply, but
   butter doesn't require them.
+- `[review] provider` comes from the global config, so an agent could point
+  it at a library of its own, which would then see the person's touch. This
+  is the same kind of gap as the touch above.
 - A review records the base it was made on, but nothing yet checks that a
   reviewed commit's ancestors are reviewed too. A gate for pushing must walk
   every parent.
