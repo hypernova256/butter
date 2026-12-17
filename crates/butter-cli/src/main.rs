@@ -1,4 +1,5 @@
 mod commands;
+mod http;
 mod ui;
 
 use std::process::ExitCode;
@@ -22,6 +23,7 @@ enum Command {
     Bookmark(commands::bookmark::Args),
     Describe(commands::describe::Args),
     Diff(commands::diff::Args),
+    Fetch(commands::sync::FetchArgs),
     Hook(commands::hook::Args),
     Init(commands::init::Args),
     Log(commands::log::Args),
@@ -30,8 +32,10 @@ enum Command {
     Note(commands::note::NoteArgs),
     Op(commands::op::Args),
     Peek(commands::peek::Args),
+    Push(commands::sync::PushArgs),
     Redact(commands::redact::RedactArgs),
     Redo(commands::redo::Args),
+    Remote(commands::sync::RemoteArgs),
     Review(commands::review::Args),
     Shell(commands::shell::Args),
     Status(commands::status::Args),
@@ -51,6 +55,7 @@ fn main() -> ExitCode {
         Command::Bookmark(args) => commands::bookmark::run(&cli.global, args),
         Command::Describe(args) => commands::describe::run(&cli.global, args),
         Command::Diff(args) => commands::diff::run(&cli.global, args),
+        Command::Fetch(args) => commands::sync::fetch(&cli.global, args),
         Command::Hook(args) => commands::hook::run(&cli.global, args),
         Command::Init(args) => commands::init::run(&cli.global, args),
         Command::Log(args) => commands::log::run(&cli.global, args),
@@ -59,8 +64,10 @@ fn main() -> ExitCode {
         Command::Note(args) => commands::note::note(&cli.global, args),
         Command::Op(args) => commands::op::run(&cli.global, args),
         Command::Peek(args) => commands::peek::run(&cli.global, args),
+        Command::Push(args) => commands::sync::push(&cli.global, args),
         Command::Redact(args) => commands::redact::redact(&cli.global, args),
         Command::Redo(args) => commands::redo::run(&cli.global, args),
+        Command::Remote(args) => commands::sync::remote(&cli.global, args),
         Command::Review(args) => commands::review::run(&cli.global, args),
         Command::Shell(args) => commands::shell::run(args),
         Command::Status(args) => commands::status::run(&cli.global, args),

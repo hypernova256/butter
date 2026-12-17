@@ -1,0 +1,218 @@
+//! `butter remote`, `butter fetch`, and `butter push`.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use butter_core::Repo;
+use butter_core::sync::auth::NAMESPACE;
+use butter_core::sync::client::Client;
+use butter_core::sync::remote::{self, BaseUrl};
+use butter_core::sync::{fetch, push};
+
+use crate::http::Https;
+use crate::ui;
+
+/// Manage remotes: other copies of this repository on butter hosts.
+#[derive(clap::Args)]
+pub struct RemoteArgs {
+    #[command(subcommand)]
+    command: RemoteCommand,
+}
+
+#[derive(clap::Subcommand)]
+enum RemoteCommand {
+    /// Add a remote, such as `butter remote add origin https://toasty.sh/essam/project`.
+    Add { name: String, url: String },
+    /// List remotes.
+    List,
+    /// Remove a remote and its bookmarks.
+    Remove { name: String },
+}
+
+/// Fetch a remote's bookmarks, with their commits and reviews.
+///
+/// The remote's bookmarks are recorded as `name@remote`. Your own
+/// bookmarks and working copies never move.
+#[derive(clap::Args)]
+pub struct FetchArgs {
+    /// The remote to fetch from.
+    #[arg(default_value = "origin")]
+    remote: String,
+}
+
+/// Push bookmarks, with their commits, reviews, and redacted timelines.
+#[derive(clap::Args)]
+pub struct PushArgs {
+    /// A bookmark to push. Pushing a bookmark you deleted deletes it on the
+    /// remote.
+    #[arg(short, long = "bookmark", required = true)]
+    bookmarks: Vec<String>,
+
+    /// The remote to push to.
+    #[arg(long, default_value = "origin")]
+    remote: String,
+}
+
+pub fn remote(global: &ui::Global, args: RemoteArgs) -> Result<()> {
+    match args.command {
+        RemoteCommand::Add { name, url } => {
+            let repo = ui::open_repo_for_reading(global)?;
+            let base = remote::add(&repo, &name, &url)?;
+            println!(
+                "Added {} at {}",
+                ui::printable(&name),
+                ui::printable(&base.url)
+            );
+        }
+        RemoteCommand::List => {
+            let repo = ui::open_repo_for_reading(global)?;
+            for (name, config) in remote::list(&repo)? {
+                println!("{} {}", ui::printable(&name), ui::printable(&config.url));
+            }
+        }
+        RemoteCommand::Remove { name } => {
+            let mut repo = ui::open_repo(global)?;
+            remote::remove(&mut repo, &name)?;
+            println!("Removed {}", ui::printable(&name));
+        }
+    }
+    Ok(())
+}
+
+pub fn fetch(global: &ui::Global, args: FetchArgs) -> Result<()> {
+    let mut repo = ui::open_repo(global)?;
+    let https = Https::new();
+    let client = connect(&repo, &args.remote, &https, false)?;
+    let fetched = fetch::fetch(&mut repo, &args.remote, &client)?;
+    if fetched.moved.is_empty() {
+        println!("Nothing changed on {}.", ui::printable(&args.remote));
+    }
+    for moved in &fetched.moved {
+        let name = format!(
+            "{}@{}",
+            ui::printable(&moved.name),
+            ui::printable(&args.remote)
+        );
+        match moved.new {
+            Some(new) => println!("{name}: {}", ui::commit_line(&repo, &new)?),
+            None => println!("{name}: deleted"),
+        }
+        if moved.forced {
+            eprintln!("warning: {name} moved to a commit that doesn't descend from where it was");
+        }
+    }
+    if fetched.reviews > 0 {
+        println!("Received {} reviews.", fetched.reviews);
+    }
+    Ok(())
+}
+
+pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
+    let mut repo = ui::open_repo(global)?;
+    let https = Https::new();
+    let client = connect(&repo, &args.remote, &https, true)?;
+    let pushed = match push::push(&mut repo, &args.remote, &client, &args.bookmarks) {
+        Err(butter_core::Error::Host { code, .. }) if code == "stale_bookmark" => bail!(
+            "a bookmark on {} moved since you last fetched; run `butter fetch {}`, then push again",
+            args.remote,
+            args.remote
+        ),
+        other => other?,
+    };
+    for (name, _, new) in &pushed.updates {
+        match new {
+            Some(new) => println!("{}: {}", ui::printable(name), ui::commit_line(&repo, new)?),
+            None => println!("{}: deleted", ui::printable(name)),
+        }
+    }
+    println!(
+        "Sent {} objects, {} reviews, and {} timeline segments.",
+        pushed.objects, pushed.reviews, pushed.segments
+    );
+    if pushed.dropped_timelines > 0 {
+        println!(
+            "Dropped {} reviewed timelines here; {} keeps them.",
+            pushed.dropped_timelines,
+            ui::printable(&args.remote)
+        );
+    }
+    for (change, event) in &pushed.redacted_after_upload {
+        eprintln!(
+            "warning: event #{event} of change {} was redacted here after it was pushed; \
+             the host still has it until it's redacted there",
+            &change.to_letters()[..8]
+        );
+    }
+    Ok(())
+}
+
+/// A client for `remote`, signed in if `sign_in` is set.
+fn connect<'a>(repo: &Repo, name: &str, https: &'a Https, sign_in: bool) -> Result<Client<'a>> {
+    let config = remote::get(repo, name)?;
+    let base = BaseUrl::parse(&config.url)?;
+    let mut client = Client::new(https, base);
+    if sign_in {
+        let key = key_file(repo, config.key.as_deref())?;
+        let public = std::fs::read_to_string(public_key_path(&key))
+            .with_context(|| format!("reading your SSH key {}", public_key_path(&key).display()))?;
+        client.sign_in(&public, &|statement| {
+            sign(&key, statement).map_err(|err| butter_core::Error::Sync(err.to_string()))
+        })?;
+    }
+    Ok(client)
+}
+
+/// The SSH key to sign in with: the remote's, the config's, or
+/// `~/.ssh/id_ed25519.pub`.
+fn key_file(repo: &Repo, remote_key: Option<&Path>) -> Result<PathBuf> {
+    let configured = remote_key.or(repo.config().sync.key.as_deref());
+    let home = std::env::home_dir().context("can't find your home directory")?;
+    let path = match configured {
+        Some(path) => match path.strip_prefix("~") {
+            Ok(rest) => home.join(rest),
+            Err(_) => path.to_owned(),
+        },
+        None => home.join(".ssh/id_ed25519.pub"),
+    };
+    Ok(path)
+}
+
+fn public_key_path(key: &Path) -> PathBuf {
+    if key.extension().is_some_and(|ext| ext == "pub") {
+        key.to_owned()
+    } else {
+        let mut public = key.as_os_str().to_owned();
+        public.push(".pub");
+        PathBuf::from(public)
+    }
+}
+
+/// Signs a sign-in statement with `ssh-keygen -Y sign`. A public key file
+/// is signed with through ssh-agent.
+fn sign(key: &Path, statement: &str) -> Result<String> {
+    let mut command = Command::new("ssh-keygen");
+    command
+        .args(["-q", "-Y", "sign", "-n", NAMESPACE, "-f"])
+        .arg(key);
+    if key.extension().is_some_and(|ext| ext == "pub") {
+        command.arg("-U");
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("running ssh-keygen; is OpenSSH installed?")?;
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(statement.as_bytes())?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        bail!("ssh-keygen couldn't sign in with {}", key.display());
+    }
+    String::from_utf8(output.stdout).context("ssh-keygen's signature isn't text")
+}

@@ -1,0 +1,86 @@
+//! HTTPS for syncing with hosts.
+
+use std::io;
+use std::time::Duration;
+
+use butter_core::sync::transport::{Body, Request, Response, Transport};
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+
+/// Sends requests with ureq over rustls, trusting the operating system's
+/// certificates and preferring post-quantum key exchange. Redirects are returned, never followed, and statuses of 400
+/// and up are responses, not errors, so the host's error body can be read.
+pub struct Https {
+    agent: ureq::Agent,
+}
+
+impl Https {
+    pub fn new() -> Self {
+        // aws-lc-rs prefers the post-quantum hybrid key exchange
+        // X25519MLKEM768, so recorded traffic can't be decrypted later by a
+        // quantum computer. Installing fails only if it's already installed.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::Rustls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
+        let agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .tls_config(tls)
+            .build()
+            .new_agent();
+        Https { agent }
+    }
+}
+
+impl Transport for Https {
+    fn send(&self, request: Request) -> io::Result<Response> {
+        let to_io = |err: ureq::Error| io::Error::other(err.to_string());
+        let mut builder = ureq::http::Request::builder()
+            .method(request.method)
+            .uri(&request.url);
+        for (name, value) in &request.headers {
+            builder = builder.header(*name, value);
+        }
+        let response = match request.body {
+            Body::Empty => {
+                let request = builder.body(()).map_err(io::Error::other)?;
+                self.agent.run(request).map_err(to_io)?
+            }
+            Body::Bytes(bytes) => {
+                let request = builder.body(bytes).map_err(io::Error::other)?;
+                self.agent.run(request).map_err(to_io)?
+            }
+            Body::Reader(reader) => {
+                let request = builder
+                    .body(ureq::SendBody::from_owned_reader(reader))
+                    .map_err(io::Error::other)?;
+                self.agent.run(request).map_err(to_io)?
+            }
+        };
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let content_type = header("content-type")
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let encoded = header("content-encoding").is_some_and(|value| value != "identity");
+        let status = response.status().as_u16();
+        Ok(Response {
+            status,
+            content_type,
+            encoded,
+            body: Box::new(response.into_body().into_reader()),
+        })
+    }
+}

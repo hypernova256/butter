@@ -3,6 +3,7 @@
   stdenv,
   rustPlatform,
   pkg-config,
+  aws-lc,
   zstd,
 }:
 
@@ -27,9 +28,13 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = root + "/Cargo.lock";
 
-  # zstd-sys links the system zstd through pkg-config in Nix builds.
+  # zstd-sys and aws-lc-sys link nixpkgs' zstd and AWS-LC through
+  # pkg-config in Nix builds.
   nativeBuildInputs = [ pkg-config ];
-  buildInputs = [ zstd ];
+  buildInputs = [
+    aws-lc
+    zstd
+  ];
 
   # The polkit action that lets butter-review-signer run through pkexec,
   # pinned to this package's helper.

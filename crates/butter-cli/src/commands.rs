@@ -14,6 +14,7 @@ pub mod redo;
 pub mod review;
 pub mod shell;
 pub mod status;
+pub mod sync;
 pub mod timeline;
 pub mod trust;
 pub mod undo;
