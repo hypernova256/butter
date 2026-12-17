@@ -13,8 +13,8 @@
 //!   `sign-redaction <change> <event>`,
 //!   `sign-host-redaction <host> <repository> <change> <segment> <event>`,
 //!   and
-//!   `sign-unredaction <change> <event> <rule>` sign the statement on
-//!   standard input.
+//!   `sign-unredaction <change> <event> <rule>`, and `sign-removal <object>`
+//!   sign the statement on standard input.
 //!
 //! Each kind of statement has its own polkit action, and the arguments name
 //! what's signed, so the password prompt shows them and the statement must
@@ -49,7 +49,7 @@ struct Statement {
     summary: &'static [&'static str],
 }
 
-const STATEMENTS: [Statement; 5] = [
+const STATEMENTS: [Statement; 6] = [
     Statement {
         command: "sign-review",
         namespace: "butter-review",
@@ -94,6 +94,13 @@ const STATEMENTS: [Statement; 5] = [
         header: "butter unredaction v1",
         keys: &["change", "event", "rule", "hash", "reviewer", "time"],
         summary: &["change", "event", "rule"],
+    },
+    Statement {
+        command: "sign-removal",
+        namespace: "butter-remove",
+        header: "butter removal v1",
+        keys: &["object", "reviewer", "time"],
+        summary: &["object"],
     },
 ];
 
@@ -210,8 +217,9 @@ fn check_statement(
 
 /// Whether a summary value is what its key says, with nothing that could
 /// make a prompt read differently: change IDs are 32 letters from k to z,
-/// events are digits, commits are 64 lowercase hex digits, and names are
-/// short, with no control, invisible, or direction-changing characters.
+/// events are digits, commits and objects are 64 lowercase hex digits, and
+/// names are short, with no control, invisible, or direction-changing
+/// characters.
 fn plain_summary(key: &str, value: &str) -> bool {
     match key {
         "change" => value.len() == 32 && value.bytes().all(|b| (b'k'..=b'z').contains(&b)),
@@ -253,7 +261,7 @@ fn plain_summary(key: &str, value: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         }
-        "commit" => {
+        "commit" | "object" => {
             value.len() == 64
                 && value
                     .bytes()
@@ -443,6 +451,12 @@ mod tests {
         assert!(!host_check([site[0], "/other", &change, "seg-1", "3"]));
         assert!(!host_check([site[0], site[1], &change, "seg\n1", "3"]));
         assert!(!check("sign-redaction", &[&change, "3"], &host));
+        let object = "ab".repeat(32);
+        let removal = format!("butter removal v1\nobject {object}\nreviewer M\ntime 1\n");
+        assert!(check("sign-removal", &[&object], &removal));
+        assert!(!check("sign-removal", &[&"cd".repeat(32)], &removal));
+        assert!(!check("sign-removal", &[&object.to_uppercase()], &removal));
+        assert!(!check("sign-redaction", &[&change, "3"], &removal));
         // Names that could make a prompt read as something else.
         let long = "x".repeat(80);
         for agent in [
