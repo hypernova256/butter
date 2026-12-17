@@ -53,7 +53,9 @@ count times:
   id: 32 bytes
 ```
 
-Entries are sorted by name, compared as bytes, with no duplicates. A name must
+Entries are sorted by name, compared as bytes, with no duplicates. A tree
+entry may not point to the empty tree, since empty directories aren't
+tracked. A name must
 be 1 to 255 bytes, must not be `.` or `..`, must not contain `/` or NUL, and
 must not match `.butter`, `.git`, or `.jj`. A name matches if it's equal
 ignoring ASCII case after removing the code points HFS+ ignores: U+200C to

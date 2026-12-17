@@ -398,8 +398,6 @@ fixed before sync brings in other people's trees.
   that differ only in Unicode normalization.
 - Checkout relies on name checks to stay out of `.butter`. It should also
   refuse to enter any directory with the same device and inode as `.butter`.
-- Trees may contain empty subtrees, so the same files can have more than one
-  tree ID.
 
 ## Milestones
 

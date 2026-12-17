@@ -295,7 +295,7 @@ fn rejects_hostile_trees_that_are_too_deep() {
     let dir = tempfile::tempdir().unwrap();
     let repo = Repo::init(dir.path(), None).unwrap();
     let store = repo.store();
-    let mut tree_id = crate::repo::empty_tree_id();
+    let mut tree_id = tree_of(&repo, &[("file", EntryKind::File, "x")]);
     for _ in 0..crate::tree::MAX_DEPTH + 5 {
         let tree = butter_store::Tree::new(vec![butter_store::TreeEntry {
             name: b"d".to_vec(),

@@ -177,8 +177,17 @@ impl Tree {
     }
 
     fn from_sorted(entries: Vec<TreeEntry>) -> Result<Self, DecodeError> {
+        let empty_tree = Tree::empty_id();
         for entry in &entries {
             validate_name(&entry.name).map_err(|err| DecodeError::new(err.to_string()))?;
+            // Empty directories aren't tracked, so each set of files has
+            // exactly one tree.
+            if entry.kind == EntryKind::Tree && entry.id == empty_tree {
+                return Err(DecodeError::new(format!(
+                    "directory {} is empty",
+                    String::from_utf8_lossy(&entry.name)
+                )));
+            }
         }
         if entries.windows(2).any(|pair| pair[0].name >= pair[1].name) {
             return Err(DecodeError::new(
@@ -186,6 +195,11 @@ impl Tree {
             ));
         }
         Ok(Self { entries })
+    }
+
+    /// The ID of the tree with no entries.
+    pub fn empty_id() -> ObjectId {
+        ObjectId::hash(ObjectKind::Tree, &Tree::default().encode())
     }
 
     pub fn entries(&self) -> &[TreeEntry] {
@@ -689,6 +703,16 @@ mod tests {
         w.u8(FORMAT_VERSION);
         w.length(1 << 30);
         assert!(Tree::decode(&w.into_bytes()).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_subtrees() {
+        let entry = TreeEntry {
+            name: b"empty".to_vec(),
+            kind: EntryKind::Tree,
+            id: Tree::empty_id(),
+        };
+        assert!(Tree::new(vec![entry]).is_err());
     }
 
     #[test]

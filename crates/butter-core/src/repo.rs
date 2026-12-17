@@ -380,11 +380,7 @@ pub(crate) fn create_workspace_dir(
 }
 
 pub fn empty_tree_id() -> ObjectId {
-    use butter_store::StoredObject;
-    ObjectId::hash(
-        butter_store::object::ObjectKind::Tree,
-        &Tree::default().encode(),
-    )
+    Tree::empty_id()
 }
 
 fn signature(config: &Config, timestamp: Timestamp) -> Signature {
