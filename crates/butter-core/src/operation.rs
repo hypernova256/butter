@@ -1,6 +1,6 @@
 //! Reading and undoing operations.
 
-use butter_store::{ObjectId, Operation, View};
+use butter_store::{ObjectId, Operation, Revert, View};
 
 use crate::error::{Error, Result};
 use crate::repo::Repo;
@@ -26,7 +26,7 @@ pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
     // parent, so the next undo starts from there.
     let mut target_id = repo.op_id();
     let mut target = repo.operation().clone();
-    while let Some(undone) = target.undo_of {
+    while let Some(Revert::Undo(undone)) = target.revert {
         let undone: Operation = repo.store().read(&undone)?;
         target_id = *undone.parents.first().ok_or(Error::NothingToUndo)?;
         target = repo.store().read(&target_id)?;
@@ -36,7 +36,11 @@ pub fn undo(repo: &mut Repo) -> Result<ObjectId> {
     let view: View = repo.store().read(&parent.view)?;
 
     let short_id: String = target_id.to_hex().chars().take(8).collect();
-    repo.commit_operation(view, format!("undo operation {short_id}"), Some(target_id))?;
+    repo.commit_operation(
+        view,
+        format!("undo operation {short_id}"),
+        Some(Revert::Undo(target_id)),
+    )?;
     working_copy::update_files(repo)?;
     Ok(target_id)
 }

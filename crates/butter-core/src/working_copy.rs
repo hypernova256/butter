@@ -14,7 +14,7 @@ pub use state::{FileState, State};
 use self::checkout::Expect;
 use self::journal::Journal;
 use crate::error::Result;
-use crate::repo::{DEFAULT_WORKSPACE, Repo};
+use crate::repo::Repo;
 
 pub struct Snapshot {
     /// The new operation, if the files changed.
@@ -143,12 +143,11 @@ pub(crate) fn replace_commit(view: &mut View, old: ObjectId, new: ObjectId) {
     if view.heads.remove(&old) {
         view.heads.insert(new);
     }
-    for commit in view.working_copies.values_mut() {
-        if *commit == old {
-            *commit = new;
+    for workspace in view.workspaces.values_mut() {
+        if workspace.commit == old {
+            workspace.commit = new;
         }
     }
-    debug_assert!(view.working_copies.contains_key(DEFAULT_WORKSPACE));
 }
 
 #[cfg(test)]

@@ -27,9 +27,9 @@ pub fn new_commit(repo: &mut Repo, description: String) -> Result<ObjectId> {
     let mut view = repo.view().clone();
     view.heads.remove(&parent_id);
     view.heads.insert(commit_id);
-    for working_copy in view.working_copies.values_mut() {
-        if *working_copy == parent_id {
-            *working_copy = commit_id;
+    for workspace in view.workspaces.values_mut() {
+        if workspace.commit == parent_id {
+            workspace.commit = commit_id;
         }
     }
     repo.commit_operation(view, "new empty commit", None)?;

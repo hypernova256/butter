@@ -9,6 +9,7 @@ pub mod store;
 pub use encoding::DecodeError;
 pub use id::{ChangeId, ObjectId};
 pub use object::{
-    Commit, EntryKind, Operation, Signature, StoredObject, Timestamp, Tree, TreeEntry, View,
+    Agent, Commit, EntryKind, Operation, Revert, Signature, StoredObject, Timestamp, Tree,
+    TreeEntry, View, Workspace,
 };
 pub use store::{Store, StoreError};

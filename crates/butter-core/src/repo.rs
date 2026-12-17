@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 
 use butter_store::durable::{empty_dir, write_atomic};
 use butter_store::{
-    ChangeId, Commit, ObjectId, Operation, Signature, Store, Timestamp, Tree, View,
+    ChangeId, Commit, ObjectId, Operation, Revert, Signature, Store, Timestamp, Tree, View,
+    Workspace,
 };
 
 use crate::config::{self, Config};
@@ -73,7 +74,15 @@ impl Repo {
         let commit_id = store.write(&commit)?;
         let view = View {
             heads: [commit_id].into(),
-            working_copies: [(DEFAULT_WORKSPACE.to_owned(), commit_id)].into(),
+            workspaces: [(
+                DEFAULT_WORKSPACE.to_owned(),
+                Workspace {
+                    commit: commit_id,
+                    path: Vec::new(),
+                    agent: None,
+                },
+            )]
+            .into(),
         };
         let operation = Operation {
             parents: Vec::new(),
@@ -81,8 +90,9 @@ impl Repo {
             time: now(),
             user: operation_user(&config),
             host: hostname(),
+            workspace: DEFAULT_WORKSPACE.to_owned(),
             description: "initialize repository".to_owned(),
-            undo_of: None,
+            revert: None,
         };
         let op_id = store.write(&operation)?;
         store.flush()?;
@@ -179,9 +189,9 @@ impl Repo {
     /// The commit checked out in the default workspace.
     pub fn working_copy_commit_id(&self) -> Result<ObjectId> {
         self.view
-            .working_copies
+            .workspaces
             .get(DEFAULT_WORKSPACE)
-            .copied()
+            .map(|workspace| workspace.commit)
             .ok_or_else(|| Error::Damaged("the default workspace has no commit".to_owned()))
     }
 
@@ -223,7 +233,7 @@ impl Repo {
         &mut self,
         view: View,
         description: impl Into<String>,
-        undo_of: Option<ObjectId>,
+        revert: Option<Revert>,
     ) -> Result<ObjectId> {
         let operation = Operation {
             parents: vec![self.op_id],
@@ -231,8 +241,9 @@ impl Repo {
             time: now(),
             user: operation_user(&self.config),
             host: hostname(),
+            workspace: DEFAULT_WORKSPACE.to_owned(),
             description: description.into(),
-            undo_of,
+            revert,
         };
         let op_id = self.store.write(&operation)?;
         self.store.flush()?;

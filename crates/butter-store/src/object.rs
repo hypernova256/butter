@@ -355,11 +355,34 @@ fn validate_parents(parents: &[ObjectId]) -> Result<(), DecodeError> {
 }
 
 /// The state of the repository after an operation: which commits are
-/// visible, and which commit each workspace has checked out.
+/// visible, and the workspaces.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct View {
     pub heads: BTreeSet<ObjectId>,
-    pub working_copies: BTreeMap<String, ObjectId>,
+    pub workspaces: BTreeMap<String, Workspace>,
+}
+
+/// A workspace: a directory with its own working-copy commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    /// The commit checked out in the workspace.
+    pub commit: ObjectId,
+    /// The workspace's directory. Empty for the default workspace, which is
+    /// the repository's own directory.
+    pub path: Vec<u8>,
+    /// The agent working in the workspace, if one is.
+    pub agent: Option<Agent>,
+}
+
+/// An AI agent working in a workspace. Each field is empty when unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Agent {
+    pub name: String,
+    pub model: String,
+    /// The tool running the agent, such as Claude Code or OpenCode.
+    pub harness: String,
+    /// The harness's ID for the agent's session.
+    pub session: String,
 }
 
 impl StoredObject for View {
@@ -368,14 +391,22 @@ impl StoredObject for View {
     fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u8(FORMAT_VERSION);
-        w.length(self.heads.len());
-        for head in &self.heads {
-            w.object_id(head);
-        }
-        w.length(self.working_copies.len());
-        for (name, commit) in &self.working_copies {
+        write_ids(&mut w, &self.heads.iter().copied().collect::<Vec<_>>());
+        w.length(self.workspaces.len());
+        for (name, workspace) in &self.workspaces {
             w.str(name);
-            w.object_id(commit);
+            w.object_id(&workspace.commit);
+            w.bytes(&workspace.path);
+            match &workspace.agent {
+                None => w.u8(0),
+                Some(agent) => {
+                    w.u8(1);
+                    w.str(&agent.name);
+                    w.str(&agent.model);
+                    w.str(&agent.harness);
+                    w.str(&agent.session);
+                }
+            }
         }
         w.into_bytes()
     }
@@ -384,9 +415,10 @@ impl StoredObject for View {
         let mut r = Reader::new(body);
         r.version(FORMAT_VERSION)?;
         let heads = read_ids(&mut r)?;
-        // A one-byte name length, a one-byte name, and an ID.
-        let workspace_count = r.count(2 + ObjectId::LEN)?;
-        let mut working_copies = BTreeMap::new();
+        // A one-byte name length, a one-byte name, an ID, an empty path, and
+        // an agent marker.
+        let workspace_count = r.count(4 + ObjectId::LEN)?;
+        let mut workspaces = BTreeMap::new();
         let mut previous_name: Option<&str> = None;
         for _ in 0..workspace_count {
             let name = r.str()?;
@@ -394,7 +426,26 @@ impl StoredObject for View {
                 return Err(DecodeError::new("workspace names are not sorted"));
             }
             previous_name = Some(name);
-            working_copies.insert(name.to_owned(), r.object_id()?);
+            let commit = r.object_id()?;
+            let path = r.bytes()?.to_vec();
+            let agent = match r.u8()? {
+                0 => None,
+                1 => Some(Agent {
+                    name: r.str()?.to_owned(),
+                    model: r.str()?.to_owned(),
+                    harness: r.str()?.to_owned(),
+                    session: r.str()?.to_owned(),
+                }),
+                _ => return Err(DecodeError::new("invalid agent marker")),
+            };
+            workspaces.insert(
+                name.to_owned(),
+                Workspace {
+                    commit,
+                    path,
+                    agent,
+                },
+            );
         }
         r.finish()?;
         if heads.windows(2).any(|pair| pair[0] >= pair[1]) {
@@ -402,9 +453,18 @@ impl StoredObject for View {
         }
         Ok(Self {
             heads: heads.into_iter().collect(),
-            working_copies,
+            workspaces,
         })
     }
+}
+
+/// An operation that reverses an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revert {
+    /// Undid the effect of this operation.
+    Undo(ObjectId),
+    /// Reapplied what this undo operation undid.
+    Redo(ObjectId),
 }
 
 /// One entry in the operation log.
@@ -415,9 +475,10 @@ pub struct Operation {
     pub time: Timestamp,
     pub user: String,
     pub host: String,
+    /// The workspace the operation ran in.
+    pub workspace: String,
     pub description: String,
-    /// The operation this one undid, if it is an undo.
-    pub undo_of: Option<ObjectId>,
+    pub revert: Option<Revert>,
 }
 
 impl StoredObject for Operation {
@@ -431,11 +492,16 @@ impl StoredObject for Operation {
         write_timestamp(&mut w, &self.time);
         w.str(&self.user);
         w.str(&self.host);
+        w.str(&self.workspace);
         w.str(&self.description);
-        match &self.undo_of {
+        match &self.revert {
             None => w.u8(0),
-            Some(id) => {
+            Some(Revert::Undo(id)) => {
                 w.u8(1);
+                w.object_id(id);
+            }
+            Some(Revert::Redo(id)) => {
+                w.u8(2);
                 w.object_id(id);
             }
         }
@@ -451,11 +517,13 @@ impl StoredObject for Operation {
             time: read_timestamp(&mut r)?,
             user: r.str()?.to_owned(),
             host: r.str()?.to_owned(),
+            workspace: r.str()?.to_owned(),
             description: r.str()?.to_owned(),
-            undo_of: match r.u8()? {
+            revert: match r.u8()? {
                 0 => None,
-                1 => Some(r.object_id()?),
-                _ => return Err(DecodeError::new("invalid undo marker")),
+                1 => Some(Revert::Undo(r.object_id()?)),
+                2 => Some(Revert::Redo(r.object_id()?)),
+                _ => return Err(DecodeError::new("invalid revert marker")),
             },
         };
         r.finish()?;
@@ -627,7 +695,30 @@ mod tests {
     fn view_and_operation_round_trip() {
         let view = View {
             heads: [id(1), id(2)].into(),
-            working_copies: [("default".to_owned(), id(1))].into(),
+            workspaces: [
+                (
+                    "agent".to_owned(),
+                    Workspace {
+                        commit: id(2),
+                        path: b"/home/me/.butter/workspaces/repo/agent".to_vec(),
+                        agent: Some(Agent {
+                            name: "Reviewer".to_owned(),
+                            model: "claude-opus-5-5".to_owned(),
+                            harness: "OpenCode".to_owned(),
+                            session: "ses_123".to_owned(),
+                        }),
+                    },
+                ),
+                (
+                    "default".to_owned(),
+                    Workspace {
+                        commit: id(1),
+                        path: Vec::new(),
+                        agent: None,
+                    },
+                ),
+            ]
+            .into(),
         };
         assert_eq!(View::decode(&view.encode()).unwrap(), view);
 
@@ -640,8 +731,9 @@ mod tests {
             },
             user: "mohammad".to_owned(),
             host: "laptop".to_owned(),
+            workspace: "default".to_owned(),
             description: "snapshot working copy".to_owned(),
-            undo_of: Some(id(5)),
+            revert: Some(Revert::Redo(id(5))),
         };
         assert_eq!(Operation::decode(&operation.encode()).unwrap(), operation);
     }

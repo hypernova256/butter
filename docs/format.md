@@ -93,6 +93,9 @@ workspace count: varint
 workspace count times, sorted by name:
   name: string
   working-copy commit: 32 bytes
+  path: bytes     the workspace's directory; empty for the default workspace
+  agent marker: u8  0 none, 1 followed by four strings:
+    agent name, model, harness, harness session ID
 ```
 
 An **operation** body:
@@ -105,8 +108,11 @@ view: 32 bytes
 time: i64, tz offset: i16
 user: string
 host: string
+workspace: string   the workspace the operation ran in
 description: string
-undo marker: u8   0 none, 1 followed by the 32-byte ID of the undone operation
+revert marker: u8   0 none,
+                    1 an undo, followed by the 32-byte ID of the undone operation,
+                    2 a redo, followed by the 32-byte ID of the undo it reverses
 ```
 
 ## Storage
