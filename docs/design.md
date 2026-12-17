@@ -604,10 +604,12 @@ descendants, which nothing depends on, since sync uses bookmarks.
   `[redacted]` event put at a redacted position shows as removed by that
   reviewer. Sync must decide whether positions match on the host or bind
   marks to something stable.
-- `butter redact --remote` finds a pushed event on the host by its time,
-  author, kind, and order among look-alikes. A host that reorders or drops
-  a user's events can make it point at another of that user's events,
-  which only removes more text.
+- `butter redact --remote` finds a pushed event on the host by matching
+  each of your segments against your local timeline, by time, author, and
+  kind, and redacts every copy, refusing when a match is ambiguous. A
+  signed host redaction names a segment and position the host chose, so a
+  hostile host could show it beside a different removed event; it could
+  delete anything it stores anyway.
 - A push larger than the host's `max_push_bytes` can't be split, and a
   push holds its whole pack in a temporary file.
 - A host that sends one byte just under every two minutes keeps a command,

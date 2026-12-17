@@ -570,6 +570,34 @@ fn a_reviewed_timeline_is_dropped_only_once_the_host_shows_all_of_it() {
     let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
     assert_eq!(pushed.dropped_timelines, 0);
 
+    // An event redacted here after it was pushed keeps the timeline, which
+    // `butter redact --remote` needs, until the host's copy is redacted.
+    let mark = butter_store::Event {
+        time: crate::repo::now(),
+        actor: timeline::person(&repo),
+        kind: EventKind::Redaction {
+            event: 0,
+            statement: String::new(),
+        },
+        findings: Vec::new(),
+    };
+    timeline::record(&repo, &change, &[mark]).unwrap();
+    let local = timeline::events(&repo, &change).unwrap();
+    let script = Script::default()
+        .json(200, info())
+        .json(200, bookmarks_json(&main))
+        .raw(
+            200,
+            "application/x-butter-timeline",
+            timeline_response("mohammad", &local),
+            false,
+        );
+    let client = signed_in(&script, "mohammad");
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!(pushed.redacted_after_upload, [(change, 0)]);
+    assert_eq!(pushed.dropped_timelines, 0);
+    push::record_host_redaction(&repo, "origin", &base().url, &change, 0).unwrap();
+
     // Once it shows every event from this user, the local copy goes.
     let local = timeline::events(&repo, &change).unwrap();
     let script = Script::default()
@@ -747,7 +775,7 @@ fn prompt_at(repo: &Repo, millis: i64, text: &str) -> butter_store::Event {
 }
 
 #[test]
-fn locating_an_event_on_the_host_counts_look_alikes_in_order() {
+fn locating_an_event_on_the_host_finds_every_copy_and_never_guesses() {
     use super::client::Segment;
     use super::redact::locate;
 
@@ -759,38 +787,59 @@ fn locating_an_event_on_the_host_counts_look_alikes_in_order() {
         prompt_at(&repo, 1, "second"),
         prompt_at(&repo, 2, "third"),
     ];
-    let host_copy = |text: &str, millis| prompt_at(&repo, millis, &format!("[host] {text}"));
-    let segments = vec![
-        Segment {
-            id: "other".to_owned(),
-            user: "essam".to_owned(),
-            events: vec![host_copy("first", 1)],
-        },
-        Segment {
-            id: "s1".to_owned(),
-            user: "mohammad".to_owned(),
-            events: vec![host_copy("first", 1)],
-        },
-        Segment {
-            id: "s2".to_owned(),
-            user: "mohammad".to_owned(),
-            events: vec![host_copy("second", 1), host_copy("third", 2)],
-        },
+    let on_host = |events: &[usize]| -> Vec<butter_store::Event> {
+        events
+            .iter()
+            .map(|at| {
+                let mut event = local[*at].clone();
+                event.kind = EventKind::Prompt {
+                    text: "[auto-redacted: host]".to_owned(),
+                };
+                event
+            })
+            .collect()
+    };
+    let segment = |id: &str, user: &str, events: &[usize]| Segment {
+        id: id.to_owned(),
+        user: user.to_owned(),
+        events: on_host(events),
+    };
+    let place = |id: &str, at: u64| (id.to_owned(), at);
+
+    // A first push and a later one.
+    let pushes = vec![
+        segment("other", "essam", &[0, 1, 2]),
+        segment("s1", "mohammad", &[0, 1]),
+        segment("s2", "mohammad", &[2]),
     ];
     assert_eq!(
-        locate(&local, 0, &segments, "mohammad").unwrap(),
-        ("s1".to_owned(), 0)
+        locate(&local, 0, &pushes, "mohammad").unwrap(),
+        [place("s1", 0)]
     );
     assert_eq!(
-        locate(&local, 1, &segments, "mohammad").unwrap(),
-        ("s2".to_owned(), 0)
+        locate(&local, 1, &pushes, "mohammad").unwrap(),
+        [place("s1", 1)]
     );
     assert_eq!(
-        locate(&local, 2, &segments, "mohammad").unwrap(),
-        ("s2".to_owned(), 1)
+        locate(&local, 2, &pushes, "mohammad").unwrap(),
+        [place("s2", 0)]
     );
-    assert!(locate(&local, 2, &segments, "essam").is_err());
-    assert!(locate(&local, 5, &segments, "mohammad").is_err());
+    assert!(locate(&local, 5, &pushes, "mohammad").is_err());
+
+    // A push whose answer was lost, and its retry: both copies.
+    let retried = vec![
+        segment("s1", "mohammad", &[0, 1]),
+        segment("s2", "mohammad", &[0, 1, 2]),
+    ];
+    assert_eq!(
+        locate(&local, 1, &retried, "mohammad").unwrap(),
+        [place("s1", 1), place("s2", 1)]
+    );
+
+    // A one-event segment that could be either look-alike: refuse.
+    let ambiguous = vec![segment("s1", "mohammad", &[1])];
+    let err = locate(&local, 1, &ambiguous, "mohammad").unwrap_err();
+    assert!(err.to_string().contains("more than one place"), "{err}");
 }
 
 #[test]
@@ -811,7 +860,9 @@ fn redacting_on_the_host_sends_a_statement_for_exactly_that_event() {
         false,
     );
     let client = signed_in(&script, "mohammad");
-    let statement = redact::plan(&repo, &client, &change, index).unwrap();
+    let statements = redact::plan(&repo, &client, &change, index).unwrap();
+    assert_eq!(statements.len(), 1);
+    let statement = &statements[0];
     assert_eq!(
         (statement.segment.as_str(), statement.event),
         ("seg-1", index as u64)
@@ -828,7 +879,7 @@ fn redacting_on_the_host_sends_a_statement_for_exactly_that_event() {
         .answers
         .borrow_mut()
         .push_back((200, "application/json", b"{}".to_vec(), false));
-    redact::send(&client, &statement, "SIGNATURE").unwrap();
+    redact::send(&client, statement, "SIGNATURE").unwrap();
     let requests = script.requests.borrow();
     let last = requests.last().unwrap();
     assert_eq!(

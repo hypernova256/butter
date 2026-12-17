@@ -317,6 +317,7 @@ pub(crate) fn receive(
                 if review_entries > MAX_REVIEW_ENTRIES {
                     return Err(PackError::TooLarge("too many reviews".to_owned()));
                 }
+                bytes += file.len() as u64;
                 // Copies of one review are checked once.
                 if !seen_reviews.insert(blake3::hash(file.as_bytes())) {
                     return Ok(());

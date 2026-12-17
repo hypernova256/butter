@@ -47,6 +47,25 @@ struct SyncState {
     uploaded: BTreeMap<String, u64>,
     /// Events sent in a push whose answer may have been lost, by change.
     attempted: BTreeMap<String, u64>,
+    /// Events redacted on the host with `butter redact --remote`, by change.
+    host_redacted: BTreeMap<String, Vec<u64>>,
+}
+
+/// Records that local event `event` of `change` was redacted on `remote`,
+/// at `url`, so pushes stop warning about it.
+pub fn record_host_redaction(
+    repo: &Repo,
+    remote: &str,
+    url: &str,
+    change: &ChangeId,
+    event: u64,
+) -> Result<()> {
+    let mut state = load_state(repo, remote, url)?;
+    let redacted = state.host_redacted.entry(change.to_letters()).or_default();
+    if !redacted.contains(&event) {
+        redacted.push(event);
+    }
+    save_state(repo, remote, &state)
 }
 
 fn state_path(repo: &Repo, remote: &str) -> PathBuf {
@@ -96,7 +115,10 @@ fn forget_change_everywhere(repo: &Repo, letters: &str) -> Result<()> {
         let Ok(mut state) = serde_json::from_slice::<SyncState>(&bytes) else {
             continue;
         };
-        if state.uploaded.remove(letters).is_some() | state.attempted.remove(letters).is_some() {
+        let removed = state.uploaded.remove(letters).is_some()
+            | state.attempted.remove(letters).is_some()
+            | state.host_redacted.remove(letters).is_some();
+        if removed {
             let bytes = serde_json::to_vec(&state).map_err(|err| Error::Sync(err.to_string()))?;
             write_atomic(&path, &bytes).map_err(io_error(format!("writing {}", path.display())))?;
         }
@@ -219,7 +241,20 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
         Ok(())
     })?;
     save_state(repo, remote, &state)?;
-    let dropped = drop_reviewed_timelines(repo, remote, client, &summary.changes)?;
+    // A change with an event that still needs redacting on the host keeps
+    // its timeline, which `butter redact --remote` needs to find the event.
+    let keep: Vec<ChangeId> = summary
+        .redacted_after_upload
+        .iter()
+        .map(|(change, _)| *change)
+        .collect();
+    let droppable: Vec<ChangeId> = summary
+        .changes
+        .iter()
+        .filter(|change| !keep.contains(change))
+        .copied()
+        .collect();
+    let dropped = drop_reviewed_timelines(repo, remote, client, &droppable)?;
     Ok(Pushed {
         updates,
         objects: summary.objects,
@@ -404,7 +439,16 @@ fn write_pack(
         let start = state.uploaded.get(&letters).copied().unwrap_or(0);
         let attempted = state.attempted.get(&letters).copied().unwrap_or(0);
         let (events, total, late) = segment(repo, &change, start, attempted)?;
-        redacted_after_upload.extend(late.into_iter().map(|event| (change, event)));
+        let done = state
+            .host_redacted
+            .get(&letters)
+            .cloned()
+            .unwrap_or_default();
+        redacted_after_upload.extend(
+            late.into_iter()
+                .filter(|event| !done.contains(event))
+                .map(|event| (change, event)),
+        );
         if !events.is_empty() {
             writer.timeline(&change, &events).map_err(io)?;
             segments += 1;

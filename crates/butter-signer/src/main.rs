@@ -11,7 +11,8 @@
 //! - `public-key` prints the caller's public key, making the key if needed.
 //! - `sign-review <change> <commit>`, `sign-trust <agent>`,
 //!   `sign-redaction <change> <event>`,
-//!   `sign-host-redaction <change> <segment> <event>`, and
+//!   `sign-host-redaction <host> <repository> <change> <segment> <event>`,
+//!   and
 //!   `sign-unredaction <change> <event> <rule>` sign the statement on
 //!   standard input.
 //!
@@ -74,7 +75,7 @@ const STATEMENTS: [Statement; 5] = [
     },
     Statement {
         command: "sign-host-redaction",
-        namespace: "butter-redact",
+        namespace: "butter-host-redact",
         header: "butter host redaction v1",
         keys: &[
             "host",
@@ -85,7 +86,7 @@ const STATEMENTS: [Statement; 5] = [
             "reviewer",
             "time",
         ],
-        summary: &["change", "segment", "event"],
+        summary: &["host", "repository", "change", "segment", "event"],
     },
     Statement {
         command: "sign-unredaction",
@@ -216,6 +217,34 @@ fn plain_summary(key: &str, value: &str) -> bool {
         "change" => value.len() == 32 && value.bytes().all(|b| (b'k'..=b'z').contains(&b)),
         "event" => {
             !value.is_empty() && value.len() <= 10 && value.bytes().all(|b| b.is_ascii_digit())
+        }
+        // An origin as butter writes it, such as https://toasty.sh:8443.
+        "host" => {
+            let rest = value
+                .strip_prefix("https://")
+                .or_else(|| value.strip_prefix("http://"));
+            rest.is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest.len() <= 255
+                    && rest.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.:[]".contains(&b)
+                    })
+            })
+        }
+        // A repository path: empty, or `/`-separated parts of plain
+        // characters.
+        "repository" => {
+            value.len() <= 1024
+                && (value.is_empty()
+                    || value.starts_with('/')
+                        && value[1..].split('/').all(|part| {
+                            !part.is_empty()
+                                && part != "."
+                                && part != ".."
+                                && part
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+                        }))
         }
         "segment" => {
             !value.is_empty()
@@ -400,22 +429,20 @@ mod tests {
             "butter host redaction v1\nhost https://toasty.sh\nrepository /e/p\nchange {change}\n\
              segment seg-1\nevent 3\nreviewer M\ntime 1\n"
         );
-        assert!(check(
-            "sign-host-redaction",
-            &[&change, "seg-1", "3"],
-            &host
-        ));
-        assert!(!check(
-            "sign-host-redaction",
-            &[&change, "seg-2", "3"],
-            &host
-        ));
+        let site = ["https://toasty.sh", "/e/p"];
+        let host_check = |summary: [&str; 5]| check("sign-host-redaction", &summary, &host);
+        assert!(host_check([site[0], site[1], &change, "seg-1", "3"]));
+        assert!(!host_check([site[0], site[1], &change, "seg-2", "3"]));
+        assert!(!host_check([
+            "https://evil.example",
+            site[1],
+            &change,
+            "seg-1",
+            "3"
+        ]));
+        assert!(!host_check([site[0], "/other", &change, "seg-1", "3"]));
+        assert!(!host_check([site[0], site[1], &change, "seg\n1", "3"]));
         assert!(!check("sign-redaction", &[&change, "3"], &host));
-        assert!(!check(
-            "sign-host-redaction",
-            &[&change, "seg\n1", "3"],
-            &host
-        ));
         // Names that could make a prompt read as something else.
         let long = "x".repeat(80);
         for agent in [

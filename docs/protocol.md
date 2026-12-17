@@ -590,7 +590,9 @@ The response is `200` with `Content-Type: application/x-butter-timeline`:
 segment count: varint
 segment count times:
   id: string             the host's name for the segment, 1 to 64 bytes of
-                         A-Z, a-z, 0-9, - and _
+                         A-Z, a-z, 0-9, - and _, never reused in the
+                         repository, even if it's deleted and recreated,
+                         since signed redactions name segments
   user: string           who uploaded it, as the host names them
   uploaded: i64          when, in milliseconds since the Unix epoch
   event count: varint
@@ -611,7 +613,9 @@ A reviewer removes an event's text from the host with
 {"segment": "s1", "event": 3, "statement": "butter host redaction v1\n...", "signature": "-----BEGIN SSH SIGNATURE-----\n..."}
 ```
 
-The statement, signed in the namespace `butter-redact`:
+The statement, signed in the namespace `butter-host-redact`, which is
+separate from local redactions' `butter-redact`, since those are uploaded
+inside segments and so are public:
 
 ```text
 butter host redaction v1

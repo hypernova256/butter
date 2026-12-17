@@ -11,9 +11,9 @@ use super::client::{Client, Segment, is_valid_segment_id};
 use crate::error::{Error, Result};
 use crate::repo::Repo;
 
-/// The SSH signature namespace for redactions, local or on a host. The
-/// statements' first lines keep the two kinds apart.
-pub const NAMESPACE: &str = crate::redaction::REDACT_NAMESPACE;
+/// The SSH signature namespace for host redactions, apart from local ones,
+/// whose statements are uploaded inside segments and so are public.
+pub const NAMESPACE: &str = "butter-host-redact";
 
 const HEADER: &str = "butter host redaction v1";
 
@@ -77,15 +77,19 @@ pub(crate) fn is_mark(event: &Event) -> bool {
     )
 }
 
-/// Where local event `index` of a timeline is on the host: the segment, and
-/// its position there. Among `me`'s segments, it's the event with the same
-/// key, counting events with that key in order, since several can share one.
+/// Every place local event `index` of a timeline is on the host, as
+/// (segment, position). Each of `me`'s segments holds a run of local
+/// events, so it's matched against the local timeline as a whole, by event
+/// keys, ignoring redaction marks; a host can hold the same events twice,
+/// such as from a push whose answer was lost and its retry. Fails if a
+/// segment matches in more than one place and one of them holds the event,
+/// rather than guess.
 pub fn locate(
     local: &[Event],
     index: usize,
     segments: &[Segment],
     me: &str,
-) -> Result<(String, u64)> {
+) -> Result<Vec<(String, u64)>> {
     let target = local
         .get(index)
         .ok_or_else(|| Error::Sync(format!("there's no event #{index}")))?;
@@ -94,43 +98,116 @@ pub fn locate(
             "event #{index} is a redaction or unredaction, which has no text to redact"
         )));
     }
-    let key = event_key(target);
-    let occurrence = local[..index]
+    // Local events without marks, with their original indexes.
+    let local_runs: Vec<(usize, _)> = local
         .iter()
-        .filter(|event| !is_mark(event) && event_key(event) == key)
-        .count();
-    let mut seen = 0;
+        .enumerate()
+        .filter(|(_, event)| !is_mark(event))
+        .map(|(at, event)| (at, event_key(event)))
+        .collect();
+    let mut places = Vec::new();
     for segment in segments.iter().filter(|segment| segment.user == me) {
-        for (position, event) in segment.events.iter().enumerate() {
-            if is_mark(event) || event_key(event) != key {
-                continue;
+        let run: Vec<(usize, _)> = segment
+            .events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| !is_mark(event))
+            .map(|(at, event)| (at, event_key(event)))
+            .collect();
+        if run.is_empty() || run.len() > local_runs.len() {
+            continue;
+        }
+        let offsets: Vec<usize> = (0..=local_runs.len() - run.len())
+            .filter(|offset| {
+                run.iter()
+                    .zip(&local_runs[*offset..])
+                    .all(|((_, host), (_, here))| host == here)
+            })
+            .collect();
+        let holds = |offset: &usize| {
+            local_runs[*offset..*offset + run.len()]
+                .iter()
+                .position(|(at, _)| *at == index)
+        };
+        match offsets.as_slice() {
+            [] => {}
+            [offset] => {
+                if let Some(within) = holds(offset) {
+                    places.push((segment.id.clone(), run[within].0 as u64));
+                }
             }
-            if seen == occurrence {
-                return Ok((segment.id.clone(), position as u64));
+            several => {
+                if several.iter().any(|offset| holds(offset).is_some()) {
+                    return Err(Error::Sync(format!(
+                        "segment {} on the host matches your timeline in more than one place, \
+                         so it's not clear which event to remove; name it with --segment",
+                        segment.id
+                    )));
+                }
             }
-            seen += 1;
         }
     }
-    Err(Error::Sync(format!(
-        "the host doesn't have event #{index} from you, so there's nothing to redact there"
-    )))
+    if places.is_empty() {
+        return Err(Error::Sync(format!(
+            "the host doesn't have event #{index} from you, so there's nothing to redact there"
+        )));
+    }
+    Ok(places)
 }
 
-/// The statement for redacting local event `index` of `change` on the host
-/// `client` is signed in to, by you, now.
+/// The statements for redacting local event `index` of `change` on the
+/// host `client` is signed in to, one per copy the host holds, by you, now.
 pub fn plan(
     repo: &Repo,
     client: &Client,
     change: &ChangeId,
     index: usize,
-) -> Result<HostRedaction> {
+) -> Result<Vec<HostRedaction>> {
     let me = client
         .user()
         .ok_or_else(|| Error::Sync("sign in to the host first".to_owned()))?
         .to_owned();
     let local = crate::timeline::events(repo, change)?;
     let segments = client.timeline(change)?;
-    let (segment, event) = locate(&local, index, &segments, &me)?;
+    locate(&local, index, &segments, &me)?
+        .into_iter()
+        .map(|(segment, event)| statement(repo, client, change, segment, event))
+        .collect()
+}
+
+/// The statement for redacting the event at `position` of `segment` on the
+/// host, for when there's no local timeline to find it by. The host must
+/// hold such an event, and it can't be a redaction mark.
+pub fn plan_at(
+    repo: &Repo,
+    client: &Client,
+    change: &ChangeId,
+    segment: &str,
+    position: u64,
+) -> Result<HostRedaction> {
+    let segments = client.timeline(change)?;
+    let event = segments
+        .iter()
+        .find(|found| found.id == segment)
+        .and_then(|found| found.events.get(usize::try_from(position).ok()?))
+        .ok_or_else(|| {
+            Error::Sync(format!(
+                "the host has no event {position} in segment {segment}"
+            ))
+        })?;
+    if is_mark(event) {
+        return Err(Error::Sync("that event is a redaction mark".to_owned()));
+    }
+    statement(repo, client, change, segment.to_owned(), position)
+}
+
+fn statement(
+    repo: &Repo,
+    client: &Client,
+    change: &ChangeId,
+    segment: String,
+    event: u64,
+) -> Result<HostRedaction> {
     // Checked again here, since the ID goes into a signed statement.
     if !is_valid_segment_id(&segment) {
         return Err(Error::Sync(
