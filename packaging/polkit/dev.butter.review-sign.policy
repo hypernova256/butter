@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  Lets butter-review-signer sign a butter review or trust grant after asking
+  for the person's own password, every time. Replace @helper@ with the
+  helper's absolute path when installing.
+-->
+<policyconfig>
+  <vendor>butter</vendor>
+  <action id="dev.butter.review-sign">
+    <description>Sign a butter review</description>
+    <message>Enter your password to sign a butter review or trust grant</message>
+    <defaults>
+      <allow_any>auth_self</allow_any>
+      <allow_inactive>auth_self</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@helper@</annotate>
+  </action>
+</policyconfig>

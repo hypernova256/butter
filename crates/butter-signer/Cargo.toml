@@ -1,0 +1,23 @@
+[package]
+name = "butter-signer"
+description = "Signs butter reviews with a key only root can read, after polkit asks for the user's password"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "butter-review-signer"
+path = "src/main.rs"
+
+[dependencies]
+getrandom.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
+ssh-key = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

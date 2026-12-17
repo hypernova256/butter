@@ -277,6 +277,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "butter-signer"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "rustix",
+ "ssh-key",
+ "tempfile",
+]
+
+[[package]]
 name = "butter-store"
 version = "0.1.0"
 dependencies = [
