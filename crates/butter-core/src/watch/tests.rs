@@ -598,3 +598,181 @@ fn butters_own_files_changing_doesnt_count() {
     assert!(paths.is_empty(), "{paths:?}");
     watched.stop();
 }
+
+#[cfg(target_os = "linux")]
+mod per_directory {
+    use super::*;
+
+    #[test]
+    fn a_directory_removed_and_made_again_is_watched_again() {
+        let watched = watched_with(&[("a/f", "x")]);
+        let token = watched.settle(&watched.query(None).token().clone());
+        fs::remove_dir_all(watched.root.join("a")).unwrap();
+        let token = watched.settle(&token);
+        fs::create_dir(watched.root.join("a")).unwrap();
+        let token = watched.settle(&token);
+        watched.write("a/g", "g");
+        let (paths, _) = watched.changes(&token);
+        assert_eq!(paths, ["a/g"]);
+        watched.stop();
+    }
+
+    #[test]
+    fn a_directory_renamed_and_its_old_name_reused_are_both_watched() {
+        let watched = watched_with(&[("a/f", "x")]);
+        let token = watched.settle(&watched.query(None).token().clone());
+        fs::rename(watched.root.join("a"), watched.root.join("b")).unwrap();
+        fs::create_dir(watched.root.join("a")).unwrap();
+        let token = watched.settle(&token);
+        watched.write("a/g", "g");
+        watched.write("b/h", "h");
+        let (paths, _) = watched.changes(&token);
+        assert_eq!(paths, ["a/g", "b/h"]);
+        watched.stop();
+    }
+
+    #[test]
+    fn swapped_directories_are_both_watched() {
+        let watched = watched_with(&[("a/f", "x"), ("b/f", "x")]);
+        let token = watched.settle(&watched.query(None).token().clone());
+        fs::rename(watched.root.join("a"), watched.root.join("t")).unwrap();
+        fs::rename(watched.root.join("b"), watched.root.join("a")).unwrap();
+        fs::rename(watched.root.join("t"), watched.root.join("b")).unwrap();
+        let token = watched.settle(&token);
+        watched.write("a/g", "g");
+        watched.write("b/h", "h");
+        let (paths, _) = watched.changes(&token);
+        assert_eq!(paths, ["a/g", "b/h"]);
+        watched.stop();
+    }
+
+    /// Trees made fast, as by tar or cp -r: every directory ends up watched.
+    #[test]
+    fn trees_made_fast_are_watched_all_the_way_down() {
+        let watched = watched_with(&[("src/f", "x")]);
+        let mut token = watched.settle(&watched.query(None).token().clone());
+        let mut missed = Vec::new();
+        for round in 0..30 {
+            let mut dirs = Vec::new();
+            for wide in 0..8 {
+                let mut path = format!("r{round}/w{wide}");
+                for deep in 0..12 {
+                    path.push_str(&format!("/d{deep}"));
+                    dirs.push(path.clone());
+                }
+                fs::create_dir_all(watched.root.join(&path)).unwrap();
+            }
+            thread::sleep(Duration::from_millis(300));
+            token = watched.settle(&token);
+            for dir in &dirs {
+                fs::write(watched.root.join(dir).join("file"), "x").unwrap();
+            }
+            let (paths, next) = watched.changes(&token);
+            token = next;
+            for dir in &dirs {
+                let file = format!("{dir}/file");
+                let covered = paths
+                    .iter()
+                    .any(|path| *path == file || file.starts_with(&format!("{path}/")));
+                if !covered {
+                    missed.push(dir.clone());
+                }
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "{} missed, e.g. {:?}",
+            missed.len(),
+            &missed[..missed.len().min(5)]
+        );
+        watched.stop();
+    }
+
+    #[test]
+    fn an_ignored_directory_with_a_tracked_file_made_again_is_watched() {
+        use crate::working_copy::snapshot;
+        let dir = tempfile::tempdir().unwrap();
+        let mut repo = Repo::init(dir.path(), None).unwrap();
+        let root = repo.root().to_owned();
+        fs::create_dir_all(root.join("vendor/lib")).unwrap();
+        fs::write(root.join("vendor/lib/keep.txt"), "tracked").unwrap();
+        snapshot(&mut repo).unwrap();
+        fs::write(root.join(".gitignore"), "vendor/\n").unwrap();
+        snapshot(&mut repo).unwrap();
+        drop(repo);
+        let watcher = spawn(&root, None);
+        wait_for_watcher(&root);
+        let workspace_dir = root.join(REPO_DIR);
+        let token = query(&workspace_dir, None).unwrap().token().clone();
+        fs::remove_dir_all(root.join("vendor/lib")).unwrap();
+        fs::create_dir(root.join("vendor/lib")).unwrap();
+        fs::write(root.join("vendor/lib/keep.txt"), "v1").unwrap();
+        let Some(Answer::Changes { token, .. }) = query(&workspace_dir, Some(&token)) else {
+            panic!("changes");
+        };
+        fs::write(root.join("vendor/lib/keep.txt"), "v2").unwrap();
+        let Some(Answer::Changes { paths, .. }) = query(&workspace_dir, Some(&token)) else {
+            panic!("changes");
+        };
+        let ok = paths.contains(&b"vendor/lib/keep.txt".to_vec());
+        assert!(stop(&workspace_dir));
+        watcher.join().unwrap().unwrap();
+        assert!(ok, "{paths:?}");
+    }
+
+    /// A tracked file's directory replaced by a symlink out of the workspace.
+    #[test]
+    fn a_symlink_on_the_way_to_a_tracked_file_isnt_followed_out() {
+        use crate::working_copy::snapshot;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(outside.path().join("secret")).unwrap();
+        let mut repo = Repo::init(dir.path(), None).unwrap();
+        let root = repo.root().to_owned();
+        fs::create_dir_all(root.join("x/secret")).unwrap();
+        fs::write(root.join("x/secret/f"), "tracked").unwrap();
+        snapshot(&mut repo).unwrap();
+        drop(repo);
+        fs::rename(root.join("x"), root.join("x.old")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("x")).unwrap();
+        let watcher = spawn(&root, None);
+        wait_for_watcher(&root);
+        let workspace_dir = root.join(REPO_DIR);
+        let token = query(&workspace_dir, None).unwrap().token().clone();
+        fs::write(outside.path().join("secret/id"), "outside").unwrap();
+        let Some(Answer::Changes { paths, .. }) = query(&workspace_dir, Some(&token)) else {
+            panic!("changes");
+        };
+        let paths: Vec<String> = paths
+            .iter()
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect();
+        assert!(stop(&workspace_dir));
+        watcher.join().unwrap().unwrap();
+        assert!(paths.is_empty(), "{paths:?}");
+    }
+
+    /// A directory that becomes a file between the walk and the watch.
+    #[test]
+    fn a_directory_replaced_by_a_file_doesnt_stop_the_watcher() {
+        let watched = watched_with(&[("src/f", "x")]);
+        let mut token = watched.settle(&watched.query(None).token().clone());
+        for round in 0..200 {
+            let top = watched.root.join(format!("n{round}"));
+            fs::create_dir_all(top.join("a/b")).unwrap();
+            fs::remove_dir_all(&top).unwrap();
+            fs::write(&top, "file").unwrap();
+            match query(&watched.workspace_dir(), Some(&token)) {
+                Some(answer) => token = answer.token().clone(),
+                None => panic!(
+                    "the watcher died at round {round}: {:?}",
+                    fs::read_to_string(watched.workspace_dir().join("watch-1/failed"))
+                ),
+            }
+        }
+        watched.write("src/g", "g");
+        let (paths, _) = watched.changes(&token);
+        assert_eq!(paths, ["src/g"]);
+        watched.stop();
+    }
+}

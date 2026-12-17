@@ -1,7 +1,7 @@
 //! The watcher process: records which paths change, and answers commands
 //! asking what changed since their last snapshot.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -35,7 +35,7 @@ const MAX_PATHS: usize = 50_000;
 
 /// The most paths remembered between questions, so a watcher nobody asks
 /// doesn't grow without bound.
-const MAX_REMEMBERED: usize = 1_000_000;
+pub(super) const MAX_REMEMBERED: usize = 1_000_000;
 
 /// How often the watcher checks whether to record edits, stop, or exit.
 const TICK: Duration = Duration::from_millis(100);
@@ -75,7 +75,7 @@ pub(super) struct Log {
     /// How many changes the watcher has recorded.
     pub(super) seq: u64,
     /// The oldest token the log can answer for. Older ones get a rescan.
-    valid_from: u64,
+    pub(super) valid_from: u64,
     /// Each changed path, relative to the root, and the number of its
     /// latest change.
     pub(super) changed: HashMap<Vec<u8>, u64>,
@@ -91,10 +91,12 @@ pub(super) struct Log {
     unsettled_since: Option<Instant>,
     /// Set once the watcher can't vouch for anything anymore, such as after
     /// lost events: it answers with rescans and exits.
-    broken: bool,
+    pub(super) broken: bool,
     /// Why it broke, if a later watcher shouldn't be started for a while.
     lasting_failure: Option<String>,
     stop: bool,
+    /// Whether the first directories to watch are watched.
+    ready: bool,
 }
 
 impl Log {
@@ -153,20 +155,14 @@ impl Shared {
         self.watched().contains(path)
     }
 
-    pub(super) fn watched_paths(&self) -> BTreeSet<PathBuf> {
-        self.watched().iter().cloned().collect()
+    pub(super) fn set_watched(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        *self.watched() = paths.into_iter().collect();
     }
 
-    pub(super) fn note_watched(
-        &self,
-        added: impl IntoIterator<Item = PathBuf>,
-        removed: impl IntoIterator<Item = PathBuf>,
-    ) {
-        let mut watched = self.watched();
-        watched.extend(added);
-        for path in removed {
-            watched.remove(&path);
-        }
+    /// Notes that the first directories to watch are watched.
+    pub(super) fn started_watching(&self) {
+        self.log().ready = true;
+        self.wake.notify_all();
     }
 
     /// Asks for what's watched to change, as `event` calls for.
@@ -181,8 +177,11 @@ impl Shared {
         let sender = self.rewatch.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(sender) = sender.as_ref() {
             for rewatch in rewatches {
-                self.pending.fetch_add(1, Ordering::SeqCst);
-                if sender.send(rewatch).is_err() {
+                let awaited = rewatch.is_awaited();
+                if awaited {
+                    self.pending.fetch_add(1, Ordering::SeqCst);
+                }
+                if sender.send(rewatch).is_err() && awaited {
                     self.pending.fetch_sub(1, Ordering::SeqCst);
                 }
             }
@@ -306,7 +305,9 @@ impl Shared {
         // Earlier cookies are done with, including ones that came too late.
         log.cookies.retain(|seen| *seen > cookie);
         drop(log);
-        arrived && self.round_trip() && self.rewatched()
+        // Watching each directory itself, notify adds no watches of its own,
+        // so there's nothing to wait for in its event loop.
+        arrived && (self.per_directory || self.round_trip()) && self.rewatched()
     }
 
     /// Waits, briefly, for directories that appeared before now to be
@@ -445,6 +446,7 @@ pub fn serve(options: Options) -> Result<()> {
             broken: false,
             lasting_failure: None,
             stop: false,
+            ready: false,
         }),
         wake: Condvar::new(),
         next_cookie: AtomicU64::new(0),
@@ -475,9 +477,11 @@ pub fn serve(options: Options) -> Result<()> {
         *shared.rewatch.lock().unwrap_or_else(|err| err.into_inner()) = Some(sender);
         let rewatching = Arc::clone(&shared);
         rewatcher = Some(thread::spawn(move || watches::run(&rewatching, &requests)));
-        watches::watch(&shared, watches::wanted(&root).into_iter().collect());
         let failure = {
-            let log = shared.log();
+            let mut log = shared.log();
+            while !log.ready && !log.broken {
+                log = shared.wake.wait(log).unwrap_or_else(|err| err.into_inner());
+            }
             log.broken.then(|| {
                 log.lasting_failure
                     .clone()

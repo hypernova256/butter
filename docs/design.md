@@ -165,12 +165,16 @@ scan would walk are watched, so ignored ones such as `target` and
 `node_modules` take none and a build in them doesn't wake the watcher. On a
 project with 25,000 ignored directories that's about 1,000 watches instead
 of 26,000. The directories leading to tracked files that an ignore rule now
-covers are watched too. A directory that appears is watched once the
-ignore rules allow it, and reported as changed again once it is, so what
-was created in it before its watch existed is scanned. The whole set is
-worked out again when an ignore file changes, a watched directory is
-renamed, or a checkout writes a new working-copy state, and the watcher
-answers only once that's done. On macOS, FSEvents watches the whole
+covers are watched too, if each is a real directory rather than a symlink
+out of the workspace. A directory that appears is watched once the ignore
+rules allow it. Then it's listed again and anything new under it watched,
+until nothing is, since what's created between listing and watching makes
+no event, and it's reported as changed, so a scan looks at what's in it.
+The whole set is worked out again, at most ten times a second, when an
+ignore file changes, a watched directory is renamed, or a checkout writes
+a new working-copy state, and the watcher answers only once that's done.
+What's watched is taken from inotify's side each time, since a directory
+removed or renamed loses its watch there. On macOS, FSEvents watches the whole
 workspace at once, which is cheap there.
 
 ### Provenance
