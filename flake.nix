@@ -58,7 +58,7 @@
       checks = forAllSystems (
         { pkgs, system, ... }:
         import ./nix/checks.nix {
-          inherit pkgs;
+          inherit pkgs nixpkgs self;
           butter = self.packages.${system}.butter;
         }
       );
@@ -74,6 +74,8 @@
           };
         }
       );
+
+      nixosModules.default = import ./nix/module.nix { inherit self; };
 
       formatter = forAllSystems ({ pkgs, ... }: pkgs.nixfmt-tree);
     };

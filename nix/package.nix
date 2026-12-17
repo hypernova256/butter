@@ -1,5 +1,6 @@
 {
   lib,
+  stdenv,
   rustPlatform,
   pkg-config,
   zstd,
@@ -19,6 +20,7 @@ rustPlatform.buildRustPackage {
       (root + "/Cargo.toml")
       (root + "/Cargo.lock")
       (root + "/crates")
+      (root + "/packaging")
     ];
   };
 
@@ -27,6 +29,15 @@ rustPlatform.buildRustPackage {
   # zstd-sys links the system zstd through pkg-config in Nix builds.
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [ zstd ];
+
+  # The polkit action that lets butter-review-signer run through pkexec,
+  # pinned to this package's helper.
+  postInstall = lib.optionalString stdenv.hostPlatform.isLinux ''
+    install -Dm444 packaging/polkit/dev.butter.review-sign.policy \
+      $out/share/polkit-1/actions/dev.butter.review-sign.policy
+    substituteInPlace $out/share/polkit-1/actions/dev.butter.review-sign.policy \
+      --replace-fail @helper@ $out/bin/butter-review-signer
+  '';
 
   meta = {
     description = "Version control for people and AI agents working together";
