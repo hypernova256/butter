@@ -4,12 +4,10 @@ mod checkout;
 mod scan;
 mod state;
 
-use std::path::PathBuf;
-
 use butter_store::{Commit, ObjectId, View};
 
 pub(crate) use checkout::CHECKOUT_TMP_DIR;
-pub use scan::write_tree;
+pub use scan::{Skipped, write_tree};
 pub use state::{FileState, State};
 
 use crate::error::Result;
@@ -18,8 +16,8 @@ use crate::repo::{DEFAULT_WORKSPACE, Repo};
 pub struct Snapshot {
     /// The new operation, if the files changed.
     pub operation: Option<ObjectId>,
-    /// Files and directories left out because their names can't be stored.
-    pub skipped: Vec<PathBuf>,
+    /// Files and directories left out, and why.
+    pub skipped: Vec<Skipped>,
 }
 
 /// Records the files on disk in the working-copy commit. Every command runs

@@ -4,7 +4,26 @@ use std::collections::BTreeMap;
 
 use butter_store::{EntryKind, ObjectId, Store, Tree};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
+
+/// The deepest a file may be nested. Trees are walked recursively, so this
+/// also bounds stack use on hostile trees.
+pub const MAX_DEPTH: usize = 128;
+
+/// The longest path butter tracks, in bytes, relative to the working copy's
+/// root. macOS rejects absolute paths over 1,024 bytes.
+pub const MAX_PATH_LEN: usize = 1000;
+
+/// Checks that a path, with `/` between components, is within the limits.
+pub fn check_path(path: &[u8]) -> Result<()> {
+    let depth = path.iter().filter(|&&byte| byte == b'/').count() + 1;
+    if depth > MAX_DEPTH || path.len() > MAX_PATH_LEN {
+        return Err(Error::PathTooLong(
+            String::from_utf8_lossy(path).into_owned(),
+        ));
+    }
+    Ok(())
+}
 
 /// A file in a flattened tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +52,7 @@ fn flatten_into(
             prefix.push(b'/');
         }
         prefix.extend_from_slice(&entry.name);
+        check_path(prefix)?;
         if entry.kind == EntryKind::Tree {
             flatten_into(store, &entry.id, prefix, files)?;
         } else {

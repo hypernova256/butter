@@ -30,6 +30,11 @@ pub enum Error {
     NothingToUndo,
     #[error("{0}")]
     Checkout(String),
+    #[error(
+        "the path {0} is too long or too deeply nested; butter tracks paths of up to \
+         1,000 bytes and 128 levels"
+    )]
+    PathTooLong(String),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]

@@ -18,6 +18,7 @@ use rayon::prelude::*;
 use super::state::{FileState, State};
 use crate::config::OVERRIDE_CONFIG_FILE;
 use crate::error::{Error, Result, io_error};
+use crate::tree::{MAX_DEPTH, MAX_PATH_LEN};
 
 /// Files modified this close to a scan may change again within the
 /// filesystem's timestamp granularity, so the next scan rereads them.
@@ -35,8 +36,15 @@ pub struct Scan {
     /// Whether any file was read, added, or removed. If not, the saved
     /// state is still accurate and doesn't need rewriting.
     pub changed: bool,
-    /// Files and directories left out because their names can't be stored.
-    pub skipped: Vec<PathBuf>,
+    /// Files and directories left out, and why.
+    pub skipped: Vec<Skipped>,
+}
+
+/// A file or directory a scan left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub path: PathBuf,
+    pub reason: &'static str,
 }
 
 struct Found {
@@ -222,13 +230,14 @@ fn read_contents(path: &Path, kind: EntryKind) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn walk(root: &Path) -> Result<(Vec<Found>, Vec<PathBuf>)> {
+fn walk(root: &Path) -> Result<(Vec<Found>, Vec<Skipped>)> {
     let found = Mutex::new(Vec::new());
     // The entry filter must be 'static, so it shares this through an Arc.
     let skipped = Arc::new(Mutex::new(Vec::new()));
     let first_error = Mutex::new(None);
 
     let skipped_by_filter = Arc::clone(&skipped);
+    let root_len = root.as_os_str().len();
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .ignore(false)
@@ -249,14 +258,23 @@ fn walk(root: &Path) -> Result<(Vec<Found>, Vec<PathBuf>)> {
             if entry.depth() == 1 && name == OVERRIDE_CONFIG_FILE {
                 return false;
             }
-            if validate_name(name.as_bytes()).is_err() {
-                skipped_by_filter
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .push(entry.path().to_owned());
-                return false;
-            }
-            true
+            let reason = if validate_name(name.as_bytes()).is_err() {
+                "butter can't store its name"
+            } else if entry.depth() > MAX_DEPTH
+                || entry.path().as_os_str().len() > root_len + 1 + MAX_PATH_LEN
+            {
+                "its path is too long or too deeply nested"
+            } else {
+                return true;
+            };
+            skipped_by_filter
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(Skipped {
+                    path: entry.path().to_owned(),
+                    reason,
+                });
+            false
         })
         .build_parallel();
 

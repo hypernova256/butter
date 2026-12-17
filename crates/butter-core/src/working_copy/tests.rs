@@ -268,3 +268,43 @@ fn finishes_an_interrupted_undo() {
     assert!(result.operation.is_none());
     assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "v1");
 }
+
+#[test]
+fn skips_paths_that_are_too_deep() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut repo = Repo::init(root, None).unwrap();
+    let deep = vec!["d"; crate::tree::MAX_DEPTH].join("/");
+    write(root, &format!("{deep}/file"), "too deep");
+    write(root, "shallow", "fine");
+
+    let snapshot = super::snapshot(&mut repo).unwrap();
+    assert_eq!(snapshot.skipped.len(), 1, "{:?}", snapshot.skipped);
+    let paths: Vec<String> = files(&repo).into_keys().collect();
+    assert_eq!(paths, ["shallow"]);
+}
+
+#[test]
+fn rejects_hostile_trees_that_are_too_deep() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::init(dir.path(), None).unwrap();
+    let store = repo.store();
+    let mut tree_id = crate::repo::empty_tree_id();
+    for _ in 0..crate::tree::MAX_DEPTH + 5 {
+        let tree = butter_store::Tree::new(vec![butter_store::TreeEntry {
+            name: b"d".to_vec(),
+            kind: EntryKind::Tree,
+            id: tree_id,
+        }])
+        .unwrap();
+        tree_id = store.write(&tree).unwrap();
+    }
+    assert!(matches!(
+        crate::tree::flatten(store, &tree_id),
+        Err(crate::Error::PathTooLong(_))
+    ));
+    assert!(matches!(
+        crate::diff::diff_trees(store, &crate::repo::empty_tree_id(), &tree_id),
+        Err(crate::Error::PathTooLong(_))
+    ));
+}

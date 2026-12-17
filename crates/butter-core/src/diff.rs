@@ -3,7 +3,7 @@
 use butter_store::{EntryKind, ObjectId, Store, Tree, TreeEntry};
 
 use crate::error::Result;
-use crate::tree::FileEntry;
+use crate::tree::{FileEntry, check_path};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
@@ -77,6 +77,7 @@ fn diff_into(
             prefix.push(b'/');
         }
         prefix.extend_from_slice(name);
+        check_path(prefix)?;
         diff_entries(store, old, new, prefix, changes)?;
         prefix.truncate(prefix_len);
     }

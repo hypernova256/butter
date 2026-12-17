@@ -24,10 +24,11 @@ pub fn open_repo() -> Result<Repo> {
         eprintln!("Waiting for another butter command to finish...");
     })?;
     let result = snapshot(&mut repo)?;
-    for path in result.skipped {
+    for skipped in result.skipped {
         eprintln!(
-            "warning: not tracking {}: butter can't store that name",
-            path.display()
+            "warning: not tracking {}: {}",
+            skipped.path.display(),
+            skipped.reason
         );
     }
     Ok(repo)
