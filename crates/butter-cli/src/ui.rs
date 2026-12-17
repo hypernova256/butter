@@ -86,8 +86,8 @@ pub fn open_repo(global: &Global) -> Result<Repo> {
 /// Opens the repository and snapshots the working copy like [`open_repo`],
 /// then lets go of the workspace, so hooks and other commands can use it
 /// while this one prints, which may wait on a pager, or waits on a host. For
-/// commands that only read, or record operations only through
-/// [`Repo::transact_relocking`].
+/// commands that only read, or that record operations only through core
+/// functions that take the lock back for it, such as fetch and push.
 pub fn open_repo_to_read(global: &Global) -> Result<Repo> {
     let mut repo = open_repo(global)?;
     repo.unlock_workspace();

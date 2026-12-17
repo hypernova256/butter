@@ -214,6 +214,8 @@ fn remove_unlocked(repo: &mut Repo, name: &str) -> Result<Vec<String>> {
     }
     save(repo, remotes)?;
     let leftover = super::push::forget_remote(repo, name)?;
+    // A push or fetch may have recorded bookmarks for it while this waited.
+    repo.reload()?;
     if repo.view().remote_bookmarks.contains_key(name) {
         repo.transact_relocking(format!("remove remote {name}"), None, |view| {
             view.remote_bookmarks.remove(name);

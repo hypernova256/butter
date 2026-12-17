@@ -234,6 +234,7 @@ fn push_unlocked(
     // Locked before reading what the remote has, which a push from another
     // workspace may have just changed.
     let lock = lock_state(repo, remote)?;
+    super::remote::check_unchanged(repo, remote, &client.base.url)?;
     repo.reload()?;
     let remote_marks = remote_bookmarks(repo, remote);
     let mut updates: Vec<Update> = Vec::new();

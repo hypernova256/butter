@@ -527,7 +527,11 @@ impl Repo {
         drop(held);
         let result = work(self);
         if was_locked {
-            self.relock_workspace()?;
+            // The work's own error says more than failing to relock after.
+            let relocked = self.relock_workspace();
+            let value = result?;
+            relocked?;
+            return Ok(value);
         }
         result
     }
@@ -543,6 +547,10 @@ impl Repo {
         let view: View = self.store.read(&operation.view)?;
         check_workspace_identity(&view, &self.workspace, &self.root, &self.repo_dir)
             .map_err(|_| changed())?;
+        // Other commands may have recorded operations while it was free.
+        self.op_id = op_id;
+        self.operation = operation;
+        self.view = view;
         self.workspace_lock = Some(lock);
         Ok(())
     }
