@@ -60,6 +60,12 @@ pub struct ReviewerConfig {
     /// someone else's grant copied to this machine doesn't count.
     #[serde(default)]
     pub grants: bool,
+    /// How the key proves a person signed: unset for a security key, or
+    /// `"system-password"` for a key only root can read, which signs after
+    /// the operating system asks for the person's password. Only the system
+    /// config can set it.
+    #[serde(default)]
+    pub signer: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

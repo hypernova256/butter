@@ -40,7 +40,8 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
             let signer = Signer::check(&repo)?;
             let grant = trust::grant(&repo, &agent)?;
             eprintln!(
-                "Touch your security key to trust {} in every repository.",
+                "{} a grant trusting {} in every repository.",
+                signer.prompt(),
                 ui::printable(&agent)
             );
             let signature = signer.sign(trust::NAMESPACE, grant.encode().as_bytes())?;

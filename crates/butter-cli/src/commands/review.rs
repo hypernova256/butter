@@ -31,9 +31,17 @@ pub struct Args {
     /// The commit to review.
     #[arg(default_value = "@")]
     revision: String,
+
+    /// Set up signing with your system password instead of a security key,
+    /// and print the reviewer entry to add to /etc/butter/butter.toml.
+    #[arg(long, conflicts_with = "revision")]
+    setup: bool,
 }
 
 pub fn run(global: &ui::Global, args: Args) -> Result<()> {
+    if args.setup {
+        return setup();
+    }
     let repo = ui::open_repo(global)?;
     let id = resolve(&repo, &args.revision)?;
     let signer = Signer::check(&repo)?;
@@ -56,7 +64,7 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     // Don't hold the workspace while waiting for a touch.
     drop(repo);
 
-    eprintln!("Touch your security key to sign the review of exactly these changes.");
+    eprintln!("{} the review of exactly these changes.", signer.prompt());
     let signature = signer.sign(NAMESPACE, payload.encode().as_bytes())?;
 
     let repo = ui::open_repo_for_reading(global)?;
@@ -70,17 +78,41 @@ pub fn run(global: &ui::Global, args: Args) -> Result<()> {
 
 /// Your review key, checked to be a security key that a trusted reviewer
 /// holds, ready to sign with.
-pub struct Signer {
-    key_file: PathBuf,
-    provider: Option<PathBuf>,
+pub enum Signer {
+    /// A security key or platform keychain, through `ssh-keygen`.
+    SecurityKey {
+        key_file: PathBuf,
+        provider: Option<PathBuf>,
+    },
+    /// A key only root can read, through a helper that runs after the
+    /// operating system asks for your password.
+    SystemPassword { helper: PathBuf },
 }
 
 impl Signer {
+    /// Your way of signing: the security key in your config if there is one,
+    /// or else the system's password-protected helper.
     pub fn check(repo: &Repo) -> Result<Signer> {
+        let (reviewers, root) = review::trusted_reviewers(repo)?;
+        match &root {
+            TrustRoot::System => {}
+            TrustRoot::User => eprintln!(
+                "warning: trusted reviewers come from your own config, which agents running \
+                 as you can change; list them in {} instead",
+                review::SYSTEM_CONFIG
+            ),
+            TrustRoot::Insecure(why) => bail!("no reviewer is trusted: {why}"),
+        }
         let Some(key_file) = review::key_file(repo) else {
+            if let Some(helper) = review::system_signer() {
+                // The helper's key can't be read without the password, so
+                // whether it's trusted is checked after signing.
+                return Ok(Signer::SystemPassword { helper });
+            }
             bail!(
-                "set your security key first: add `[review]` with \
-                 `key = \"~/.ssh/id_ed25519_sk\"` to {}",
+                "set up a way to sign first: add `[review]` with \
+                 `key = \"~/.ssh/id_ed25519_sk\"` to {} for a security key, or have an \
+                 administrator install butter's system signer; see `butter review --help`",
                 butter_core::config::global_config_path()
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|| "your global config".to_owned())
@@ -94,16 +126,6 @@ impl Signer {
                 key_file.display()
             );
         }
-        let (reviewers, root) = review::trusted_reviewers(repo)?;
-        match &root {
-            TrustRoot::System => {}
-            TrustRoot::User => eprintln!(
-                "warning: trusted reviewers come from your own config, which agents running \
-                 as you can change; list them in {} instead",
-                review::SYSTEM_CONFIG
-            ),
-            TrustRoot::Insecure(why) => bail!("no reviewer is trusted: {why}"),
-        }
         if !reviewers
             .iter()
             .any(|reviewer| reviewer.key.key_data() == key.key_data())
@@ -114,17 +136,78 @@ impl Signer {
                 key.to_openssh().unwrap_or_default()
             );
         }
-        Ok(Signer {
+        Ok(Signer::SecurityKey {
             key_file,
             provider: repo.config().review.provider.clone(),
         })
     }
 
-    /// Signs `message` in `namespace` with `ssh-keygen -Y sign`, which asks
-    /// the security key, or the keychain behind the configured provider.
-    pub fn sign(&self, namespace: &str, message: &[u8]) -> Result<String> {
-        sign(&self.key_file, self.provider.as_deref(), namespace, message)
+    /// What to ask the person to do before signing.
+    pub fn prompt(&self) -> &'static str {
+        match self {
+            Signer::SecurityKey { .. } => "Touch your security key to sign",
+            Signer::SystemPassword { .. } => "Enter your password when asked to sign",
+        }
     }
+
+    /// Signs `message` in `namespace`.
+    pub fn sign(&self, namespace: &str, message: &[u8]) -> Result<String> {
+        match self {
+            Signer::SecurityKey { key_file, provider } => {
+                sign(key_file, provider.as_deref(), namespace, message)
+            }
+            Signer::SystemPassword { helper } => {
+                let output = run_helper(helper, &["sign", namespace], message)?;
+                String::from_utf8(output).context("the signer's output isn't text")
+            }
+        }
+    }
+}
+
+/// Runs the system signer through pkexec, which asks for your password.
+fn run_helper(helper: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    let mut child = Command::new("pkexec")
+        .arg(helper)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("running pkexec; is polkit installed?")?;
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(input)
+        .context("sending the statement to the signer")?;
+    let output = child.wait_with_output().context("running pkexec")?;
+    if !output.status.success() {
+        bail!("the system signer didn't sign; was the password right?");
+    }
+    Ok(output.stdout)
+}
+
+/// Prints the reviewer entry for your system-password key, making the key
+/// if needed.
+fn setup() -> Result<()> {
+    let Some(helper) = review::system_signer() else {
+        bail!(
+            "butter's system signer isn't installed; {} must name it with \
+             `[review] helper` and be owned by root",
+            review::SYSTEM_CONFIG
+        );
+    };
+    eprintln!("Enter your password to make or read your review key.");
+    let public = run_helper(&helper, &["public-key"], b"")?;
+    let public = String::from_utf8(public).context("the signer's output isn't text")?;
+    let name = std::env::var("USER").unwrap_or_default();
+    println!(
+        "Add this to {} as root:\n\n[[review.reviewers]]\nname = {name:?}\nkey = {:?}\n\
+         signer = \"system-password\"\ngrants = true",
+        review::SYSTEM_CONFIG,
+        public.trim()
+    );
+    Ok(())
 }
 
 /// Signs `message` with `ssh-keygen -Y sign`, which asks the security key,

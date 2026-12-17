@@ -29,7 +29,7 @@ fn reviewed_line(repo: &TestRepo) -> String {
 fn review_needs_a_configured_security_key() {
     let repo = TestRepo::new();
     let stderr = repo.butter_fails(&["review"]);
-    assert!(stderr.contains("set your security key first"), "{stderr}");
+    assert!(stderr.contains("set up a way to sign first"), "{stderr}");
 
     fs::write(
         repo.home.join("id_ed25519.pub"),

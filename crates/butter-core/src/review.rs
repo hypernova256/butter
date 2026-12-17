@@ -57,6 +57,19 @@ pub struct Reviewer {
     pub key: PublicKey,
     /// Whether this reviewer's trust grants count on this machine.
     pub grants: bool,
+    pub kind: KeyKind,
+}
+
+/// How a reviewer's key proves a person signed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyKind {
+    /// A security key or platform keychain, whose signatures say a person
+    /// touched it.
+    SecurityKey,
+    /// A plain key only root can read, used by a helper after the operating
+    /// system asks for the person's password. Signatures can't show that;
+    /// the root-owned config vouches for it.
+    SystemPassword,
 }
 
 /// What a person signs when they review a change.
@@ -325,34 +338,46 @@ pub(crate) fn verify_signature(
         .find(|reviewer| reviewer.key.key_data() == sig.public_key())
         .ok_or("was made with a key that isn't a trusted reviewer's")?;
     let key = &reviewer.key;
-    if !is_security_key(key) {
-        return Err("wasn't made with a security key");
-    }
     // The flags byte's position depends on the signature matching the key.
     if sig.algorithm() != key.algorithm() {
         return Err("doesn't match its key's type");
     }
-    // Credentials for websites have other application strings, so a touch
-    // meant for a website can never sign for butter.
-    let application = match key.key_data() {
-        ssh_key::public::KeyData::SkEd25519(sk) => sk.application(),
-        ssh_key::public::KeyData::SkEcdsaSha2NistP256(sk) => sk.application(),
-        _ => "",
-    };
-    if !application.starts_with("ssh:") {
-        return Err("was made with a key that isn't for SSH");
-    }
-    key.verify(namespace, text.as_bytes(), &sig)
-        .map_err(|_| "doesn't match what it signs")?;
-    // A security key signature ends with a flags byte and a 4-byte counter.
-    let bytes = sig.signature_bytes();
-    let flags = bytes
-        .len()
-        .checked_sub(5)
-        .map(|at| bytes[at])
-        .ok_or("is too short")?;
-    if flags & USER_PRESENT == 0 {
-        return Err("was made without touching the security key");
+    match reviewer.kind {
+        KeyKind::SystemPassword => {
+            if key.algorithm() != Algorithm::Ed25519 {
+                return Err("was made with an unexpected kind of key");
+            }
+            key.verify(namespace, text.as_bytes(), &sig)
+                .map_err(|_| "doesn't match what it signs")?;
+        }
+        KeyKind::SecurityKey => {
+            if !is_security_key(key) {
+                return Err("wasn't made with a security key");
+            }
+            // Credentials for websites have other application strings, so a
+            // touch meant for a website can never sign for butter.
+            let application = match key.key_data() {
+                ssh_key::public::KeyData::SkEd25519(sk) => sk.application(),
+                ssh_key::public::KeyData::SkEcdsaSha2NistP256(sk) => sk.application(),
+                _ => "",
+            };
+            if !application.starts_with("ssh:") {
+                return Err("was made with a key that isn't for SSH");
+            }
+            key.verify(namespace, text.as_bytes(), &sig)
+                .map_err(|_| "doesn't match what it signs")?;
+            // A security key signature ends with a flags byte and a 4-byte
+            // counter.
+            let bytes = sig.signature_bytes();
+            let flags = bytes
+                .len()
+                .checked_sub(5)
+                .map(|at| bytes[at])
+                .ok_or("is too short")?;
+            if flags & USER_PRESENT == 0 {
+                return Err("was made without touching the security key");
+            }
+        }
     }
     Ok(reviewer.clone())
 }
@@ -367,6 +392,9 @@ struct SystemConfig {
 #[serde(default)]
 struct SystemReviewConfig {
     reviewers: Vec<ReviewerConfig>,
+    /// The signing helper that asks for the person's system password, such
+    /// as `butter-review-signer` run through pkexec on Linux.
+    helper: Option<PathBuf>,
 }
 
 /// Where trusted reviewers come from on this machine.
@@ -420,39 +448,56 @@ fn trust_root_at(system: &Path) -> TrustRoot {
 /// unreadable system config, nobody is trusted.
 pub fn trusted_reviewers(repo: &Repo) -> Result<(Vec<Reviewer>, TrustRoot)> {
     let mut root = trust_root();
-    let configs = match &root {
+    let reviewers = match &root {
         TrustRoot::System => match read_system_config(Path::new(SYSTEM_CONFIG)) {
-            Ok(reviewers) => reviewers,
+            Ok(config) => parse_reviewers(&config.reviewers, true),
             Err(why) => {
                 root = TrustRoot::Insecure(why);
                 Vec::new()
             }
         },
-        TrustRoot::User => repo.config().review.reviewers.clone(),
+        TrustRoot::User => parse_reviewers(&repo.config().review.reviewers, false),
         TrustRoot::Insecure(_) => Vec::new(),
     };
-    Ok((parse_reviewers(&configs), root))
+    Ok((reviewers, root))
 }
 
-fn read_system_config(path: &Path) -> std::result::Result<Vec<ReviewerConfig>, String> {
+/// The system-password signing helper the system config names, if the
+/// system config is trusted.
+pub fn system_signer() -> Option<PathBuf> {
+    if trust_root() != TrustRoot::System {
+        return None;
+    }
+    read_system_config(Path::new(SYSTEM_CONFIG)).ok()?.helper
+}
+
+fn read_system_config(path: &Path) -> std::result::Result<SystemReviewConfig, String> {
     let text =
         fs::read_to_string(path).map_err(|err| format!("can't read {}: {err}", path.display()))?;
     let config: SystemConfig =
         toml::from_str(&text).map_err(|err| format!("{} isn't valid: {err}", path.display()))?;
-    Ok(config.review.reviewers)
+    Ok(config.review)
 }
 
-/// Reviewers whose keys parse. A bad entry is skipped rather than failing
-/// every command that shows reviews.
-fn parse_reviewers(configs: &[ReviewerConfig]) -> Vec<Reviewer> {
+/// Reviewers whose entries are valid. A bad entry is skipped rather than
+/// failing every command that shows reviews. System-password keys count
+/// only from the system config, since only root can vouch that a key is
+/// out of the user's reach.
+fn parse_reviewers(configs: &[ReviewerConfig], system: bool) -> Vec<Reviewer> {
     configs
         .iter()
         .filter_map(|reviewer| {
             let key = PublicKey::from_openssh(reviewer.key.trim()).ok()?;
+            let kind = match reviewer.signer.as_deref() {
+                None => KeyKind::SecurityKey,
+                Some("system-password") if system => KeyKind::SystemPassword,
+                Some(_) => return None,
+            };
             Some(Reviewer {
                 name: reviewer.name.clone(),
                 key,
                 grants: reviewer.grants,
+                kind,
             })
         })
         .collect()
@@ -703,6 +748,7 @@ mod tests {
             name: "Essam".to_owned(),
             key: private.public_key().clone(),
             grants: false,
+            kind: KeyKind::SecurityKey,
         }];
         let text = Payload::sample().encode();
         let sig = SshSig::sign(
@@ -820,25 +866,57 @@ mod tests {
         assert!(matches!(trust_root_at(&link), TrustRoot::Insecure(_)));
     }
 
+    fn reviewer_config(name: &str, key: &PublicKey, signer: Option<&str>) -> ReviewerConfig {
+        ReviewerConfig {
+            name: name.to_owned(),
+            key: key.to_openssh().unwrap(),
+            grants: false,
+            signer: signer.map(str::to_owned),
+        }
+    }
+
     #[test]
     fn a_missing_or_bad_reviewer_key_doesnt_break_showing_reviews() {
-        let reviewers = parse_reviewers(&[
-            ReviewerConfig {
-                name: "Broken".to_owned(),
-                key: "not a key".to_owned(),
-                grants: false,
-            },
-            ReviewerConfig {
-                name: "Essam".to_owned(),
-                key: SoftwareSecurityKey::new(5)
-                    .public_key()
-                    .to_openssh()
-                    .unwrap(),
-                grants: false,
-            },
-        ]);
+        let essam = SoftwareSecurityKey::new(5).public_key();
+        let mut broken = reviewer_config("Broken", &essam, None);
+        broken.key = "not a key".to_owned();
+        let reviewers = parse_reviewers(&[broken, reviewer_config("Essam", &essam, None)], false);
         assert_eq!(reviewers.len(), 1);
         assert_eq!(reviewers[0].name, "Essam");
+    }
+
+    #[test]
+    fn system_password_keys_count_only_from_the_system_config() {
+        use ssh_key::private::{Ed25519Keypair, PrivateKey};
+
+        let private = PrivateKey::from(Ed25519Keypair::from_seed(&[4; 32]));
+        let entry = [reviewer_config(
+            "Mohammad",
+            private.public_key(),
+            Some("system-password"),
+        )];
+        assert!(parse_reviewers(&entry, false).is_empty());
+        let reviewers = parse_reviewers(&entry, true);
+        assert_eq!(reviewers[0].kind, KeyKind::SystemPassword);
+
+        let text = Payload::sample().encode();
+        let sig = SshSig::sign(
+            &private,
+            NAMESPACE,
+            ssh_key::HashAlg::Sha512,
+            text.as_bytes(),
+        )
+        .unwrap()
+        .to_pem(ssh_key::LineEnding::LF)
+        .unwrap();
+        let (_, reviewer) = verify(&text, &sig, &reviewers).unwrap();
+        assert_eq!(reviewer.name, "Mohammad");
+        let other = Payload::sample().encode();
+        assert!(verify(&other, &sig, &reviewers).is_err());
+
+        // An unknown signer kind is skipped, not treated as a security key.
+        let unknown = [reviewer_config("X", private.public_key(), Some("magic"))];
+        assert!(parse_reviewers(&unknown, true).is_empty());
     }
 
     impl Payload {

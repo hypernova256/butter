@@ -116,7 +116,7 @@ fn grants_count_only_when_a_trusted_reviewer_signed_them_as_grants() {
 fn trusting_needs_a_trusted_security_key() {
     let repo = TestRepo::new();
     let stderr = repo.butter_fails(&["trust", "add", "Docs bot"]);
-    assert!(stderr.contains("set your security key first"), "{stderr}");
+    assert!(stderr.contains("set up a way to sign first"), "{stderr}");
 }
 
 #[test]
