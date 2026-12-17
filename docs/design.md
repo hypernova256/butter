@@ -262,23 +262,44 @@ what changed since the last reviewed version. In blame, untouched lines keep
 their reviewer, and edited lines show as unreviewed until someone signs a new
 attestation.
 
-A rebase that leaves the commit's own changes intact, such as moving it onto
-a newer trunk without conflicts, keeps the review. A rebase that changes them,
-including resolving a conflict, does not.
+A rebase that leaves the commit's own changes intact keeps the review. The
+attestation covers each changed path with its contents before and after, so
+moving a commit onto a newer trunk keeps the review unless the trunk changed
+one of the same files. A rebase that changes them, including resolving a
+conflict, does not.
 
 ### Proving a person reviewed
 
 An agent can run the same CLI as the person it works for, so butter can't
-trust a local "reviewed" flag. A review counts only when it is signed with a
-key that requires the person to be present:
+trust a local "reviewed" flag. A review counts only when it is signed with an
+SSH security key (`ed25519-sk` or `ecdsa-sk`), and the signature says the
+person touched the key. `butter review` signs with `ssh-keygen -Y sign` in the
+`butter-review` namespace; butter verifies signatures itself, so showing
+reviews in `butter log` doesn't start a process per commit.
 
-- A passkey, which requires a fingerprint or touch.
-- An SSH security key (`ed25519-sk` or `ecdsa-sk`), which requires a touch.
-- A regular SSH key loaded with `ssh-add -c`, so each signature needs
-  confirmation.
+A plain SSH key, even one loaded with `ssh-add -c`, does not count. Any
+process running as the user can sign with a key on disk, and butter can't
+tell whether a confirmation happened.
 
-A plain SSH key in an unlocked `ssh-agent` does not count. Any process running
-as the user can sign with it, including an agent.
+Passkeys and post-quantum signatures come later. OpenSSH has a hybrid
+post-quantum key type, `ssh-mldsa44-ed25519`, but no security key supports
+it yet, and a key on disk proves nothing about a person. Butter will accept
+post-quantum security keys once OpenSSH supports them.
+
+Whose reviews count is set in the global config. Your own key counts as you,
+and teammates such as Essam are listed by name:
+
+```toml
+[review]
+key = "~/.ssh/id_ed25519_sk"
+
+[[review.reviewers]]
+name = "Essam"
+key = "sk-ssh-ed25519@openssh.com AAAA..."
+```
+
+A repository's config can't set `[review]`. Once sync exists, hosts can
+supply team keys.
 
 ### Trust settings
 
@@ -452,6 +473,14 @@ fixed before sync brings in other people's trees.
   into another repository records its events there.
 - The OpenCode plugin and Pi extension follow those harnesses' documented
   APIs but haven't been run against them yet.
+- The list of reviewer keys is in the global config, which any process
+  running as the user can edit. An agent that deliberately adds a key it
+  controls can sign reviews: the key type says "security key", but nothing
+  proves a key is hardware. Butter checks for security keys to stop agents
+  from signing through the normal commands, not to stop one that attacks its
+  own user's setup.
+- `butter review` has only been run against a stand-in for ssh-keygen and
+  software-made security key signatures, not a hardware key.
 - Checkout relies on name checks to stay out of `.butter`. It should also
   refuse to enter any directory with the same device and inode as `.butter`.
 

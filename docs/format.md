@@ -162,3 +162,42 @@ kind: u8, then:
   5 marker          label: string
   6 summary         text: string
 ```
+
+## Review attestations
+
+Each review is a file in `.butter/reviews/<changes>/<hash>`, where `<changes>`
+is the changes ID below in lowercase hex and `<hash>` is the BLAKE3 hash of
+the file in hex. A file is written once and never changes.
+
+The file is a payload followed by an SSH signature over it, as made by
+`ssh-keygen -Y sign -n butter-review`:
+
+```text
+butter review v1
+change <change ID letters>
+changes <changes ID, 64 lowercase hex digits>
+commit <commit ID, 64 lowercase hex digits>
+reviewer <name>
+email <email>
+time <milliseconds since the Unix epoch>
+-----BEGIN SSH SIGNATURE-----
+...
+-----END SSH SIGNATURE-----
+```
+
+Every payload line ends with a newline, and the payload is exactly those
+lines in that order. Names and emails can't contain line breaks.
+
+The changes ID is a BLAKE3 hash in derive-key mode, with the context
+`butter 2026 review changes v1`, over the commit's changes to its first
+parent's tree (the empty tree for a commit on the root), sorted by path. For
+each changed file it hashes:
+
+- The path's length as a u64, then the path.
+- For the file before and after: `0` if it doesn't exist, or `1`, the entry
+  kind byte, and the 32-byte object ID.
+
+A review counts for a commit when its signature verifies against a reviewer
+key in the global config, that key is a security key, the signature's flags
+byte has the user-presence bit (`0x01`) set, and the payload's change ID and
+changes ID both match the commit.
