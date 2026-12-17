@@ -30,7 +30,16 @@ use crate::tree::MAX_PATH_LEN;
 
 /// Version 3 was a development form with another layout, which no longer
 /// loads.
-const FORMAT_VERSION: u8 = 4;
+const FORMAT_VERSION: u8 = 5;
+
+/// Version 4 had no index of hard-linked files. It still loads, finding a
+/// linked file's other names by reading the base, until a save writes a new
+/// base.
+const FORMAT_VERSION_WITHOUT_LINKED_INDEX: u8 = 4;
+
+/// The most hard-linked files `state` lists. Past it, finding a linked
+/// file's other names reads the base.
+const MAX_LINKED: usize = 4096;
 
 /// Version 2 kept every entry in `state` itself. It still loads, and the
 /// next save writes the current form.
@@ -100,6 +109,29 @@ struct Header {
     /// Entries changed since the base: a file's state, or `None` for one no
     /// longer tracked.
     changes: BTreeMap<Vec<u8>, Option<FileState>>,
+    /// Every tracked file recorded as hard-linked, with its inode, so its
+    /// other names are found without reading the base; `None` if there are
+    /// too many, or it isn't known.
+    linked: Option<BTreeMap<Vec<u8>, u64>>,
+    /// Whether it's from a version without that index, so the next save
+    /// writes a new base with one.
+    without_linked_index: bool,
+}
+
+/// The index of hard-linked files among `files`, unless there are too many.
+fn linked_index<'a>(
+    files: impl Iterator<Item = (&'a Vec<u8>, &'a FileState)>,
+) -> Option<BTreeMap<Vec<u8>, u64>> {
+    let mut linked = BTreeMap::new();
+    for (path, file) in files {
+        if file.linked {
+            linked.insert(path.clone(), file.inode);
+            if linked.len() > MAX_LINKED {
+                return None;
+            }
+        }
+    }
+    Some(linked)
 }
 
 /// `state` in either form: a header, or an older whole state.
@@ -133,7 +165,7 @@ fn read_file_state(r: &mut Reader, version: u8) -> std::result::Result<FileState
         },
         inode: r.u64()?,
         id: r.object_id()?,
-        linked: if version >= FORMAT_VERSION {
+        linked: if version >= FORMAT_VERSION_WITHOUT_LINKED_INDEX {
             r.u8()? != 0
         } else {
             true
@@ -206,6 +238,17 @@ impl Header {
                 None => w.u8(0),
             }
         }
+        match &self.linked {
+            Some(linked) => {
+                w.u8(1);
+                w.length(linked.len());
+                for (path, inode) in linked {
+                    w.bytes(path);
+                    w.u64(*inode);
+                }
+            }
+            None => w.u8(0),
+        }
         w.into_bytes()
     }
 
@@ -222,7 +265,7 @@ fn decode_saved(data: &[u8]) -> std::result::Result<Saved, DecodeError> {
     let tree_id = r.object_id()?;
     let snapshot_time_ns = r.i64()?;
     let saved = match version {
-        FORMAT_VERSION => {
+        FORMAT_VERSION | FORMAT_VERSION_WITHOUT_LINKED_INDEX => {
             let base = r.str()?.to_owned();
             if !base.is_empty() && !is_base_name(&base) {
                 return Err(DecodeError::new("a bad base name"));
@@ -241,12 +284,34 @@ fn decode_saved(data: &[u8]) -> std::result::Result<Saved, DecodeError> {
                 };
                 changes.insert(path, change);
             }
+            let linked = if version == FORMAT_VERSION_WITHOUT_LINKED_INDEX {
+                None
+            } else {
+                match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let count = r.length()?;
+                        let mut linked = BTreeMap::new();
+                        for _ in 0..count {
+                            let path = r.bytes()?.to_vec();
+                            if !is_valid_path(&path) {
+                                return Err(DecodeError::new("an invalid path"));
+                            }
+                            linked.insert(path, r.u64()?);
+                        }
+                        Some(linked)
+                    }
+                    _ => return Err(DecodeError::new("a bad linked-files marker")),
+                }
+            };
             Saved::Header(Header {
                 commit_id,
                 tree_id,
                 snapshot_time_ns,
                 base,
                 changes,
+                linked,
+                without_linked_index: version == FORMAT_VERSION_WITHOUT_LINKED_INDEX,
             })
         }
         FORMAT_VERSION_WHOLE | FORMAT_VERSION_WITHOUT_CTIME => {
@@ -542,6 +607,8 @@ impl State {
             snapshot_time_ns: self.snapshot_time_ns,
             base: base.clone(),
             changes: BTreeMap::new(),
+            linked: linked_index(self.files.iter()),
+            without_linked_index: false,
         }
         .save(workspace_dir)?;
         remove_other_bases(workspace_dir, &base);
@@ -635,6 +702,8 @@ pub struct StateIndex {
     base_name: String,
     base: Option<Base>,
     changes: BTreeMap<Vec<u8>, Option<FileState>>,
+    linked: Option<BTreeMap<Vec<u8>, u64>>,
+    without_linked_index: bool,
 }
 
 impl StateIndex {
@@ -656,6 +725,8 @@ impl StateIndex {
             base_name: header.base,
             base,
             changes: header.changes,
+            linked: header.linked,
+            without_linked_index: header.without_linked_index,
         }))
     }
 
@@ -716,8 +787,29 @@ impl StateIndex {
         Ok(None)
     }
 
-    /// Every tracked file whose inode is in `inodes`. Reads the whole base.
+    /// Every tracked file whose inode is in `inodes`. If every one is a
+    /// hard-linked file's, the index of those answers; otherwise, such as
+    /// for a file just linked that was recorded alone, it reads the base.
     pub fn with_inodes(&self, inodes: &HashSet<u64>) -> Result<BTreeMap<Vec<u8>, FileState>> {
+        if let Some(linked) = &self.linked {
+            let indexed: HashSet<u64> = linked.values().copied().collect();
+            if inodes.iter().all(|inode| indexed.contains(inode)) {
+                let mut found = BTreeMap::new();
+                for (path, inode) in linked {
+                    if inodes.contains(inode)
+                        && let Some(file) = self.get(path)?
+                        && file.inode == *inode
+                    {
+                        found.insert(path.clone(), file);
+                    }
+                }
+                return Ok(found);
+            }
+        }
+        self.with_inodes_from_base(inodes)
+    }
+
+    fn with_inodes_from_base(&self, inodes: &HashSet<u64>) -> Result<BTreeMap<Vec<u8>, FileState>> {
         let mut found: BTreeMap<Vec<u8>, FileState> = match &self.base {
             Some(base) => base
                 .with_inodes(inodes)?
@@ -737,8 +829,9 @@ impl StateIndex {
     }
 
     /// Saves the state with `changes` applied, and the given commit, tree,
-    /// and time. Rewrites only `state`, until it holds many changes; then
-    /// it writes a new base.
+    /// and time. Rewrites only `state`, until it holds many changes or was
+    /// written without an index of hard-linked files; then it writes a new
+    /// base.
     pub fn save(
         mut self,
         workspace_dir: &Path,
@@ -747,8 +840,21 @@ impl StateIndex {
         snapshot_time_ns: i64,
         changes: BTreeMap<Vec<u8>, Option<FileState>>,
     ) -> Result<()> {
+        if let Some(linked) = &mut self.linked {
+            for (path, change) in &changes {
+                linked.remove(path);
+                if let Some(file) = change
+                    && file.linked
+                {
+                    linked.insert(path.clone(), file.inode);
+                }
+            }
+            if linked.len() > MAX_LINKED {
+                self.linked = None;
+            }
+        }
         self.changes.extend(changes);
-        if self.changes.len() > MAX_CHANGES {
+        if self.changes.len() > MAX_CHANGES || self.without_linked_index {
             let mut state = State::load(workspace_dir)?;
             for (path, change) in std::mem::take(&mut self.changes) {
                 match change {
@@ -767,6 +873,8 @@ impl StateIndex {
             snapshot_time_ns,
             base: self.base_name,
             changes: self.changes,
+            linked: self.linked,
+            without_linked_index: false,
         }
         .save(workspace_dir)
     }
@@ -1085,5 +1193,106 @@ mod tests {
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
         assert!(State::load(dir.path()).is_err());
+    }
+
+    fn linked_file(inode: u64, id: u8) -> FileState {
+        FileState {
+            linked: true,
+            ..file(inode, id)
+        }
+    }
+
+    #[test]
+    fn hard_linked_files_are_found_from_the_index_and_it_follows_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_with(&["a", "b", "c"]);
+        state.files.insert(b"x".to_vec(), linked_file(50, 1));
+        state.files.insert(b"y/x".to_vec(), linked_file(50, 1));
+        state.save(dir.path()).unwrap();
+        let index = StateIndex::open(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            index.linked.as_ref().unwrap().keys().collect::<Vec<_>>(),
+            [&b"x".to_vec(), &b"y/x".to_vec()]
+        );
+        let inodes = HashSet::from([50]);
+        let from_index = index.with_inodes(&inodes).unwrap();
+        assert_eq!(from_index, index.with_inodes_from_base(&inodes).unwrap());
+        assert_eq!(from_index.len(), 2);
+        // An inode not in the index reads the base.
+        let mixed = HashSet::from([50, 1]);
+        assert_eq!(index.with_inodes(&mixed).unwrap().len(), 3);
+
+        // A link made, one removed, and one recorded as no longer linked.
+        let changes = BTreeMap::from([
+            (b"z".to_vec(), Some(linked_file(60, 2))),
+            (b"x".to_vec(), None),
+            (b"y/x".to_vec(), Some(file(50, 1))),
+        ]);
+        let commit = state.commit_id;
+        index
+            .save(dir.path(), commit, state.tree_id, 1, changes)
+            .unwrap();
+        let index = StateIndex::open(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            index.linked.as_ref().unwrap().clone(),
+            BTreeMap::from([(b"z".to_vec(), 60)])
+        );
+        let inodes = HashSet::from([60]);
+        assert_eq!(
+            index.with_inodes(&inodes).unwrap(),
+            index.with_inodes_from_base(&inodes).unwrap()
+        );
+    }
+
+    #[test]
+    fn too_many_hard_linked_files_fall_back_to_reading_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_with(&[]);
+        for n in 0..=MAX_LINKED as u64 {
+            state
+                .files
+                .insert(format!("f{n}").into_bytes(), linked_file(n, 1));
+        }
+        state.save(dir.path()).unwrap();
+        let index = StateIndex::open(dir.path()).unwrap().unwrap();
+        assert!(index.linked.is_none());
+        assert_eq!(index.with_inodes(&HashSet::from([7])).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_state_from_before_the_linked_index_gets_one_at_its_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_with(&["a"]);
+        state.files.insert(b"x".to_vec(), linked_file(50, 1));
+        state.save(dir.path()).unwrap();
+        // The same state as version 4 wrote it: no index at the end.
+        let path = state_path(dir.path());
+        let mut data = fs::read(&path).unwrap();
+        let index_len = {
+            let mut w = Writer::default();
+            w.u8(1);
+            w.length(1);
+            w.bytes(b"x");
+            w.u64(50);
+            w.into_bytes().len()
+        };
+        data.truncate(data.len() - index_len);
+        data[0] = FORMAT_VERSION_WITHOUT_LINKED_INDEX;
+        fs::write(&path, data).unwrap();
+
+        let index = StateIndex::open(dir.path()).unwrap().unwrap();
+        assert!(index.linked.is_none() && index.without_linked_index);
+        assert_eq!(State::load(dir.path()).unwrap().files, state.files);
+        index
+            .save(
+                dir.path(),
+                state.commit_id,
+                state.tree_id,
+                1,
+                BTreeMap::new(),
+            )
+            .unwrap();
+        let index = StateIndex::open(dir.path()).unwrap().unwrap();
+        assert_eq!(index.linked, Some(BTreeMap::from([(b"x".to_vec(), 50)])));
     }
 }

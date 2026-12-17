@@ -606,6 +606,8 @@ reads, and a small file holding the commit, the tree, and the entries
 changed since the base. A watched snapshot reads the entries under the
 changed paths, rewrites only the trees on the way to them, and saves only
 the small file. After 4,096 changed entries, a save writes a new base. The
+small file also lists the tracked files recorded as hard-linked, so an edit
+to one finds its other names without reading the base. The
 base carries a hash of its contents, checked whenever it's read whole, and
 a full scan with a watcher rebuilds the tree from every file, in case
 partial updates ever drift from them. That roughly doubles the full scan,
@@ -734,9 +736,11 @@ descendants, which nothing depends on, since sync uses bookmarks.
   recorded, so a missed edit is never overwritten.
 - The watcher inherits any open files the command that started it didn't
   mark close-on-exec.
-- An edit to a hard-linked file reads the whole table of the working-copy
-  state to find its other names, about 13 ms on 100,000 files. An edit
-  through a link made and removed between two commands, such as
+- Linking a tracked file that was recorded alone reads the whole table of
+  the working-copy state once to find its other names, about 13 ms on
+  100,000 files, and so does every edit to a hard-linked file in a
+  workspace tracking more than 4,096 of them. An edit through a link made
+  and removed between two commands, such as
   `ln a t; echo x >> t; rm t`, waits for the next full scan, since nothing
   left says which file `t` was.
 
