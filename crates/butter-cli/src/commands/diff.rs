@@ -2,7 +2,7 @@ use std::io::Write;
 
 use anyhow::Result;
 use butter_core::Repo;
-use butter_core::diff::{Change, diff_trees};
+use butter_core::diff::{Change, diff_trees, is_binary};
 use butter_core::revision::resolve;
 use butter_core::tree::FileEntry;
 use butter_store::EntryKind;
@@ -21,9 +21,6 @@ pub struct Args {
     #[arg(long)]
     summary: bool,
 }
-
-/// Bytes scanned for a NUL to decide whether a file is binary, as Git does.
-const BINARY_CHECK_LEN: usize = 8000;
 
 pub fn run(global: &ui::Global, args: Args) -> Result<()> {
     let repo = ui::open_repo(global)?;
@@ -119,8 +116,4 @@ fn kind_name(kind: EntryKind) -> &'static str {
         EntryKind::Symlink => "symlink",
         EntryKind::Tree => "directory",
     }
-}
-
-fn is_binary(contents: &[u8]) -> bool {
-    contents[..contents.len().min(BINARY_CHECK_LEN)].contains(&0)
 }

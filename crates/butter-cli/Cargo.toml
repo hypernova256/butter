@@ -17,10 +17,13 @@ butter-core.workspace = true
 butter-store.workspace = true
 clap.workspace = true
 jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 similar.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]

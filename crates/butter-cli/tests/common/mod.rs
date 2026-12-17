@@ -94,6 +94,14 @@ impl TestRepo {
         String::from_utf8(output.stderr).unwrap()
     }
 
+    /// Adds `text` to the global config file.
+    pub fn add_global_config(&self, text: &str) {
+        let path = self.config_home.join("butter/butter.toml");
+        let mut config = fs::read_to_string(&path).unwrap();
+        config.push_str(text);
+        fs::write(path, config).unwrap();
+    }
+
     pub fn write(&self, path: &str, contents: &str) {
         let path = self.root.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();

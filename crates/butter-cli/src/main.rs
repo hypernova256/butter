@@ -18,6 +18,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    Agents(commands::agents::Args),
     Describe(commands::describe::Args),
     Diff(commands::diff::Args),
     Init(commands::init::Args),
@@ -36,6 +37,7 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        Command::Agents(args) => commands::agents::run(&cli.global, args),
         Command::Describe(args) => commands::describe::run(&cli.global, args),
         Command::Diff(args) => commands::diff::run(&cli.global, args),
         Command::Init(args) => commands::init::run(&cli.global, args),

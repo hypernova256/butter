@@ -122,6 +122,51 @@ fn diff_entries(
     Ok(())
 }
 
+/// A changed range of lines. Lines are numbered from 1; a range with no
+/// lines starts after the line before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hunk {
+    pub old_start: usize,
+    pub old_lines: usize,
+    pub new_start: usize,
+    pub new_lines: usize,
+}
+
+/// Bytes checked for a NUL to decide whether a file is binary, as Git does.
+const BINARY_CHECK_LEN: usize = 8000;
+
+pub fn is_binary(contents: &[u8]) -> bool {
+    contents[..contents.len().min(BINARY_CHECK_LEN)].contains(&0)
+}
+
+/// The line ranges that differ between two versions of a file, or `None`
+/// if either is binary.
+pub fn hunks(before: &[u8], after: &[u8]) -> Option<Vec<Hunk>> {
+    if is_binary(before) || is_binary(after) {
+        return None;
+    }
+    let before = String::from_utf8_lossy(before);
+    let after = String::from_utf8_lossy(after);
+    let diff = similar::TextDiff::from_lines(before.as_ref(), after.as_ref());
+    let hunks = diff
+        .grouped_ops(0)
+        .iter()
+        .map(|group| {
+            let old =
+                group.first().unwrap().old_range().start..group.last().unwrap().old_range().end;
+            let new =
+                group.first().unwrap().new_range().start..group.last().unwrap().new_range().end;
+            Hunk {
+                old_start: old.start + usize::from(!old.is_empty()),
+                old_lines: old.len(),
+                new_start: new.start + usize::from(!new.is_empty()),
+                new_lines: new.len(),
+            }
+        })
+        .collect();
+    Some(hunks)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -179,6 +224,31 @@ mod tests {
         let changes = diff_trees(&store, &before, &after).unwrap();
         assert_eq!(summary(&changes), ["M a", "D dir/b", "A dir/d"]);
         assert!(diff_trees(&store, &after, &after).unwrap().is_empty());
+    }
+
+    #[test]
+    fn finds_changed_line_ranges() {
+        let before = b"one\ntwo\nthree\nfour\n";
+        let after = b"one\n2\nthree\nfour\nfive\n";
+        let hunks = super::hunks(before, after).unwrap();
+        assert_eq!(
+            hunks,
+            [
+                Hunk {
+                    old_start: 2,
+                    old_lines: 1,
+                    new_start: 2,
+                    new_lines: 1
+                },
+                Hunk {
+                    old_start: 4,
+                    old_lines: 0,
+                    new_start: 5,
+                    new_lines: 1
+                },
+            ]
+        );
+        assert_eq!(super::hunks(b"a\0b", b"c"), None);
     }
 
     #[test]
