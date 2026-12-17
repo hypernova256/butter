@@ -184,21 +184,22 @@ pub fn add(repo: &Repo, name: &str, url: &str) -> Result<BaseUrl> {
     Ok(base)
 }
 
-/// Removes a remote and its bookmarks.
-pub fn remove(repo: &mut Repo, name: &str) -> Result<()> {
+/// Removes a remote and its bookmarks. Returns the upload bookmarks an
+/// interrupted push left on it, which nothing will delete now.
+pub fn remove(repo: &mut Repo, name: &str) -> Result<Vec<String>> {
     let mut remotes = list(repo)?;
     if remotes.remove(name).is_none() {
         return Err(Error::Sync(format!("there's no remote named {name:?}")));
     }
     save(repo, remotes)?;
-    super::push::forget_remote(repo, name)?;
+    let leftover = super::push::forget_remote(repo, name)?;
     if repo.view().remote_bookmarks.contains_key(name) {
         repo.transact(format!("remove remote {name}"), None, |view| {
             view.remote_bookmarks.remove(name);
             Ok(())
         })?;
     }
-    Ok(())
+    Ok(leftover)
 }
 
 #[cfg(test)]

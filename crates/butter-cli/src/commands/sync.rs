@@ -74,8 +74,18 @@ pub fn remote(global: &ui::Global, args: RemoteArgs) -> Result<()> {
         }
         RemoteCommand::Remove { name } => {
             let mut repo = ui::open_repo(global)?;
-            remote::remove(&mut repo, &name)?;
+            let leftover = remote::remove(&mut repo, &name)?;
             println!("Removed {}", ui::printable(&name));
+            if !leftover.is_empty() {
+                eprintln!(
+                    "warning: an interrupted push left {} temporary bookmarks on it, which hold \
+                     commits you pushed; delete them on the host:",
+                    leftover.len()
+                );
+                for upload in &leftover {
+                    eprintln!("  {}", ui::printable(upload));
+                }
+            }
         }
     }
     Ok(())
@@ -120,15 +130,8 @@ pub fn push(global: &ui::Global, args: PushArgs) -> Result<()> {
     let mut repo = ui::open_repo(global)?;
     let https = https_for(&repo, &args.remote)?;
     let client = connect(&repo, &args.remote, &https, true)?;
-    let attempt = match push::push(&mut repo, &args.remote, &client, &args.bookmarks) {
-        // A session that expired before the push started.
-        Err(butter_core::Error::Host { status: 401, .. }) => {
-            let client = connect(&repo, &args.remote, &https, true)?;
-            push::push(&mut repo, &args.remote, &client, &args.bookmarks)
-        }
-        other => other,
-    };
-    let pushed = match attempt {
+    // The client signs in again by itself if the session expires.
+    let pushed = match push::push(&mut repo, &args.remote, &client, &args.bookmarks) {
         Err(butter_core::Error::Host { code, .. }) if code == "stale_bookmark" => bail!(
             "a bookmark on {} moved since you last fetched; run `butter fetch {}`, then push again",
             args.remote,
@@ -185,9 +188,12 @@ pub(crate) fn connect<'a>(
         let key = key_file(repo, config.key.as_deref())?;
         let public = std::fs::read_to_string(public_key_path(&key))
             .with_context(|| format!("reading your SSH key {}", public_key_path(&key).display()))?;
-        client.sign_in(&public, &|statement| {
-            sign(&key, statement).map_err(|err| butter_core::Error::Sync(err.to_string()))
-        })?;
+        client.keep_signed_in(
+            &public,
+            Box::new(move |statement| {
+                sign(&key, statement).map_err(|err| butter_core::Error::Sync(err.to_string()))
+            }),
+        )?;
     }
     Ok(client)
 }

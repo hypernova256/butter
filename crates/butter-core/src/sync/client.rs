@@ -1,5 +1,6 @@
 //! The protocol's endpoints, as `docs/protocol.md` describes them.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Read;
 
@@ -21,14 +22,23 @@ const MAX_JSON_BYTES: u64 = 64 << 20;
 /// The most bookmarks accepted from a host.
 pub const MAX_BOOKMARKS: usize = 100_000;
 
+/// Makes an SSH signature over a sign-in statement.
+pub type SignIn<'a> = Box<dyn Fn(&str) -> Result<String> + 'a>;
+
 /// Talks to one repository on a host.
 pub struct Client<'a> {
     transport: &'a dyn Transport,
     pub base: BaseUrl,
-    token: Option<String>,
+    token: RefCell<Option<String>>,
     /// The user the host signed us in as.
-    user: Option<String>,
+    user: RefCell<Option<String>>,
+    /// The key and signer to sign in again with when a session expires.
+    renew: Option<(String, SignIn<'a>)>,
 }
+
+/// Makes a request body. Called again to resend a request after signing in
+/// again, so a streamed body is opened anew.
+pub type MakeBody<'b> = &'b dyn Fn() -> Result<Body>;
 
 /// A host's limits for pushes, from `info`.
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -122,16 +132,39 @@ impl<'a> Client<'a> {
         Client {
             transport,
             base,
-            token: None,
-            user: None,
+            token: RefCell::new(None),
+            user: RefCell::new(None),
+            renew: None,
         }
     }
 
     pub fn is_signed_in(&self) -> bool {
-        self.token.is_some()
+        self.token.borrow().is_some()
     }
 
+    /// Sends a request. If the session expired, signs in again, once, and
+    /// resends it, so long operations such as a split push can finish.
     fn send(
+        &self,
+        method: &'static str,
+        path: &str,
+        content_type: &str,
+        body: MakeBody,
+    ) -> Result<Response> {
+        let signed_in = self.is_signed_in();
+        match self.send_once(method, path, content_type, body()?) {
+            Err(Error::Host { status: 401, .. })
+                if signed_in && self.renew.is_some() && !path.starts_with("/butter/v1/auth/") =>
+            {
+                let (key, sign) = self.renew.as_ref().expect("checked above");
+                self.sign_in_with(key, sign)?;
+                self.send_once(method, path, content_type, body()?)
+            }
+            other => other,
+        }
+    }
+
+    fn send_once(
         &self,
         method: &'static str,
         path: &str,
@@ -145,7 +178,7 @@ impl<'a> Client<'a> {
         if !matches!(body, Body::Empty) {
             headers.push(("Content-Type", content_type.to_owned()));
         }
-        if let Some(token) = &self.token {
+        if let Some(token) = self.token.borrow().as_ref() {
             headers.push(("Authorization", format!("Butter-Session {token}")));
         }
         let response = self
@@ -180,11 +213,14 @@ impl<'a> Client<'a> {
         path: &str,
         body: Option<Value>,
     ) -> Result<T> {
-        let body = match body {
-            Some(value) => Body::Bytes(value.to_string().into_bytes()),
-            None => Body::Empty,
+        let bytes = body.map(|value| value.to_string().into_bytes());
+        let make = || {
+            Ok(match &bytes {
+                Some(bytes) => Body::Bytes(bytes.clone()),
+                None => Body::Empty,
+            })
         };
-        let response = self.send(method, path, "application/json", body)?;
+        let response = self.send(method, path, "application/json", &make)?;
         if response.content_type != "application/json" {
             return Err(Error::Sync(format!(
                 "the host answered {path} with {:?}, not JSON",
@@ -217,6 +253,18 @@ impl<'a> Client<'a> {
     /// Signs in with `key`, an OpenSSH public key line. `sign` makes an SSH
     /// signature over a statement in the `butter-host-auth` namespace.
     pub fn sign_in(&mut self, key: &str, sign: &dyn Fn(&str) -> Result<String>) -> Result<()> {
+        self.sign_in_with(key, sign)
+    }
+
+    /// Signs in like [`Client::sign_in`], and keeps `sign` to sign in again
+    /// whenever the session expires.
+    pub fn keep_signed_in(&mut self, key: &str, sign: SignIn<'a>) -> Result<()> {
+        self.sign_in_with(key, &sign)?;
+        self.renew = Some((key.to_owned(), sign));
+        Ok(())
+    }
+
+    fn sign_in_with(&self, key: &str, sign: &dyn Fn(&str) -> Result<String>) -> Result<()> {
         let public = PublicKey::from_openssh(key.trim()).map_err(|err| {
             Error::Sync(format!("the sign-in key isn't an SSH public key: {err}"))
         })?;
@@ -229,7 +277,7 @@ impl<'a> Client<'a> {
                 .trim()
                 .to_owned()
         };
-        self.token = None;
+        self.token.replace(None);
         let challenge: Challenge = self.json(
             "POST",
             "/butter/v1/auth/challenge",
@@ -267,21 +315,28 @@ impl<'a> Client<'a> {
                 "the host sent a malformed session token".to_owned(),
             ));
         }
-        self.token = Some(session.token);
-        self.user = Some(session.user);
+        // Signing in again must not quietly become someone else.
+        let previous = self.user.borrow().clone();
+        if previous.is_some_and(|previous| previous != session.user) {
+            return Err(Error::Sync(
+                "the host signed us in again as a different user".to_owned(),
+            ));
+        }
+        self.token.replace(Some(session.token));
+        self.user.replace(Some(session.user));
         Ok(())
     }
 
     /// The user the host signed us in as, if signed in.
-    pub fn user(&self) -> Option<&str> {
-        self.user.as_deref()
+    pub fn user(&self) -> Option<String> {
+        self.user.borrow().clone()
     }
 
     /// The segments of `change`'s timeline on the host, in the order it
     /// accepted them, or none if it has no timeline for the change.
     pub fn timeline(&self, change: &butter_store::ChangeId) -> Result<Vec<Segment>> {
         let path = format!("/butter/v1/timelines/{}", change.to_letters());
-        let response = match self.send("GET", &path, "", Body::Empty) {
+        let response = match self.send("GET", &path, "", &|| Ok(Body::Empty)) {
             Ok(response) => response,
             Err(Error::Host { status: 404, .. }) => return Ok(Vec::new()),
             Err(err) => return Err(err),
@@ -303,7 +358,7 @@ impl<'a> Client<'a> {
         &self,
         change: &butter_store::ChangeId,
     ) -> Result<Vec<butter_store::Event>> {
-        let Some(me) = self.user.clone() else {
+        let Some(me) = self.user() else {
             return Ok(Vec::new());
         };
         Ok(self
@@ -350,12 +405,10 @@ impl<'a> Client<'a> {
             "haves": haves.iter().map(ObjectId::to_hex).collect::<Vec<_>>(),
             "reviews_for": reviews_for,
         });
-        let response = self.send(
-            "POST",
-            "/butter/v1/fetch",
-            "application/json",
-            Body::Bytes(body.to_string().into_bytes()),
-        )?;
+        let body = body.to_string().into_bytes();
+        let response = self.send("POST", "/butter/v1/fetch", "application/json", &|| {
+            Ok(Body::Bytes(body.clone()))
+        })?;
         if response.content_type != "application/x-butter-pack" {
             return Err(Error::Sync(format!(
                 "the host answered a fetch with {:?}, not a pack",
@@ -365,22 +418,25 @@ impl<'a> Client<'a> {
         Ok(response.body)
     }
 
-    /// Pushes bookmark updates with `pack`. `header` is the push header's
-    /// JSON. Returns the host's bookmarks after the push.
+    /// Pushes bookmark updates with the pack `open` reads. `header` is the
+    /// push header's JSON. Returns the host's bookmarks after the push.
     pub fn push(
         &self,
         header: &Value,
-        pack: Box<dyn Read + Send>,
+        open: &dyn Fn() -> Result<Box<dyn Read + Send>>,
     ) -> Result<BTreeMap<String, ObjectId>> {
         let header = header.to_string().into_bytes();
-        let mut body = (header.len() as u32).to_be_bytes().to_vec();
-        body.extend(header);
-        let body = std::io::Cursor::new(body).chain(pack);
+        let mut start = (header.len() as u32).to_be_bytes().to_vec();
+        start.extend(header);
+        let make = || {
+            let body = std::io::Cursor::new(start.clone()).chain(open()?);
+            Ok(Body::Reader(Box::new(body)))
+        };
         let response = self.send(
             "POST",
             "/butter/v1/push",
             "application/x-butter-push",
-            Body::Reader(Box::new(body)),
+            &make,
         )?;
         if response.content_type != "application/json" {
             return Err(Error::Sync(

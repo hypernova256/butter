@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Seek};
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 use butter_store::durable::{random_name, write_atomic};
 use butter_store::object::{EntryKind, ObjectKind, StoredObject};
@@ -13,19 +13,33 @@ use butter_store::{ChangeId, Commit, Event, EventKind, ObjectId, Tree};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::client::Client;
+use super::client::{Client, Limits};
 use super::fetch::remote_bookmarks;
 use super::redact::{event_key, is_mark};
 use crate::error::{Error, Result, io_error};
 use crate::repo::Repo;
 use crate::{redaction, review, timeline};
 
+/// What the temporary bookmarks of a split push are named under. Fetches
+/// and pushes never record them as the remote's bookmarks, and local
+/// bookmarks can't use it.
+pub const UPLOAD_PREFIX: &str = "butter-upload/";
+
+/// The most bookmark updates the protocol allows in one push.
+const MAX_UPDATES: usize = 1000;
+
+/// The most timeline segments the protocol allows in one pack.
+const MAX_SEGMENTS: usize = 10_000;
+
+/// A bookmark update: its name, where the remote has it, and where it goes.
+type Update = (String, Option<ObjectId>, Option<ObjectId>);
+
 /// What a push did.
 #[derive(Debug, Default)]
 pub struct Pushed {
     /// Each bookmark sent: its name, where the remote had it, and where it
     /// points now.
-    pub updates: Vec<(String, Option<ObjectId>, Option<ObjectId>)>,
+    pub updates: Vec<Update>,
     pub objects: usize,
     pub reviews: usize,
     pub segments: usize,
@@ -36,7 +50,9 @@ pub struct Pushed {
     pub redacted_after_upload: Vec<(ChangeId, u64)>,
 }
 
-/// How much of each change's timeline has been uploaded to a remote.
+/// How much of each change's timeline has been uploaded to a remote, and
+/// what an unfinished push left. Read and written only under the remote's
+/// lock.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SyncState {
@@ -49,34 +65,30 @@ struct SyncState {
     attempted: BTreeMap<String, u64>,
     /// Events redacted on the host with `butter redact --remote`, by change.
     host_redacted: BTreeMap<String, Vec<u64>>,
-    /// Temporary upload bookmarks a split push made on the host and hasn't
-    /// deleted yet, with the commits they point at.
+    /// Upload bookmarks a split push made on the host and hasn't deleted,
+    /// with the commits they point at.
     uploads: BTreeMap<String, String>,
+    /// Pushed commits whose reviews and timeline segments haven't all
+    /// reached the host. The next push sends them.
+    pending: Vec<String>,
 }
 
-/// What the temporary bookmarks of a split push are named under. Fetches
-/// and pushes never record them as the remote's bookmarks.
-pub const UPLOAD_PREFIX: &str = "butter-upload/";
-
-/// Records that local event `event` of `change` was redacted on `remote`,
-/// at `url`, so pushes stop warning about it.
-pub fn record_host_redaction(
-    repo: &Repo,
-    remote: &str,
-    url: &str,
-    change: &ChangeId,
-    event: u64,
-) -> Result<()> {
-    let mut state = load_state(repo, remote, url)?;
-    let redacted = state.host_redacted.entry(change.to_letters()).or_default();
-    if !redacted.contains(&event) {
-        redacted.push(event);
-    }
-    save_state(repo, remote, &state)
+/// Holds a remote's state lock while alive.
+struct StateLock {
+    _file: File,
 }
 
 fn state_path(repo: &Repo, remote: &str) -> PathBuf {
     repo.repo_dir().join("sync").join(format!("{remote}.json"))
+}
+
+/// Locks `remote`'s upload state, waiting for a push in another workspace
+/// to finish.
+fn lock_state(repo: &Repo, remote: &str) -> Result<StateLock> {
+    let dir = repo.repo_dir().join("sync");
+    crate::repo::create_private_dir_all(&dir)?;
+    let file = crate::repo::lock_file(&dir.join(format!("{remote}.lock")), &mut || {})?;
+    Ok(StateLock { _file: file })
 }
 
 fn load_state(repo: &Repo, remote: &str, url: &str) -> Result<SyncState> {
@@ -97,25 +109,84 @@ fn load_state(repo: &Repo, remote: &str, url: &str) -> Result<SyncState> {
     }
 }
 
-/// Forgets what was uploaded to `remote`, such as when it's removed.
-pub fn forget_remote(repo: &Repo, remote: &str) -> Result<()> {
+fn save_state(repo: &Repo, remote: &str, state: &SyncState) -> Result<()> {
     let path = state_path(repo, remote);
+    let dir = path.parent().expect("has a parent");
+    crate::repo::create_private_dir_all(dir)?;
+    let bytes = serde_json::to_vec(state).map_err(|err| Error::Sync(err.to_string()))?;
+    write_atomic(&path, &bytes).map_err(io_error(format!("writing {}", path.display())))
+}
+
+/// Changes `remote`'s saved state with `change`.
+fn update_state(
+    repo: &Repo,
+    remote: &str,
+    url: &str,
+    change: impl FnOnce(&mut SyncState),
+) -> Result<()> {
+    let mut state = load_state(repo, remote, url)?;
+    change(&mut state);
+    save_state(repo, remote, &state)
+}
+
+/// Records that local event `event` of `change` was redacted on `remote`,
+/// at `url`, so pushes stop warning about it.
+pub fn record_host_redaction(
+    repo: &Repo,
+    remote: &str,
+    url: &str,
+    change: &ChangeId,
+    event: u64,
+) -> Result<()> {
+    let _lock = lock_state(repo, remote)?;
+    update_state(repo, remote, url, |state| {
+        let redacted = state.host_redacted.entry(change.to_letters()).or_default();
+        if !redacted.contains(&event) {
+            redacted.push(event);
+        }
+    })
+}
+
+/// Forgets what was uploaded to `remote`, such as when it's removed.
+/// Returns the upload bookmarks an interrupted push left on it, which
+/// nothing will delete now.
+pub fn forget_remote(repo: &Repo, remote: &str) -> Result<Vec<String>> {
+    let _lock = lock_state(repo, remote)?;
+    let path = state_path(repo, remote);
+    let leftover = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<SyncState>(&bytes)
+            .map(|state| state.uploads.into_keys().collect())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
     match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(leftover),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(leftover),
         Err(err) => Err(io_error(format!("removing {}", path.display()))(err)),
     }
 }
 
 /// Removes `change` from every remote's upload state, once its local
 /// timeline is gone, so a new timeline for it starts from its first event.
-fn forget_change_everywhere(repo: &Repo, letters: &str) -> Result<()> {
+/// `held` is the remote whose lock the caller holds.
+fn forget_change_everywhere(repo: &Repo, letters: &str, held: &str) -> Result<()> {
     let dir = repo.repo_dir().join("sync");
     let Ok(entries) = fs::read_dir(&dir) else {
         return Ok(());
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Some(remote) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let _lock = if remote == held {
+            None
+        } else {
+            Some(lock_state(repo, remote)?)
+        };
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
@@ -133,20 +204,25 @@ fn forget_change_everywhere(repo: &Repo, letters: &str) -> Result<()> {
     Ok(())
 }
 
-fn save_state(repo: &Repo, remote: &str, state: &SyncState) -> Result<()> {
-    let path = state_path(repo, remote);
-    let dir = path.parent().expect("has a parent");
-    crate::repo::create_private_dir_all(dir)?;
-    let bytes = serde_json::to_vec(state).map_err(|err| Error::Sync(err.to_string()))?;
-    write_atomic(&path, &bytes).map_err(io_error(format!("writing {}", path.display())))
-}
-
 /// Pushes the bookmarks named `names` to `remote`. A name with no local
 /// bookmark deletes the remote's.
+///
+/// A push too large for the host goes in parts. Earlier parts are held by
+/// temporary upload bookmarks, so the real bookmarks move once, to the
+/// whole history; reviews and timelines that don't fit that push follow in
+/// pushes that leave the bookmarks where they are.
 pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) -> Result<Pushed> {
+    if names.len() > MAX_UPDATES {
+        return Err(Error::Sync(format!(
+            "a push can move at most {MAX_UPDATES} bookmarks"
+        )));
+    }
     let remote_marks = remote_bookmarks(repo, remote);
-    let mut updates = Vec::new();
+    let mut updates: Vec<Update> = Vec::new();
     for name in names {
+        if name.starts_with(UPLOAD_PREFIX) {
+            return Err(Error::ReservedBookmarkName(name.clone()));
+        }
         let new = repo.view().bookmarks.get(name).copied();
         let old = remote_marks.get(name).copied();
         if new.is_none() && old.is_none() {
@@ -158,157 +234,141 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
         return Err(Error::Sync("name at least one bookmark to push".to_owned()));
     }
     let limits = client.info()?;
+    let url = client.base.url.clone();
+    let _lock = lock_state(repo, remote)?;
+    remove_stale_packs(repo);
 
-    // Commits and objects the remote has published, as last fetched.
-    let known_commits = ancestors(repo, remote_marks.values())?;
+    // Commits and objects the remote has published, as last fetched, and
+    // what an interrupted split push already uploaded.
+    let new_targets: Vec<ObjectId> = updates.iter().filter_map(|(_, _, new)| *new).collect();
+    let mut known_commits = ancestors(repo, remote_marks.values())?;
+    let mut uploads = resume_uploads(repo, remote, &url, client, &new_targets, &known_commits)?;
+    known_commits.extend(ancestors(repo, uploads.iter().map(|(_, id)| id))?);
     let mut known_objects = HashSet::new();
-    for target in remote_marks.values() {
+    for target in remote_marks
+        .values()
+        .chain(uploads.iter().map(|(_, id)| id))
+    {
         if repo.store().contains(target) {
             let tree = repo.read_commit(target)?.tree;
             collect_tree(repo, &tree, &mut known_objects)?;
         }
     }
-
-    let new_targets: Vec<ObjectId> = updates.iter().filter_map(|(_, _, new)| *new).collect();
     let commits = commits_to_send(repo, &new_targets, &known_commits)?;
-    let url = client.base.url.clone();
-    remove_stale_packs(repo);
-    delete_leftover_uploads(repo, remote, &url, client);
-
-    // A push that won't fit the host's limit goes in parts. Earlier parts
-    // are held by temporary upload bookmarks, so the real bookmarks move
-    // once, to the whole history.
     let parts = plan_parts(repo, &commits, &known_objects)?;
-    let budget = limits.max_push_bytes / 10 * 9;
-    let total: u64 = parts.iter().map(|part| part.size).sum();
-    let mut groups = if total > budget {
-        split(&parts, budget, limits.max_push_bytes)?
-    } else {
-        vec![(0..parts.len()).collect()]
-    };
-    let last = groups.pop().unwrap_or_default();
-    let mut uploads: Vec<(String, Option<ObjectId>, Option<ObjectId>)> = Vec::new();
-    if !groups.is_empty() {
-        let upload = random_name();
-        for (number, group) in groups.iter().enumerate() {
-            let part_updates: Vec<(String, Option<ObjectId>, Option<ObjectId>)> =
-                tips(&parts, group)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(tip, id)| {
-                        (
-                            format!("{UPLOAD_PREFIX}{upload}/{number}-{tip}"),
-                            None,
-                            Some(id),
-                        )
-                    })
-                    .collect();
-            // Remembered before sending, so an interrupted push's leftovers
-            // are deleted next time.
-            let mut state = load_state(repo, remote, &url)?;
-            for (name, _, new) in &part_updates {
-                state.uploads.insert(
-                    name.clone(),
-                    new.expect("uploads point at commits").to_hex(),
-                );
-            }
-            save_state(repo, remote, &state)?;
-            let selected: Vec<&Part> = group.iter().map(|index| &parts[*index]).collect();
-            send_objects(
-                repo,
-                client,
-                &part_updates,
-                &selected,
-                limits.max_push_bytes,
-            )?;
-            uploads.extend(part_updates);
+
+    // Reviews and timelines for every pushed commit, every bookmark target
+    // even if already pushed, so a push can deliver just those, and ones
+    // an earlier push couldn't deliver.
+    let state = load_state(repo, remote, &url)?;
+    let mut with_extras: Vec<(ObjectId, Commit)> = commits.clone();
+    let mut listed: HashSet<ObjectId> = commits.iter().map(|(id, _)| *id).collect();
+    let mut also: Vec<ObjectId> = new_targets.clone();
+    // Left over from an earlier push, if still published; these need a
+    // bookmark to push with.
+    if !new_targets.is_empty() {
+        also.extend(
+            state
+                .pending
+                .iter()
+                .filter_map(|hex| ObjectId::from_hex(hex))
+                .filter(|id| known_commits.contains(id)),
+        );
+    }
+    for id in also {
+        if listed.insert(id) {
+            with_extras.push((id, repo.read_commit(&id)?));
         }
     }
-    let final_parts: Vec<&Part> = last.iter().map(|index| &parts[*index]).collect();
+    let extras = plan_extras(repo, &state, &with_extras)?;
+    let plan = plan_packs(&parts, &extras.items, &limits)?;
 
-    let pack_path = repo.repo_dir().join(format!("push-{}.pack", random_name()));
-    let written = write_pack(
-        repo,
-        remote,
-        &url,
-        &pack_path,
-        &final_parts,
-        &commits,
-        &new_targets,
-    );
-    let (summary, mut state) = match written {
-        Ok(result) => result,
+    let mut pushed = Pushed {
+        redacted_after_upload: extras.redacted_after_upload.clone(),
+        ..Pushed::default()
+    };
+    let parts_of = |group: &[usize]| group.iter().map(|index| &parts[*index]).collect::<Vec<_>>();
+    let extras_of = |group: &[usize]| {
+        group
+            .iter()
+            .map(|index| &extras.items[*index])
+            .collect::<Vec<_>>()
+    };
+
+    let sent = (|| -> Result<BTreeMap<String, ObjectId>> {
+        let run = random_name();
+        for (number, group) in plan.uploads.iter().enumerate() {
+            let held: Vec<(String, ObjectId)> = tips(&parts, group)
+                .into_iter()
+                .enumerate()
+                .map(|(tip, id)| (format!("{UPLOAD_PREFIX}{run}/{number}-{tip}"), id))
+                .collect();
+            // Remembered before sending, so an interrupted push can resume
+            // from them or delete them.
+            update_state(repo, remote, &url, |state| {
+                for (name, id) in &held {
+                    state.uploads.insert(name.clone(), id.to_hex());
+                }
+            })?;
+            let part_updates: Vec<Update> = held
+                .iter()
+                .map(|(name, id)| (name.clone(), None, Some(*id)))
+                .collect();
+            let (objects, ..) = send_pack(
+                repo,
+                remote,
+                client,
+                &limits,
+                &part_updates,
+                &parts_of(group),
+                &[],
+            )?;
+            // Only uploads the host confirmed are deleted on failure: a
+            // delete naming one it never made would be refused whole.
+            uploads.extend(held);
+            pushed.objects += objects;
+        }
+        let (objects, reviews, segments, answered) = send_pack(
+            repo,
+            remote,
+            client,
+            &limits,
+            &updates,
+            &parts_of(&plan.last),
+            &extras_of(&plan.with_last),
+        )?;
+        pushed.objects += objects;
+        pushed.reviews += reviews;
+        pushed.segments += segments;
+        Ok(answered)
+    })();
+    let answered = match sent {
+        Ok(answered) => answered,
         Err(err) => {
-            let _ = fs::remove_file(&pack_path);
+            // A host that refused the push won't take it on a retry as it
+            // is, so its uploads go now rather than staying published. A
+            // push cut off by the network keeps them, and the next one
+            // resumes from them.
+            if matches!(
+                err,
+                Error::Host {
+                    status: 400..500,
+                    ..
+                }
+            ) {
+                delete_uploads(repo, remote, &url, client, &uploads);
+            }
             return Err(err);
         }
     };
-    let result = (|| {
-        let size = fs::metadata(&pack_path)
-            .map_err(io_error("reading the push pack"))?
-            .len();
-        if size > limits.max_push_bytes {
-            return Err(Error::Sync(format!(
-                "the last part of this push, with its reviews and timelines, is {size} bytes, \
-                 more than the host accepts ({})",
-                limits.max_push_bytes
-            )));
-        }
-        // Before sending: if the answer is lost, the next push knows these
-        // events may already be on the host.
-        let mut attempted = load_state(repo, remote, &url)?;
-        for (letters, total) in &state.uploaded {
-            attempted.attempted.insert(letters.clone(), *total);
-        }
-        save_state(repo, remote, &attempted)?;
-        let mut file = File::open(&pack_path).map_err(io_error("reading the push pack"))?;
-        file.rewind().map_err(io_error("reading the push pack"))?;
-        client.push(&header(&updates), Box::new(file))
-    })();
-    let _ = fs::remove_file(&pack_path);
-    let mut answered = result?;
-    // The host must show every pushed bookmark where it was sent. Only
-    // bookmarks on stored commits are recorded, so a host can't leave the
-    // repository pointing at something it can't read.
-    for (name, _, new) in &updates {
-        if answered.get(name) != new.as_ref() {
-            return Err(Error::Sync(format!(
-                "the host's answer doesn't show {name} where it was pushed; fetch to see what it has"
-            )));
-        }
-    }
-    // The upload bookmarks are deleted in a push of their own: deleting
-    // them with the real update could leave the host checking objects
-    // they no longer publish.
-    if !uploads.is_empty() {
-        let deletes: Vec<_> = uploads
-            .iter()
-            .map(|(name, _, tip)| (name.clone(), *tip, None))
-            .collect();
-        if let Ok(after_delete) = push_without_objects(client, &deletes) {
-            // The latest list, if it still shows what was pushed.
-            let consistent = updates
-                .iter()
-                .all(|(name, _, new)| after_delete.get(name) == new.as_ref());
-            if consistent {
-                answered = after_delete;
-            }
-            let mut latest = load_state(repo, remote, &url)?;
-            for (name, _, _) in &deletes {
-                latest.uploads.remove(name);
-            }
-            save_state(repo, remote, &latest)?;
-        }
-    }
+
+    // Only bookmarks on stored commits are recorded, so a host can't leave
+    // the repository pointing at something it can't read.
     let after: BTreeMap<String, ObjectId> = answered
         .into_iter()
         .filter(|(name, _)| !name.starts_with(UPLOAD_PREFIX))
         .filter(|(_, target)| matches!(repo.store().kind(target), Ok(ObjectKind::Commit)))
         .collect();
-    state.attempted.clear();
-    // Uploads still undeleted stay recorded for the next push.
-    state.uploads = load_state(repo, remote, &url)?.uploads;
-
     repo.transact(format!("push to {remote}"), None, |view| {
         if after.is_empty() {
             view.remote_bookmarks.remove(remote);
@@ -318,29 +378,56 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
         }
         Ok(())
     })?;
-    save_state(repo, remote, &state)?;
+    // The real bookmarks hold everything now. Deleted in a push of their
+    // own: deleting them with the real update could leave the host
+    // checking objects they no longer publish.
+    delete_uploads(repo, remote, &url, client, &uploads);
+
+    if !plan.later.is_empty() {
+        let hexes: Vec<String> = with_extras.iter().map(|(id, _)| id.to_hex()).collect();
+        update_state(repo, remote, &url, |state| state.pending = hexes)?;
+        let unmoved: Vec<Update> = updates
+            .iter()
+            .filter_map(|(name, _, new)| new.map(|new| (name.clone(), Some(new), Some(new))))
+            .collect();
+        for group in &plan.later {
+            let (_, reviews, segments, _) = send_pack(
+                repo,
+                remote,
+                client,
+                &limits,
+                &unmoved,
+                &[],
+                &extras_of(group),
+            )
+            .map_err(|err| {
+                Error::Sync(format!(
+                    "the bookmarks moved, but sending their reviews and timelines failed, \
+                     and the next push sends them: {err}"
+                ))
+            })?;
+            pushed.reviews += reviews;
+            pushed.segments += segments;
+        }
+    }
+    update_state(repo, remote, &url, |state| state.pending.clear())?;
+
     // A change with an event that still needs redacting on the host keeps
     // its timeline, which `butter redact --remote` needs to find the event.
-    let keep: Vec<ChangeId> = summary
+    let keep: Vec<ChangeId> = extras
         .redacted_after_upload
         .iter()
         .map(|(change, _)| *change)
         .collect();
-    let droppable: Vec<ChangeId> = summary
+    let droppable: Vec<ChangeId> = extras
         .changes
         .iter()
         .filter(|change| !keep.contains(change))
         .copied()
         .collect();
-    let dropped = drop_reviewed_timelines(repo, remote, client, &droppable)?;
-    Ok(Pushed {
-        updates,
-        objects: summary.objects,
-        reviews: summary.reviews,
-        segments: summary.segments,
-        dropped_timelines: dropped,
-        redacted_after_upload: summary.redacted_after_upload,
-    })
+    pushed.dropped_timelines = drop_reviewed_timelines(repo, remote, client, &droppable)?;
+    pushed.updates = updates;
+    Ok(pushed)
 }
 
 /// Whether `on_host` holds every event of `local`, in order, by what a host
@@ -360,7 +447,7 @@ fn host_has_all(local: &[Event], on_host: &[Event]) -> bool {
 }
 
 /// A push header for `updates`.
-fn header(updates: &[(String, Option<ObjectId>, Option<ObjectId>)]) -> serde_json::Value {
+fn header(updates: &[Update]) -> serde_json::Value {
     json!({
         "bookmarks": updates.iter().map(|(name, old, new)| json!({
             "name": name,
@@ -370,87 +457,173 @@ fn header(updates: &[(String, Option<ObjectId>, Option<ObjectId>)]) -> serde_jso
     })
 }
 
-/// Pushes `updates` with an empty pack, such as to delete bookmarks.
-fn push_without_objects(
-    client: &Client,
-    updates: &[(String, Option<ObjectId>, Option<ObjectId>)],
-) -> Result<BTreeMap<String, ObjectId>> {
-    let pack = PackWriter::new(Vec::new())
-        .and_then(PackWriter::finish)
-        .map_err(|err| Error::Sync(format!("writing the push pack: {err}")))?;
-    client.push(&header(updates), Box::new(io::Cursor::new(pack)))
-}
-
-/// Deletes upload bookmarks an interrupted split push left on the host.
-/// Best effort: a failure leaves them for next time.
-fn delete_leftover_uploads(repo: &Repo, remote: &str, url: &str, client: &Client) {
-    let Ok(mut state) = load_state(repo, remote, url) else {
-        return;
-    };
-    if state.uploads.is_empty() {
-        return;
-    }
-    let Ok(on_host) = client.bookmarks() else {
-        return;
-    };
-    let deletes: Vec<_> = state
-        .uploads
-        .keys()
-        .filter_map(|name| {
-            on_host
-                .get(name)
-                .map(|target| (name.clone(), Some(*target), None))
-        })
-        .collect();
-    if !deletes.is_empty() && push_without_objects(client, &deletes).is_err() {
-        return;
-    }
-    state.uploads.clear();
-    let _ = save_state(repo, remote, &state);
-}
-
-/// Sends one part of a split push: `parts`' objects, held by `updates`.
-fn send_objects(
+/// The upload bookmarks an interrupted split push left that this push can
+/// build on: ones the host still shows at the recorded commit, which is
+/// one this push would send. The rest are deleted from the host, or
+/// forgotten if it no longer shows them there.
+fn resume_uploads(
     repo: &Repo,
+    remote: &str,
+    url: &str,
     client: &Client,
-    updates: &[(String, Option<ObjectId>, Option<ObjectId>)],
+    targets: &[ObjectId],
+    known: &HashSet<ObjectId>,
+) -> Result<Vec<(String, ObjectId)>> {
+    let state = load_state(repo, remote, url)?;
+    if state.uploads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let on_host = client.bookmarks()?;
+    let wanted: HashSet<ObjectId> = commits_to_send(repo, targets, known)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let mut reuse = Vec::new();
+    let mut stale = Vec::new();
+    let mut gone = Vec::new();
+    for (name, hex) in &state.uploads {
+        let recorded = ObjectId::from_hex(hex);
+        let shown = on_host.get(name).copied();
+        match recorded {
+            Some(id) if name.starts_with(UPLOAD_PREFIX) && shown == Some(id) => {
+                if wanted.contains(&id) {
+                    reuse.push((name.clone(), id));
+                } else {
+                    stale.push((name.clone(), id));
+                }
+            }
+            // Deleted already, moved by someone else, or not ours: never
+            // touched.
+            _ => gone.push(name.clone()),
+        }
+    }
+    update_state(repo, remote, url, |state| {
+        for name in &gone {
+            state.uploads.remove(name);
+        }
+    })?;
+    delete_uploads(repo, remote, url, client, &stale);
+    Ok(reuse)
+}
+
+/// Deletes upload bookmarks from the host, each only if it still points at
+/// the commit it was made for, and forgets the ones deleted. Best effort:
+/// any left are deleted by a later push.
+fn delete_uploads(
+    repo: &Repo,
+    remote: &str,
+    url: &str,
+    client: &Client,
+    uploads: &[(String, ObjectId)],
+) {
+    for chunk in uploads.chunks(MAX_UPDATES) {
+        let deletes: Vec<Update> = chunk
+            .iter()
+            .map(|(name, id)| (name.clone(), Some(*id), None))
+            .collect();
+        let empty = || -> Result<Box<dyn Read + Send>> {
+            let pack = PackWriter::new(Vec::new())
+                .and_then(PackWriter::finish)
+                .map_err(|err| Error::Sync(format!("writing the push pack: {err}")))?;
+            Ok(Box::new(io::Cursor::new(pack)))
+        };
+        if client.push(&header(&deletes), &empty).is_ok() {
+            let _ = update_state(repo, remote, url, |state| {
+                for (name, _) in chunk {
+                    state.uploads.remove(name);
+                }
+            });
+        }
+    }
+}
+
+/// Writes and sends one push: `updates`, with the objects of `parts` and
+/// the reviews and segments in `extras`. Segments are recorded as possibly
+/// sent before, and as uploaded once the host shows every update where it
+/// was sent. Returns the counts of objects, reviews, and segments sent, and
+/// the host's bookmarks.
+fn send_pack(
+    repo: &Repo,
+    remote: &str,
+    client: &Client,
+    limits: &Limits,
+    updates: &[Update],
     parts: &[&Part],
-    limit: u64,
-) -> Result<()> {
+    extras: &[&Extra],
+) -> Result<(usize, usize, usize, BTreeMap<String, ObjectId>)> {
+    let url = &client.base.url;
     let path = repo.repo_dir().join(format!("push-{}.pack", random_name()));
     let result = (|| {
-        let mut writer = PackWriter::new(create_pack_file(&path)?)
-            .map_err(|err| Error::Sync(format!("writing the push pack: {err}")))?;
-        write_objects(repo, &mut writer, parts)?;
-        writer
-            .finish()
-            .and_then(|file| file.sync_all())
-            .map_err(|err| Error::Sync(format!("writing the push pack: {err}")))?;
+        let io = |err: io::Error| Error::Sync(format!("writing the push pack: {err}"));
+        let mut writer = PackWriter::new(create_pack_file(&path)?).map_err(io)?;
+        let objects = write_objects(repo, &mut writer, parts)?;
+        let (mut reviews, mut segments) = (0, 0);
+        for extra in extras {
+            match extra {
+                Extra::Review(file) => {
+                    writer.review(file).map_err(io)?;
+                    reviews += 1;
+                }
+                Extra::Segment { change, events, .. } if !events.is_empty() => {
+                    writer.timeline(change, events).map_err(io)?;
+                    segments += 1;
+                }
+                Extra::Segment { .. } => {}
+            }
+        }
+        writer.finish().map_err(io)?.sync_all().map_err(io)?;
         let size = fs::metadata(&path)
             .map_err(io_error("reading the push pack"))?
             .len();
-        if size > limit {
+        if size > limits.max_push_bytes {
             return Err(Error::Sync(format!(
-                "a part of this push came to {size} bytes, more than the host accepts ({limit})"
+                "a part of this push came to {size} bytes, more than the host accepts ({})",
+                limits.max_push_bytes
             )));
         }
-        let file = File::open(&path).map_err(io_error("reading the push pack"))?;
-        let answered = client.push(&header(updates), Box::new(file))?;
+
+        // Before sending: if the answer is lost, the next push knows these
+        // events may already be on the host.
+        let totals: Vec<(String, u64)> = extras
+            .iter()
+            .filter_map(|extra| match extra {
+                Extra::Segment { change, total, .. } => Some((change.to_letters(), *total)),
+                Extra::Review(_) => None,
+            })
+            .collect();
+        update_state(repo, remote, url, |state| {
+            for (letters, total) in &totals {
+                state.attempted.insert(letters.clone(), *total);
+            }
+        })?;
+        let open = || -> Result<Box<dyn Read + Send>> {
+            let file = File::open(&path).map_err(io_error("reading the push pack"))?;
+            Ok(Box::new(file))
+        };
+        let answered = client.push(&header(updates), &open)?;
         for (name, _, new) in updates {
             if answered.get(name) != new.as_ref() {
                 return Err(Error::Sync(format!(
-                    "the host's answer doesn't show {name} where it was pushed"
+                    "the host's answer doesn't show {name} where it was pushed; fetch to see what it has"
                 )));
             }
         }
-        Ok(())
+        update_state(repo, remote, url, |state| {
+            for (letters, total) in &totals {
+                state.attempted.remove(letters);
+                if *total > 0 {
+                    state.uploaded.insert(letters.clone(), *total);
+                }
+            }
+        })?;
+        Ok((objects, reviews, segments, answered))
     })();
     let _ = fs::remove_file(&path);
     result
 }
 
 /// One commit to send: the objects it adds, in the order they go, and
-/// their size in the store, which is close to their size in a pack.
+/// their size in the store, which is at least their size in a pack.
 struct Part {
     id: ObjectId,
     parents: Vec<ObjectId>,
@@ -506,31 +679,168 @@ fn plan_parts(
     Ok(parts)
 }
 
-/// Splits `parts` into runs that each fit `budget`, in order, so every
-/// run's commits have their parents in it or in earlier runs.
-fn split(parts: &[Part], budget: u64, limit: u64) -> Result<Vec<Vec<usize>>> {
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut current = Vec::new();
-    let mut size = 0;
-    for (index, part) in parts.iter().enumerate() {
+/// A review or timeline segment to send, and the upload state it advances.
+enum Extra {
+    Review(String),
+    /// A change's events not yet uploaded, possibly none, and the length of
+    /// its local timeline, which the host has once this is sent.
+    Segment {
+        change: ChangeId,
+        events: Vec<Event>,
+        total: u64,
+    },
+}
+
+impl Extra {
+    /// At least the bytes it takes in a pack, uncompressed.
+    fn size(&self) -> u64 {
+        match self {
+            Extra::Review(file) => file.len() as u64 + 16,
+            Extra::Segment { events, .. } => {
+                let bodies: usize = events.iter().map(|event| event.encode().len() + 10).sum();
+                bodies as u64 + 48
+            }
+        }
+    }
+}
+
+struct Extras {
+    items: Vec<Extra>,
+    changes: Vec<ChangeId>,
+    redacted_after_upload: Vec<(ChangeId, u64)>,
+}
+
+/// The reviews of `commits` and the timeline segments of their changes.
+fn plan_extras(repo: &Repo, state: &SyncState, commits: &[(ObjectId, Commit)]) -> Result<Extras> {
+    let mut items = Vec::new();
+    let mut seen_reviews = HashSet::new();
+    for (_, commit) in commits {
+        for file in review::files(repo, commit)? {
+            if seen_reviews.insert(file.clone()) {
+                items.push(Extra::Review(file));
+            }
+        }
+    }
+    let mut changes = Vec::new();
+    let mut redacted_after_upload = Vec::new();
+    for (_, commit) in commits {
+        let change = commit.change_id;
+        if changes.contains(&change) {
+            continue;
+        }
+        changes.push(change);
+        let letters = change.to_letters();
+        let start = state.uploaded.get(&letters).copied().unwrap_or(0);
+        let attempted = state.attempted.get(&letters).copied().unwrap_or(0);
+        let (events, total, late) = segment(repo, &change, start, attempted)?;
+        let done = state
+            .host_redacted
+            .get(&letters)
+            .cloned()
+            .unwrap_or_default();
+        redacted_after_upload.extend(
+            late.into_iter()
+                .filter(|event| !done.contains(event))
+                .map(|event| (change, event)),
+        );
+        if !events.is_empty() || total > start {
+            items.push(Extra::Segment {
+                change,
+                events,
+                total,
+            });
+        }
+    }
+    Ok(Extras {
+        items,
+        changes,
+        redacted_after_upload,
+    })
+}
+
+/// Which parts and extras go in which push, by index.
+#[derive(Debug, PartialEq)]
+struct Plan {
+    /// Earlier parts, each held by upload bookmarks.
+    uploads: Vec<Vec<usize>>,
+    /// The parts that go with the real update.
+    last: Vec<usize>,
+    /// The extras that fit with them.
+    with_last: Vec<usize>,
+    /// Extras sent after, in pushes that don't move bookmarks.
+    later: Vec<Vec<usize>>,
+}
+
+/// Packs parts and extras into pushes that each fit the host's limits, in
+/// order, so every push's commits have their parents in it or in earlier
+/// pushes. Leaves a tenth of the host's size limit as a margin. Refuses up
+/// front, before anything is sent, if a single commit or segment can't fit.
+fn plan_packs(parts: &[Part], extras: &[Extra], limits: &Limits) -> Result<Plan> {
+    let budget = limits.max_push_bytes / 10 * 9;
+    let max_objects = limits.max_pack_objects.max(1);
+    for part in parts {
         if part.size > budget {
             return Err(Error::Sync(format!(
-                "commit {} alone adds {} bytes, more than the host accepts in one push ({limit})",
+                "commit {} alone adds {} bytes, more than fits in one push to this host \
+                 ({budget} bytes, leaving a margin under its limit)",
                 part.id.to_hex(),
                 part.size
             )));
         }
-        if size + part.size > budget && !current.is_empty() {
+        if part.objects.len() as u64 > max_objects {
+            return Err(Error::Sync(format!(
+                "commit {} alone adds {} objects, more than the host accepts in one push ({max_objects})",
+                part.id.to_hex(),
+                part.objects.len()
+            )));
+        }
+    }
+    let sizes: Vec<u64> = extras.iter().map(Extra::size).collect();
+    if let Some(size) = sizes.iter().find(|size| **size > budget) {
+        return Err(Error::Sync(format!(
+            "a review or timeline of {size} bytes is more than fits in one push to this host ({budget} bytes)"
+        )));
+    }
+
+    // Objects, cut where a push would exceed the size budget, the object
+    // limit, or as many commits as it can hold bookmarks for.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let (mut size, mut objects) = (0, 0);
+    for (index, part) in parts.iter().enumerate() {
+        let full = size + part.size > budget
+            || objects + part.objects.len() as u64 > max_objects
+            || current.len() == MAX_UPDATES;
+        if full && !current.is_empty() {
             groups.push(std::mem::take(&mut current));
-            size = 0;
+            (size, objects) = (0, 0);
         }
         current.push(index);
         size += part.size;
+        objects += part.objects.len() as u64;
     }
-    if !current.is_empty() {
-        groups.push(current);
+    let last = current;
+
+    // Extras fill the last push, then pushes of their own.
+    let mut with_last = Vec::new();
+    let mut later: Vec<Vec<usize>> = Vec::new();
+    let mut segments = 0;
+    for (index, extra) in extras.iter().enumerate() {
+        let is_segment = matches!(extra, Extra::Segment { .. });
+        if size + sizes[index] > budget || is_segment && segments == MAX_SEGMENTS {
+            later.push(Vec::new());
+            (size, segments) = (0, 0);
+        }
+        later.last_mut().unwrap_or(&mut with_last).push(index);
+        size += sizes[index];
+        segments += usize::from(is_segment);
     }
-    Ok(groups)
+    Ok(Plan {
+        uploads: groups,
+        last,
+        with_last,
+        later,
+    })
 }
 
 /// The commits in `group` that no other commit in it has as a parent: the
@@ -566,7 +876,7 @@ fn write_objects(repo: &Repo, writer: &mut PackWriter<File>, parts: &[&Part]) ->
 }
 
 /// Creates a push pack file only you can read.
-fn create_pack_file(path: &PathBuf) -> Result<File> {
+fn create_pack_file(path: &Path) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .write(true)
@@ -657,94 +967,6 @@ fn commits_to_send(
         }
     }
     Ok(order)
-}
-
-struct Summary {
-    objects: usize,
-    reviews: usize,
-    segments: usize,
-    changes: Vec<ChangeId>,
-    redacted_after_upload: Vec<(ChangeId, u64)>,
-}
-
-/// Writes the push pack: objects in dependency order, then reviews, then
-/// timeline segments. Returns what's in it and the upload state to save
-/// once the push succeeds.
-fn write_pack(
-    repo: &Repo,
-    remote: &str,
-    url: &str,
-    path: &PathBuf,
-    parts: &[&Part],
-    commits: &[(ObjectId, Commit)],
-    targets: &[ObjectId],
-) -> Result<(Summary, SyncState)> {
-    let io = |err: io::Error| Error::Sync(format!("writing the push pack: {err}"));
-    let mut writer = PackWriter::new(create_pack_file(path)?).map_err(io)?;
-    let objects = write_objects(repo, &mut writer, parts)?;
-
-    // Reviews and timelines for every pushed commit, and every bookmark
-    // target, even one already pushed, so a push can deliver just those.
-    let mut with_targets: Vec<(ObjectId, Commit)> = commits.to_vec();
-    for target in targets {
-        if !commits.iter().any(|(id, _)| id == target) {
-            with_targets.push((*target, repo.read_commit(target)?));
-        }
-    }
-    let mut reviews = 0;
-    let mut seen_reviews = HashSet::new();
-    for (_, commit) in &with_targets {
-        for file in review::files(repo, commit)? {
-            if seen_reviews.insert(file.clone()) {
-                writer.review(&file).map_err(io)?;
-                reviews += 1;
-            }
-        }
-    }
-
-    let mut state = load_state(repo, remote, url)?;
-    let mut changes = Vec::new();
-    let mut segments = 0;
-    let mut redacted_after_upload = Vec::new();
-    for (_, commit) in &with_targets {
-        let change = commit.change_id;
-        if changes.contains(&change) {
-            continue;
-        }
-        changes.push(change);
-        let letters = change.to_letters();
-        let start = state.uploaded.get(&letters).copied().unwrap_or(0);
-        let attempted = state.attempted.get(&letters).copied().unwrap_or(0);
-        let (events, total, late) = segment(repo, &change, start, attempted)?;
-        let done = state
-            .host_redacted
-            .get(&letters)
-            .cloned()
-            .unwrap_or_default();
-        redacted_after_upload.extend(
-            late.into_iter()
-                .filter(|event| !done.contains(event))
-                .map(|event| (change, event)),
-        );
-        if !events.is_empty() {
-            writer.timeline(&change, &events).map_err(io)?;
-            segments += 1;
-        }
-        if total > 0 {
-            state.uploaded.insert(letters, total);
-        }
-    }
-    writer.finish().map_err(io)?.sync_all().map_err(io)?;
-    Ok((
-        Summary {
-            objects,
-            reviews,
-            segments,
-            changes,
-            redacted_after_upload,
-        },
-        state,
-    ))
 }
 
 /// The events of `change`'s timeline from `start` on, redacted for upload:
@@ -856,7 +1078,7 @@ fn drop_reviewed_timelines(
             continue;
         }
         if timeline::forget_if_length(repo, change, total)? {
-            forget_change_everywhere(repo, &letters)?;
+            forget_change_everywhere(repo, &letters, remote)?;
             dropped += 1;
         }
     }

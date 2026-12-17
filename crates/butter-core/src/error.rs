@@ -69,6 +69,8 @@ pub enum Error {
          with no part starting with `.` or `-` or ending with `.` or `.lock`"
     )]
     InvalidBookmarkName(String),
+    #[error("{0:?} starts with `butter-upload/`, which butter keeps for its temporary uploads")]
+    ReservedBookmarkName(String),
     #[error("there's no bookmark named {0:?}")]
     UnknownBookmark(String),
     #[error("the root commit can't be changed")]

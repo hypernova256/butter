@@ -1066,43 +1066,257 @@ fn a_commit_larger_than_the_host_accepts_is_refused_up_front() {
     assert_eq!(script.requests.borrow().len(), 1, "nothing was pushed");
 }
 
+/// The objects in a recorded push.
+fn object_ids(body: &[u8]) -> Vec<ObjectId> {
+    read_push(body)
+        .1
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Entry::Object { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The bookmark updates in a recorded push.
+fn updates_of(body: &[u8]) -> Vec<Value> {
+    read_push(body).0["bookmarks"].as_array().unwrap().clone()
+}
+
+/// The saved upload state for `origin`.
+fn sync_state(repo: &Repo) -> Value {
+    serde_json::from_slice(&std::fs::read(repo.repo_dir().join("sync/origin.json")).unwrap())
+        .unwrap()
+}
+
+/// A host's error answer.
+fn host_failure(code: &str) -> Value {
+    json!({"error": {"code": code, "message": "no"}})
+}
+
 #[test]
-fn upload_bookmarks_an_interrupted_push_left_are_deleted_next_time() {
+fn an_interrupted_split_push_resumes_from_its_uploads() {
     let dir = tempfile::tempdir().unwrap();
     let (mut repo, main) = repo_with_history(dir.path(), 5, 4000);
-    // Only the first part goes through.
+    // The first part goes through, then the host fails.
     let script = Script::default()
         .json(200, info_with_limit(10_000))
         .echo_push()
-        .json(
-            500,
-            json!({"error": {"code": "internal", "message": "down"}}),
-        );
-    assert!(
-        push::push(
-            &mut repo,
-            "origin",
-            &Client::new(&script, base()),
-            &["main".to_owned()]
-        )
-        .is_err()
-    );
-    let leftover = {
+        .json(500, host_failure("internal"));
+    let client = Client::new(&script, base());
+    assert!(push::push(&mut repo, "origin", &client, &["main".to_owned()]).is_err());
+    let (upload, first_objects) = {
         let requests = script.requests.borrow();
-        let (header, _) = read_push(&requests[1].body);
-        header["bookmarks"][0].clone()
+        assert_eq!(
+            requests.len(),
+            3,
+            "nothing was deleted after a failure the host may recover from"
+        );
+        (
+            updates_of(&requests[1].body)[0].clone(),
+            object_ids(&requests[1].body),
+        )
     };
 
+    // The next push finds the upload where it was made and sends the rest.
     let mut on_host = serde_json::Map::new();
     on_host.insert(
-        leftover["name"].as_str().unwrap().to_owned(),
-        leftover["new"].clone(),
+        upload["name"].as_str().unwrap().to_owned(),
+        upload["new"].clone(),
     );
     let script = Script::default()
         .json(200, info_with_limit(1_000_000))
         .json(200, json!({"bookmarks": on_host}))
-        .json(200, json!({"bookmarks": {}}))
-        .json(200, bookmarks_json(&main));
+        .echo_push()
+        .echo_push();
+    let client = Client::new(&script, base());
+    push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    let requests = script.requests.borrow();
+    assert_eq!(requests.len(), 4);
+    let rest = object_ids(&requests[2].body);
+    assert!(rest.contains(&main));
+    assert!(
+        rest.iter().all(|id| !first_objects.contains(id)),
+        "nothing is sent twice"
+    );
+    assert_eq!(
+        updates_of(&requests[3].body),
+        [json!({"name": upload["name"], "old": upload["new"], "new": null})]
+    );
+    assert_eq!(sync_state(&repo)["uploads"], json!({}));
+}
+
+#[test]
+fn a_refused_split_push_deletes_the_uploads_it_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, _) = repo_with_history(dir.path(), 5, 4000);
+    let script = Script::default()
+        .json(200, info_with_limit(10_000))
+        .echo_push()
+        .json(403, host_failure("forbidden"))
+        .echo_push();
+    let client = Client::new(&script, base());
+    let err = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap_err();
+    assert!(
+        matches!(err, crate::Error::Host { status: 403, .. }),
+        "{err}"
+    );
+    let requests = script.requests.borrow();
+    assert_eq!(requests.len(), 4);
+    // Only the confirmed part is deleted, at the commit it was made for.
+    let made = updates_of(&requests[1].body);
+    let deleted = updates_of(&requests[3].body);
+    assert_eq!(deleted.len(), made.len());
+    for (made, deleted) in made.iter().zip(&deleted) {
+        assert_eq!(deleted["name"], made["name"]);
+        assert_eq!(deleted["old"], made["new"]);
+        assert!(deleted["new"].is_null());
+    }
+    // The refused part's names stay recorded until a push sees the host
+    // doesn't have them.
+    let refused = updates_of(&requests[2].body);
+    let uploads = sync_state(&repo)["uploads"].clone();
+    assert_eq!(uploads.as_object().unwrap().len(), refused.len());
+}
+
+#[test]
+fn a_split_push_signs_in_again_when_its_session_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, main) = repo_with_history(dir.path(), 5, 4000);
+    let challenge =
+        json!({"challenge": "q3X0lF3J1x2nYq8b6Hc1Qw8xP8l2eWb3vC6ZkT2s9mQ", "expires_in": 60});
+    let session = |token: &str| json!({"token": token, "expires_in": 600, "user": "mohammad"});
+    let script = Script::default()
+        .json(200, challenge.clone())
+        .json(200, session("first"))
+        .json(200, info_with_limit(10_000))
+        .echo_push()
+        .json(401, host_failure("unauthenticated"))
+        .json(200, challenge)
+        .json(200, session("second"))
+        .echo_push()
+        .echo_push()
+        .echo_push();
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
+    let public = key.public_key().to_openssh().unwrap();
+    let mut client = Client::new(&script, base());
+    client
+        .keep_signed_in(
+            &public,
+            Box::new(move |statement| {
+                Ok(SshSig::sign(
+                    &key,
+                    super::auth::NAMESPACE,
+                    HashAlg::Sha512,
+                    statement.as_bytes(),
+                )
+                .unwrap()
+                .to_pem(LineEnding::LF)
+                .unwrap())
+            }),
+        )
+        .unwrap();
+    push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+
+    let requests = script.requests.borrow();
+    let token = |at: usize| {
+        requests[at]
+            .headers
+            .iter()
+            .find(|(name, _)| *name == "Authorization")
+            .map(|(_, value)| value.clone())
+    };
+    // The refused part is sent again, whole, with the new session.
+    assert_eq!(requests[7].body, requests[4].body);
+    assert_eq!(token(4).as_deref(), Some("Butter-Session first"));
+    assert_eq!(token(7).as_deref(), Some("Butter-Session second"));
+    assert_eq!(updates_of(&requests[8].body)[0]["new"], main.to_hex());
+}
+
+#[test]
+fn reviews_and_timelines_too_large_for_the_last_push_follow_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, main) = repo_with_history(dir.path(), 2, 1000);
+    let first = repo.read_commit(&main).unwrap().parents[0];
+    let words = "plain words ".repeat(400);
+    for (at, commit) in [first, main].iter().enumerate() {
+        let change = repo.read_commit(commit).unwrap().change_id;
+        timeline::record(&repo, &change, &[prompt_at(&repo, at as i64, &words)]).unwrap();
+    }
+
+    // The second segment's push fails: the bookmark moved, so the next
+    // push sends what's left.
+    let script = Script::default()
+        .json(200, info_with_limit(10_000))
+        .echo_push()
+        .json(500, host_failure("internal"));
+    let client = Client::new(&script, base());
+    let err = push::push(&mut repo, "origin", &client, &["main".to_owned()])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the next push sends them"), "{err}");
+    assert_eq!(repo.view().remote_bookmarks["origin"]["main"], main);
+    {
+        let requests = script.requests.borrow();
+        let (_, entries) = read_push(&requests[1].body);
+        let segments = entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Timeline { .. }))
+            .count();
+        assert_eq!(segments, 1);
+        assert_eq!(
+            updates_of(&requests[2].body),
+            [json!({"name": "main", "old": main.to_hex(), "new": main.to_hex()})]
+        );
+        assert!(object_ids(&requests[2].body).is_empty());
+    }
+    assert_eq!(sync_state(&repo)["pending"].as_array().unwrap().len(), 2);
+
+    let script = Script::default()
+        .json(200, info_with_limit(10_000))
+        .echo_push();
+    let client = Client::new(&script, base());
+    let pushed = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!((pushed.objects, pushed.segments), (0, 1));
+    let state = sync_state(&repo);
+    assert_eq!(state["pending"], json!([]));
+    assert_eq!(state["uploaded"].as_object().unwrap().len(), 2);
+}
+
+#[test]
+fn leftover_uploads_this_push_doesnt_need_are_deleted_and_moved_ones_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, main) = repo_with_main(dir.path(), "a.txt", "a");
+    let script = Script::default().json(200, info()).echo_push();
+    push::push(
+        &mut repo,
+        "origin",
+        &Client::new(&script, base()),
+        &["main".to_owned()],
+    )
+    .unwrap();
+
+    let other = "ab".repeat(32);
+    let mut state = sync_state(&repo);
+    state["uploads"] = json!({
+        "butter-upload/a/0-0": main.to_hex(),
+        "butter-upload/b/0-0": main.to_hex(),
+        "butter-upload/c/0-0": main.to_hex(),
+        "main": main.to_hex(),
+    });
+    std::fs::write(repo.repo_dir().join("sync/origin.json"), state.to_string()).unwrap();
+    let script = Script::default()
+        .json(200, info())
+        .json(
+            200,
+            json!({"bookmarks": {
+                "main": main.to_hex(),
+                "butter-upload/a/0-0": main.to_hex(),
+                "butter-upload/b/0-0": other,
+            }}),
+        )
+        .echo_push()
+        .echo_push();
     push::push(
         &mut repo,
         "origin",
@@ -1111,9 +1325,34 @@ fn upload_bookmarks_an_interrupted_push_left_are_deleted_next_time() {
     )
     .unwrap();
     let requests = script.requests.borrow();
-    let (cleanup, _) = read_push(&requests[2].body);
+    // Only `a` is deleted: `b` moved, `c` is gone, and `main` isn't an upload.
     assert_eq!(
-        cleanup,
-        json!({"bookmarks": [{"name": leftover["name"], "old": leftover["new"], "new": null}]})
+        updates_of(&requests[2].body),
+        [json!({"name": "butter-upload/a/0-0", "old": main.to_hex(), "new": null})]
     );
+    assert_eq!(sync_state(&repo)["uploads"], json!({}));
+}
+
+#[test]
+fn bookmarks_cant_use_the_upload_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, main) = repo_with_main(dir.path(), "a.txt", "a");
+    let err = bookmark::set(&mut repo, "butter-upload/x", main).unwrap_err();
+    assert!(
+        matches!(err, crate::Error::ReservedBookmarkName(_)),
+        "{err}"
+    );
+    let script = Script::default();
+    let err = push::push(
+        &mut repo,
+        "origin",
+        &Client::new(&script, base()),
+        &["butter-upload/x".to_owned()],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, crate::Error::ReservedBookmarkName(_)),
+        "{err}"
+    );
+    assert!(script.requests.borrow().is_empty());
 }

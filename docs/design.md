@@ -612,13 +612,16 @@ descendants, which nothing depends on, since sync uses bookmarks.
   delete anything it stores anyway.
 - A push larger than the host's `max_push_bytes` goes in parts held by
   temporary `butter-upload/` bookmarks, so the real bookmarks move once.
-  A single commit that adds more than the limit can't be pushed, and an
-  interrupted push leaves its upload bookmarks until the next push.
+  A single commit that adds more than the limit can't be pushed. A push
+  cut off by the network leaves its parts published under those bookmarks
+  until the next push resumes from them, and `butter remote remove` only
+  warns about ones left.
+- A push's sync state is locked per remote, but its record of remote
+  bookmarks isn't: two workspaces pushing the same bookmark at once get
+  `stale_bookmark`, and one of them fetches and pushes again.
 - A host that sends one byte just under every two minutes keeps a command,
   and its workspace's lock, waiting. Butter checks for stalls, not slow
   throughput.
-- Two workspaces pushing to the same remote at once can race on the record
-  of what was uploaded, which at worst re-sends events or warns needlessly.
 - A key in `/var/lib/butter-review-keys` belongs to a user ID. If the user
   is deleted and the ID reused, the new account gets the old key, so delete
   the key with the user.

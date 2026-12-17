@@ -165,8 +165,7 @@ pub fn plan(
 ) -> Result<Vec<HostRedaction>> {
     let me = client
         .user()
-        .ok_or_else(|| Error::Sync("sign in to the host first".to_owned()))?
-        .to_owned();
+        .ok_or_else(|| Error::Sync("sign in to the host first".to_owned()))?;
     let local = crate::timeline::events(repo, change)?;
     let segments = client.timeline(change)?;
     locate(&local, index, &segments, &me)?

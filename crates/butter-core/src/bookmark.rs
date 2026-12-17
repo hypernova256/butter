@@ -38,10 +38,12 @@ pub fn delete(repo: &mut Repo, name: &str) -> Result<ObjectId> {
 }
 
 fn check_name(name: &str) -> Result<()> {
-    if is_valid_bookmark_name(name) {
-        Ok(())
-    } else {
+    if !is_valid_bookmark_name(name) {
         Err(Error::InvalidBookmarkName(name.to_owned()))
+    } else if name.starts_with(crate::sync::push::UPLOAD_PREFIX) {
+        Err(Error::ReservedBookmarkName(name.to_owned()))
+    } else {
+        Ok(())
     }
 }
 

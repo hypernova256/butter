@@ -531,13 +531,23 @@ The response lists every bookmark after the push:
 ```
 
 A push larger than `max_push_bytes` can't be sent in one request. The
-butter client splits one: it sends earlier parts as pushes that create
-temporary bookmarks named `butter-upload/<random>/<n>`, each pointing at
-commits whose history that part completes, then moves the real bookmarks
-in a final push, then deletes the temporary ones in another. A host treats
-these as ordinary bookmarks, but SHOULD NOT run checks or notifications on
-them, and MAY hide them from people browsing the repository. A part left
-behind by an interrupted push is deleted by that client's next push.
+butter client splits one:
+
+1. It sends earlier parts as pushes that create temporary bookmarks named
+   `butter-upload/<random>/<n>-<m>`, each pointing at a commit whose
+   history that part completes.
+2. It moves the real bookmarks in one push, with the last part and the
+   reviews and segments that fit.
+3. It deletes the temporary bookmarks in a push of their own, each with
+   `old` set to the commit it was made for.
+4. It sends any reviews and segments left in pushes with `old` equal to
+   `new`.
+
+A host treats `butter-upload/` bookmarks as ordinary bookmarks, but SHOULD
+NOT run checks or notifications on them, and MAY hide them from people
+browsing the repository. A client whose push is cut off keeps the parts the
+host accepted and resumes from them in its next push; one whose push the
+host refuses with a 4xx deletes them.
 
 ### Timeline segments
 
