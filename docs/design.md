@@ -761,9 +761,11 @@ descendants, which nothing depends on, since sync uses bookmarks.
   until the next push resumes from them or `butter remote clean` deletes
   them; `butter remote remove` only warns about ones left, and changing a
   remote's URL in `remotes.toml` forgets them.
-- A host that sends one byte just under every two minutes keeps a command,
-  and its workspace's lock, waiting. Butter checks for stalls, not slow
-  throughput.
+- A push holds its remote's lock while it waits for its workspace's lock to
+  record, so a command holding that workspace for long, such as a large
+  snapshot, also holds up other workspaces' pushes to the same remote.
+- A host that sends one byte just under every two minutes keeps a command
+  waiting. Butter checks for stalls, not slow throughput.
 - A key in `/var/lib/butter-review-keys` belongs to a user ID. If the user
   is deleted and the ID reused, the new account gets the old key, so delete
   the key with the user.
