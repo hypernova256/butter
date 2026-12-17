@@ -15,8 +15,39 @@ cargo build --release
 ./target/release/butter --help
 ```
 
+butter supports Linux and macOS. So far it's only tested on Linux.
+
 On Linux, butter's development setup links with [mold](https://github.com/rui314/mold)
 for faster builds. It's optional; see [Linking with mold](#linking-with-mold).
+
+## Usage
+
+Set your name and email in `~/.config/butter/butter.toml`:
+
+```toml
+[user]
+name = "Your Name"
+email = "you@example.com"
+```
+
+Every command first records the files on disk in the working-copy commit,
+`@`, so there's no separate step to save or stage changes.
+
+| Command | What it does |
+| --- | --- |
+| `butter init [PATH]` | Create a repository |
+| `butter status` | Show the working copy's changes and its parent |
+| `butter diff [-r REV] [--summary]` | Show the changes a commit makes |
+| `butter describe [REV] -m MESSAGE` | Set a commit's description |
+| `butter new [-m MESSAGE]` | Start a new commit on top of `@` |
+| `butter log [-n N]` | Show the commit history |
+| `butter op log [-n N]` | Show the operation log |
+| `butter undo` | Undo the latest operation; repeat to go further back |
+
+A revision is `@`, `root`, or a prefix of a change ID (letters `k` to `z`) or
+commit ID (hex). Add `-` for its parent, so `@-` is the working copy's parent.
+
+butter ignores files matched by `.gitignore` and `.butterignore` files.
 
 ## Development
 
