@@ -42,14 +42,34 @@ pub fn short_commit_id(id: &ObjectId) -> String {
     id.to_hex()[..SHORT_ID_LEN].to_owned()
 }
 
+/// Escapes control characters, so text from a commit or path can't send
+/// escape sequences to the terminal.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && c != '\t' {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// A path from a tree, ready to print.
+pub fn printable_path(path: &[u8]) -> String {
+    printable(&String::from_utf8_lossy(path))
+}
+
 /// The first line of a commit's description, or a placeholder.
-pub fn title(commit: &Commit) -> &str {
-    commit
+pub fn title(commit: &Commit) -> String {
+    let title = commit
         .description
         .lines()
         .next()
         .filter(|line| !line.trim().is_empty())
-        .unwrap_or("(no description)")
+        .unwrap_or("(no description)");
+    printable(title)
 }
 
 /// Whether a commit changes nothing compared with its first parent.
@@ -101,10 +121,24 @@ pub fn format_time(timestamp: &butter_store::Timestamp) -> String {
 
 /// `Name <email>`, or a placeholder when neither is set.
 pub fn author(signature: &butter_store::Signature) -> String {
-    match (signature.name.as_str(), signature.email.as_str()) {
+    let name = printable(&signature.name);
+    let email = printable(&signature.email);
+    match (name.as_str(), email.as_str()) {
         ("", "") => "(no author)".to_owned(),
         (name, "") => name.to_owned(),
         ("", email) => format!("<{email}>"),
         (name, email) => format!("{name} <{email}>"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_control_characters() {
+        assert_eq!(printable("plain\ttext"), "plain\ttext");
+        assert_eq!(printable("evil\u{1b}[2J"), "evil\\u{1b}[2J");
+        assert_eq!(printable_path(b"a\nb"), "a\\u{a}b");
     }
 }

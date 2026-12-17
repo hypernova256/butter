@@ -42,11 +42,11 @@ fn log(limit: Option<usize>) -> Result<()> {
             out,
             "{marker}  {} {}@{} {}",
             ui::short_commit_id(id),
-            operation.user,
-            operation.host,
+            ui::printable(&operation.user),
+            ui::printable(&operation.host),
             ui::format_time(&operation.time),
         )?;
-        writeln!(out, "│  {}", operation.description)?;
+        writeln!(out, "│  {}", ui::printable(&operation.description))?;
     }
     out.flush()?;
     Ok(())

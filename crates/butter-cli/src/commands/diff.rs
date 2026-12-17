@@ -37,7 +37,7 @@ pub fn run(args: Args) -> Result<()> {
 
     let mut out = ui::stdout();
     for change in &changes {
-        let path = String::from_utf8_lossy(&change.path);
+        let path = ui::printable_path(&change.path);
         if args.summary {
             writeln!(out, "{} {path}", change.status_letter())?;
         } else {

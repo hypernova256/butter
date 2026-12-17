@@ -22,7 +22,7 @@ pub fn run(_args: Args) -> Result<()> {
     } else {
         writeln!(out, "Working copy changes:")?;
         for change in &changes {
-            let path = String::from_utf8_lossy(&change.path);
+            let path = ui::printable_path(&change.path);
             writeln!(out, "{} {path}", change.status_letter())?;
         }
     }

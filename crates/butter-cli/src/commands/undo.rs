@@ -14,7 +14,7 @@ pub fn run(_args: Args) -> Result<()> {
     println!(
         "Undid operation {}: {}",
         ui::short_commit_id(&undone),
-        operation.description
+        ui::printable(&operation.description)
     );
     let commit_id = repo.working_copy_commit_id()?;
     println!(
