@@ -1,0 +1,67 @@
+# butter
+
+butter is a version control system for codebases where people and AI agents
+work at the same time. See [the design](docs/design.md) for how it works and
+what's planned.
+
+butter is early. Milestone 1, the local core, is in progress.
+
+## Build and run
+
+You need a Rust toolchain, version 1.85 or later.
+
+```sh
+cargo build --release
+./target/release/butter --help
+```
+
+On Linux, butter's development setup links with [mold](https://github.com/rui314/mold)
+for faster builds. It's optional; see [Linking with mold](#linking-with-mold).
+
+## Development
+
+| Task | Command |
+| --- | --- |
+| Run the CLI from source | `cargo run -p butter-cli -- ARGS` |
+| Test | `cargo test --workspace` |
+| Lint | `cargo clippy --workspace --all-targets -- --deny warnings` |
+| Format | `cargo fmt --all` |
+
+### With Nix
+
+The repository includes a Nix flake for Linux (x86_64, aarch64) and Apple
+silicon Macs. It provides the toolchain, mold, and these commands, which work
+from any directory in the checkout:
+
+| Command | What it does |
+| --- | --- |
+| `nix run . -- ARGS` | Build and run the packaged `butter` |
+| `nix build` | Build the package into `./result` and run its tests |
+| `nix run .#dev -- ARGS` | Build `butter` from source and run it in the current directory |
+| `nix run .#build -- ARGS` | `cargo build --release` |
+| `nix run .#test -- ARGS` | `cargo test`, passing extra arguments such as a test filter |
+| `nix run .#lint` | Clippy with warnings as errors |
+| `nix run .#fmt` | Format Rust and Nix files |
+| `nix run .#fmt-check` | Check formatting without changing files |
+| `nix run .#check` | `fmt-check`, `lint`, and `test` |
+| `nix flake check` | Build, test, lint, and check formatting in the Nix sandbox |
+| `nix develop` | Enter a shell with the toolchain |
+
+With [direnv](https://direnv.net) and
+[nix-direnv](https://github.com/nix-community/nix-direnv), run `direnv allow`
+once in the checkout to load the shell automatically.
+
+### Linking with mold
+
+Without Nix, install mold and add this to your environment on Linux:
+
+```sh
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+```
+
+Use `AARCH64` in the variable name on ARM.
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
+[MIT](LICENSE-MIT), at your option.
