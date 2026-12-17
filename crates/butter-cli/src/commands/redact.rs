@@ -246,7 +246,7 @@ pub fn remove_file(global: &ui::Global, args: RemoveFileArgs) -> Result<()> {
     eprintln!(
         "This removes {path} as edit events {} have it: contents {} ({size}); {found}.",
         events.join(", "),
-        ui::short_commit_id(&plan.removal.object)
+        ui::short_commit_id(&plan.removal().object)
     );
     if !plan.tool_calls.is_empty() {
         let calls: Vec<String> = plan
@@ -260,12 +260,12 @@ pub fn remove_file(global: &ui::Global, args: RemoveFileArgs) -> Result<()> {
             calls.join(", ")
         );
     }
-    let object = plan.removal.object.to_hex();
+    let object = plan.removal().object.to_hex();
     eprintln!("{} the removal of {path}.", signer.prompt());
     let signature = signer.sign(
         removal::NAMESPACE,
         &[&object],
-        plan.removal.encode().as_bytes(),
+        plan.removal().encode().as_bytes(),
     )?;
     let reviewer = removal::remove(&mut repo, &plan, &signature)?;
     println!(

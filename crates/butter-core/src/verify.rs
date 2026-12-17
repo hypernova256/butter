@@ -50,6 +50,7 @@ pub fn verify(repo: &Repo) -> Result<Report> {
     }
 
     let mut pending_trees = Vec::new();
+    let mut removed = Vec::new();
     while let Some(commit_id) = pending_commits.pop() {
         if commit_id == ObjectId::ROOT || !seen.insert(commit_id) {
             continue;
@@ -77,18 +78,30 @@ pub fn verify(repo: &Repo) -> Result<Report> {
         for entry in tree.entries() {
             if entry.kind == EntryKind::Tree {
                 pending_trees.push(entry.id);
-            } else if seen.insert(entry.id)
-                && !store.contains(&entry.id)
-                && !removed_on_purpose(repo, &entry.id)?
-            {
-                problems.push(format!(
+            } else if seen.insert(entry.id) && !store.contains(&entry.id) {
+                let problem = format!(
                     "file {} in tree {tree_id}: object {} is missing",
                     String::from_utf8_lossy(&entry.name),
                     entry.id
-                ));
+                );
+                // Contents a reviewer removed are meant to be gone, unless
+                // a visible commit needs them, checked for all at once.
+                if crate::removal::removed(repo, &entry.id)?.is_some() {
+                    removed.push((entry.id, problem));
+                } else {
+                    problems.push(problem);
+                }
             }
         }
     }
+    let removed_ids: HashSet<ObjectId> = removed.iter().map(|(id, _)| *id).collect();
+    let needed = crate::removal::visible_among(repo, &removed_ids)?;
+    problems.extend(
+        removed
+            .into_iter()
+            .filter(|(id, _)| needed.contains(id))
+            .map(|(_, problem)| problem),
+    );
 
     problems.sort();
     problems.dedup();
@@ -96,12 +109,6 @@ pub fn verify(repo: &Repo) -> Result<Report> {
         objects: ids.len(),
         problems,
     })
-}
-
-/// Whether a reviewer removed `id`, and no visible commit needs it, which
-/// a record can't excuse.
-fn removed_on_purpose(repo: &Repo, id: &ObjectId) -> Result<bool> {
-    Ok(crate::removal::removed(repo, id)?.is_some() && !crate::removal::visible(repo, id)?)
 }
 
 #[cfg(test)]

@@ -73,9 +73,9 @@ fn a_reviewer_removes_a_leftover_secret_file() {
     let plan = removal::plan(&core, &change(&core), event, b"secret.env").unwrap();
     assert_eq!(plan.path, b"secret.env");
     assert!(plan.events.contains(&event));
-    let object = plan.removal.object;
+    let object = plan.removal().object;
     assert!(object_path(&repo, &object).exists());
-    let signature = key.sign_in(removal::NAMESPACE, plan.removal.encode().as_bytes(), true);
+    let signature = key.sign_in(removal::NAMESPACE, plan.removal().encode().as_bytes(), true);
     let reviewer = removal::remove(&mut core, &plan, &signature).unwrap();
     assert_eq!(reviewer, "Test User");
     assert!(!object_path(&repo, &object).exists());
@@ -120,13 +120,13 @@ fn a_missing_file_without_a_signed_removal_is_damage() {
     let event = made_and_deleted(&repo);
     let core = repo.open();
     let plan = removal::plan(&core, &change(&core), event, b"secret.env").unwrap();
-    let object = plan.removal.object;
+    let object = plan.removal().object;
 
     // An agent deletes the contents and writes a record no reviewer signed.
     std::fs::remove_file(object_path(&repo, &object)).unwrap();
     let removed = repo.root.join(".butter/removed");
     std::fs::create_dir_all(&removed).unwrap();
-    std::fs::write(removed.join(object.to_hex()), plan.removal.encode()).unwrap();
+    std::fs::write(removed.join(object.to_hex()), plan.removal().encode()).unwrap();
 
     let output = repo.command(&["verify"]).output().unwrap();
     let report = String::from_utf8_lossy(&output.stdout).into_owned()
@@ -146,7 +146,7 @@ fn remove_file_deletes_nothing_without_a_valid_signature() {
     let core = repo.open();
     let object = removal::plan(&core, &change(&core), event, b"secret.env")
         .unwrap()
-        .removal
+        .removal()
         .object;
 
     let bin = repo.home.join("bin");
@@ -258,7 +258,7 @@ fn records_by_untrusted_keys_or_for_other_contents_dont_count() {
     let core = repo.open();
     let object = removal::plan(&core, &change(&core), event, b"secret.env")
         .unwrap()
-        .removal
+        .removal()
         .object;
     std::fs::remove_file(object_path(&repo, &object)).unwrap();
 
@@ -306,13 +306,25 @@ fn only_file_contents_can_be_removed() {
 #[test]
 fn leftovers_too_large_to_scan_are_counted() {
     let repo = TestRepo::new();
-    repo.write("big.bin", &"\0".repeat(3 << 20));
+    // One that compresses to almost nothing, and one that doesn't compress.
+    repo.write("zeros.bin", &"\0".repeat(3 << 20));
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let noise: Vec<u8> = (0..3 << 20)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    std::fs::write(repo.root.join("noise.bin"), noise).unwrap();
     repo.butter(&["status"]);
-    std::fs::remove_file(repo.root.join("big.bin")).unwrap();
+    std::fs::remove_file(repo.root.join("zeros.bin")).unwrap();
+    std::fs::remove_file(repo.root.join("noise.bin")).unwrap();
     repo.butter(&["status"]);
     let warnings = timeline_warnings(&repo);
     assert!(
-        warnings.contains("1 files the timeline's edits left were too large"),
+        warnings.contains("2 files the timeline's edits left were too large"),
         "{warnings}"
     );
 }

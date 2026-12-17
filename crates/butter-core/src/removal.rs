@@ -201,6 +201,16 @@ pub(crate) fn check_trees(repo_dir: &Path, trees: &[ObjectId]) -> Result<()> {
 /// Whether a commit the current view shows, or one of its ancestors,
 /// has `id` in its files.
 pub(crate) fn visible(repo: &Repo, id: &ObjectId) -> Result<bool> {
+    Ok(!visible_among(repo, &HashSet::from([*id]))?.is_empty())
+}
+
+/// Which of `ids` a commit the current view shows, or one of its
+/// ancestors, has in its files, in one walk.
+pub(crate) fn visible_among(repo: &Repo, ids: &HashSet<ObjectId>) -> Result<HashSet<ObjectId>> {
+    let mut found = HashSet::new();
+    if ids.is_empty() {
+        return Ok(found);
+    }
     let view = repo.view();
     let mut pending_commits: Vec<ObjectId> = view
         .heads
@@ -230,26 +240,30 @@ pub(crate) fn visible(repo: &Repo, id: &ObjectId) -> Result<bool> {
         }
         let tree: Tree = repo.store().read(&tree_id)?;
         for entry in tree.entries() {
-            if entry.id == *id {
-                return Ok(true);
+            if ids.contains(&entry.id) {
+                found.insert(entry.id);
+                if found.len() == ids.len() {
+                    return Ok(found);
+                }
             }
             if entry.kind == EntryKind::Tree {
                 pending_trees.push(entry.id);
             }
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// What removing a file's contents would remove, for a reviewer to check
 /// and sign.
 #[derive(Debug, Clone)]
 pub struct Plan {
-    pub removal: Removal,
+    /// What's signed. Read-only, since removing trusts the plan's checks.
+    removal: Removal,
     /// The file's path in the event's trees.
     pub path: Vec<u8>,
     /// The contents' size in bytes, if they're at most
-    /// [`MAX_SCANNED_LEN`].
+    /// [`MAX_SCANNED_LEN`] and readable.
     pub size: Option<u64>,
     /// The scanner rules that match the contents, if they were scanned.
     pub rules: Vec<String>,
@@ -262,6 +276,13 @@ pub struct Plan {
     /// The operation the visibility check saw, so removing can skip it if
     /// nothing has happened since.
     checked_at: ObjectId,
+}
+
+impl Plan {
+    /// The statement a reviewer signs.
+    pub fn removal(&self) -> &Removal {
+        &self.removal
+    }
 }
 
 /// A removal, by you, now, of the contents `path` had in edit event `index`
@@ -309,7 +330,12 @@ pub fn plan(repo: &Repo, change: &ChangeId, index: u64, path: &[u8]) -> Result<P
              only contents just the timeline refers to can be"
         )));
     }
-    let contents = repo.store().read_blob_at_most(&object, MAX_SCANNED_LEN)?;
+    // Damaged contents can still be removed, just not scanned.
+    let contents = repo
+        .store()
+        .read_blob_at_most(&object, MAX_SCANNED_LEN)
+        .ok()
+        .flatten();
     let size = contents.as_ref().map(|contents| contents.len() as u64);
     let rules = contents
         .map(|contents| rules_matching(repo, &contents))

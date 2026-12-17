@@ -526,8 +526,9 @@ impl Store {
             .get(id)
             .cloned()
             .unwrap_or_else(|| self.object_path(id));
-        let compressed = match fs::read(&path) {
-            Ok(data) => data,
+        // Decoded as it's read, so a large object is never read past `max`.
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Err(StoreError::NotFound(*id));
             }
@@ -538,7 +539,7 @@ impl Store {
         // The kind byte comes before the body.
         let limit = max + 1;
         let mut data = Vec::new();
-        zstd::Decoder::new(compressed.as_slice())
+        zstd::Decoder::new(file)
             .and_then(|decoder| decoder.take(limit + 1).read_to_end(&mut data))
             .map_err(|err| corrupt(format!("can't decompress: {err}")))?;
         if data.len() as u64 > limit {
