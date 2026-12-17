@@ -144,6 +144,17 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Reads a count of items that each take at least `min_item_len` bytes,
+    /// so a corrupt count can't make the caller reserve huge amounts of
+    /// memory.
+    pub fn count(&mut self, min_item_len: usize) -> Result<usize, DecodeError> {
+        let count = self.length()?;
+        if count > self.data.len() / min_item_len.max(1) {
+            return Err(DecodeError::new("count exceeds the remaining data"));
+        }
+        Ok(count)
+    }
+
     pub fn bytes(&mut self) -> Result<&'a [u8], DecodeError> {
         let len = self.length()?;
         self.take(len)

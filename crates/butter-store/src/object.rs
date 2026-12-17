@@ -222,7 +222,8 @@ impl StoredObject for Tree {
     fn decode(body: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(body);
         r.version(FORMAT_VERSION)?;
-        let count = r.length()?;
+        // Kind, a one-byte name length, a one-byte name, and an ID.
+        let count = r.count(3 + ObjectId::LEN)?;
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let kind = EntryKind::from_tag(r.u8()?)
@@ -296,7 +297,7 @@ fn write_ids(w: &mut Writer, ids: &[ObjectId]) {
 }
 
 fn read_ids(r: &mut Reader) -> Result<Vec<ObjectId>, DecodeError> {
-    let count = r.length()?;
+    let count = r.count(ObjectId::LEN)?;
     (0..count).map(|_| r.object_id()).collect()
 }
 
@@ -327,13 +328,30 @@ impl StoredObject for Commit {
             description: r.str()?.to_owned(),
         };
         r.finish()?;
-        if commit.parents.is_empty() {
-            return Err(DecodeError::new(
-                "commit has no parents; only the virtual root commit may",
-            ));
-        }
+        validate_parents(&commit.parents)?;
         Ok(commit)
     }
+}
+
+/// Checks that a commit's parents are distinct and that only a commit with a
+/// single parent can start from the root, so each history has one encoding.
+fn validate_parents(parents: &[ObjectId]) -> Result<(), DecodeError> {
+    if parents.is_empty() {
+        return Err(DecodeError::new(
+            "commit has no parents; only the virtual root commit may",
+        ));
+    }
+    if parents.len() > 1 && parents.contains(&ObjectId::ROOT) {
+        return Err(DecodeError::new(
+            "a merge commit can't have the root as a parent",
+        ));
+    }
+    let mut sorted = parents.to_vec();
+    sorted.sort();
+    if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(DecodeError::new("commit lists a parent twice"));
+    }
+    Ok(())
 }
 
 /// The state of the repository after an operation: which commits are
@@ -366,7 +384,8 @@ impl StoredObject for View {
         let mut r = Reader::new(body);
         r.version(FORMAT_VERSION)?;
         let heads = read_ids(&mut r)?;
-        let workspace_count = r.length()?;
+        // A one-byte name length, a one-byte name, and an ID.
+        let workspace_count = r.count(2 + ObjectId::LEN)?;
         let mut working_copies = BTreeMap::new();
         let mut previous_name: Option<&str> = None;
         for _ in 0..workspace_count {
@@ -569,6 +588,38 @@ mod tests {
             w.bytes(name);
             w.object_id(&id(1));
         }
+        assert!(Tree::decode(&w.into_bytes()).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_or_mixed_root_parents() {
+        let signature = Signature {
+            name: String::new(),
+            email: String::new(),
+            timestamp: Timestamp {
+                millis: 0,
+                tz_offset_minutes: 0,
+            },
+        };
+        let commit = |parents: Vec<ObjectId>| Commit {
+            tree: id(1),
+            parents,
+            change_id: ChangeId::from_bytes([1; 16]),
+            author: signature.clone(),
+            committer: signature.clone(),
+            description: String::new(),
+        };
+        assert!(Commit::decode(&commit(vec![id(2), id(2)]).encode()).is_err());
+        assert!(Commit::decode(&commit(vec![id(2), ObjectId::ROOT]).encode()).is_err());
+        assert!(Commit::decode(&commit(vec![]).encode()).is_err());
+        assert!(Commit::decode(&commit(vec![id(2), id(3)]).encode()).is_ok());
+    }
+
+    #[test]
+    fn rejects_counts_larger_than_the_data() {
+        let mut w = Writer::default();
+        w.u8(FORMAT_VERSION);
+        w.length(1 << 30);
         assert!(Tree::decode(&w.into_bytes()).is_err());
     }
 

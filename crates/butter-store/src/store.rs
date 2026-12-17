@@ -25,9 +25,19 @@ use crate::object::{ObjectKind, StoredObject};
 /// speed matters more than size here.
 const COMPRESSION_LEVEL: i32 = 1;
 
-/// The largest object the store will decompress, so a corrupt or hostile
-/// object can't exhaust memory.
-const MAX_OBJECT_SIZE: u64 = 4 << 30;
+/// The largest blob the store accepts.
+pub const MAX_BLOB_SIZE: u64 = 4 << 30;
+
+/// The largest tree, commit, view, or operation. They're small in practice,
+/// so a lower limit keeps a hostile object from exhausting memory.
+pub const MAX_METADATA_SIZE: u64 = 64 << 20;
+
+fn max_size(kind: ObjectKind) -> u64 {
+    match kind {
+        ObjectKind::Blob => MAX_BLOB_SIZE,
+        _ => MAX_METADATA_SIZE,
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -40,6 +50,12 @@ pub enum StoreError {
         id: ObjectId,
         expected: &'static str,
         actual: &'static str,
+    },
+    #[error("a {kind} of {size} bytes is larger than the {max}-byte limit")]
+    TooLarge {
+        kind: &'static str,
+        size: u64,
+        max: u64,
     },
     #[error("{context}: {source}")]
     Io {
@@ -115,6 +131,14 @@ impl Store {
     }
 
     fn write_raw(&self, kind: ObjectKind, body: &[u8]) -> Result<ObjectId> {
+        let size = body.len() as u64;
+        if size > max_size(kind) {
+            return Err(StoreError::TooLarge {
+                kind: kind.name(),
+                size,
+                max: max_size(kind),
+            });
+        }
         let id = ObjectId::hash(kind, body);
         if self.contains(&id) {
             return Ok(id);
@@ -166,12 +190,18 @@ impl Store {
         };
 
         let corrupt = |reason: String| StoreError::Corrupt { id: *id, reason };
+        // The kind byte comes before the body.
+        let limit = max_size(expected) + 1;
         let mut data = Vec::new();
         zstd::Decoder::new(compressed.as_slice())
-            .and_then(|decoder| decoder.take(MAX_OBJECT_SIZE + 1).read_to_end(&mut data))
+            .and_then(|decoder| decoder.take(limit + 1).read_to_end(&mut data))
             .map_err(|err| corrupt(format!("can't decompress: {err}")))?;
-        if data.len() as u64 > MAX_OBJECT_SIZE {
-            return Err(corrupt("larger than the maximum object size".to_owned()));
+        if data.len() as u64 > limit {
+            return Err(corrupt(format!(
+                "larger than the {}-byte limit for a {}",
+                max_size(expected),
+                expected.name()
+            )));
         }
 
         let (&tag, body) = data
