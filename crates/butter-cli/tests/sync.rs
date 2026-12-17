@@ -6,6 +6,17 @@ use std::time::{Duration, Instant};
 
 use common::TestRepo;
 
+/// Kills the child when dropped, so a failed assertion doesn't leave it
+/// waiting on the host.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Runs `butter status` in `repo`, failing the test if it doesn't finish
 /// in time.
 fn status_finishes(repo: &TestRepo) {
@@ -53,12 +64,13 @@ fn commands_waiting_on_a_host_let_others_use_the_workspace() {
         &["remote", "clean", "origin"],
     ];
     for args in commands {
-        let mut waiting = repo
-            .std_command(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut waiting = KillOnDrop(
+            repo.std_command(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         // Once it's connected, it's past its snapshot and waiting. A
         // command that fails first would leave this waiting, so it's
         // checked for.
@@ -71,7 +83,7 @@ fn commands_waiting_on_a_host_let_others_use_the_workspace() {
                 Err(err) => panic!("{err}"),
             }
             assert!(
-                waiting.try_wait().unwrap().is_none(),
+                waiting.0.try_wait().unwrap().is_none(),
                 "butter {args:?} stopped before reaching the host"
             );
             assert!(
@@ -81,8 +93,7 @@ fn commands_waiting_on_a_host_let_others_use_the_workspace() {
             std::thread::sleep(Duration::from_millis(20));
         };
         status_finishes(&repo);
-        waiting.kill().unwrap();
-        waiting.wait().unwrap();
+        drop(waiting);
         drop(connection);
     }
 }

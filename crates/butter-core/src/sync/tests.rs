@@ -118,10 +118,18 @@ fn base() -> BaseUrl {
     BaseUrl::parse("https://toasty.sh/essam/project").unwrap()
 }
 
+/// A new repository with `origin` set to [`base`], as the CLI would have
+/// before talking to it.
+fn init_with_origin(dir: &std::path::Path, global: Option<&std::path::Path>) -> Repo {
+    let repo = Repo::init(dir, global).unwrap();
+    super::remote::add(&repo, "origin", &base().url).unwrap();
+    repo
+}
+
 /// A repository with one commit holding `contents` at `path`, bookmarked
 /// as `main`. Returns the commit.
 fn repo_with_main(dir: &std::path::Path, path: &str, contents: &str) -> (Repo, ObjectId) {
-    let mut repo = Repo::init(dir, None).unwrap();
+    let mut repo = init_with_origin(dir, None);
     std::fs::write(dir.join(path), contents).unwrap();
     snapshot(&mut repo).unwrap();
     let commit = repo.working_copy_commit_id().unwrap();
@@ -155,7 +163,7 @@ fn fetch_records_the_remotes_bookmarks_and_stores_their_commits() {
     let source_dir = tempfile::tempdir().unwrap();
     let (source, main) = repo_with_main(source_dir.path(), "README", "hello");
     let dir = tempfile::tempdir().unwrap();
-    let mut repo = Repo::init(dir.path(), None).unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
 
     let script = Script::default()
         .json(200, bookmarks_json(&main))
@@ -228,7 +236,7 @@ fn fetch_refuses_hostile_answers_and_stores_nothing() {
         (timeline, "can't hold timeline segments"),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let mut repo = Repo::init(dir.path(), None).unwrap();
+        let mut repo = init_with_origin(dir.path(), None);
         let script = Script::default()
             .json(200, bookmarks_json(&main))
             .pack(pack);
@@ -241,7 +249,7 @@ fn fetch_refuses_hostile_answers_and_stores_nothing() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let mut repo = Repo::init(dir.path(), None).unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
     let duplicate = format!(
         r#"{{"bookmarks": {{"main": "{0}", "main": "{0}"}}}}"#,
         main.to_hex()
@@ -276,7 +284,7 @@ fn fetch_refuses_hostile_answers_and_stores_nothing() {
 #[test]
 fn host_errors_keep_their_code() {
     let dir = tempfile::tempdir().unwrap();
-    let mut repo = Repo::init(dir.path(), None).unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
     let script = Script::default().json(
         404,
         json!({"error": {"code": "not_found", "message": "no such\nrepository"}}),
@@ -540,7 +548,7 @@ fn a_reviewed_timeline_is_dropped_only_once_the_host_shows_all_of_it() {
         ),
     )
     .unwrap();
-    let mut repo = Repo::init(&root, Some(&global)).unwrap();
+    let mut repo = init_with_origin(&root, Some(&global));
     std::fs::write(root.join("README"), "hello").unwrap();
     snapshot(&mut repo).unwrap();
     let main = repo.working_copy_commit_id().unwrap();
@@ -652,7 +660,7 @@ fn a_push_warns_about_a_leftover_secret_file_and_keeps_its_timeline() {
         ),
     )
     .unwrap();
-    let mut repo = Repo::init(&root, Some(&global)).unwrap();
+    let mut repo = init_with_origin(&root, Some(&global));
     std::fs::write(root.join("README"), "hello").unwrap();
     let token = ["ghp_8xZq2Lm4Rt7Vw1Ny5K", "b9Pc3Hd6Fj0Sg2Ue4A"].concat();
     std::fs::write(root.join("secret.env"), format!("TOKEN={token}\n")).unwrap();
@@ -801,7 +809,7 @@ fn fetched_reviews_by_untrusted_keys_are_dropped() {
             .unwrap();
     }
     let dir = tempfile::tempdir().unwrap();
-    let mut repo = Repo::init(dir.path(), None).unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
     let script = Script::default()
         .json(200, bookmarks_json(&main))
         .pack(writer.finish().unwrap());
@@ -816,7 +824,7 @@ fn a_failed_fetch_keeps_nothing_it_staged() {
     let (source, main) = repo_with_main(source_dir.path(), "README", "hello");
     let tree = source.read_commit(&main).unwrap().tree;
     let dir = tempfile::tempdir().unwrap();
-    let mut repo = Repo::init(dir.path(), None).unwrap();
+    let mut repo = init_with_origin(dir.path(), None);
     // A valid pack for main, but a second bookmark at a tree.
     let script = Script::default()
         .json(
@@ -863,7 +871,7 @@ fn locating_an_event_on_the_host_finds_every_copy_and_never_guesses() {
     use super::redact::locate;
 
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repo::init(dir.path(), None).unwrap();
+    let repo = init_with_origin(dir.path(), None);
     // Two prompts in the same millisecond, then a third.
     let local = vec![
         prompt_at(&repo, 1, "first"),
@@ -1006,7 +1014,7 @@ fn info_with_limit(max_push_bytes: u64) -> Value {
 /// A repository with `count` commits in a line, each adding a file of
 /// `size` bytes that doesn't compress, with `main` on the last.
 fn repo_with_history(dir: &std::path::Path, count: usize, size: usize) -> (Repo, ObjectId) {
-    let mut repo = Repo::init(dir, None).unwrap();
+    let mut repo = init_with_origin(dir, None);
     for index in 0..count {
         let mut contents = Vec::with_capacity(size);
         let mut hasher = blake3::Hasher::new();
@@ -1541,6 +1549,32 @@ fn a_moved_bookmark_keeps_the_uploads_for_the_next_push() {
         sync_state(&repo)["uploads"].as_object().unwrap().len(),
         made
     );
+}
+
+#[test]
+fn a_push_without_the_workspace_lock_takes_it_only_to_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, _) = repo_with_main(dir.path(), "a.txt", "a");
+    repo.unlock_workspace();
+    let script = Script::default().json(200, info()).echo_push();
+    let client = Client::new(&script, base());
+    push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap();
+    assert_eq!(repo.operation().description, "push to origin");
+    assert!(Repo::try_open(dir.path(), None).unwrap().is_some());
+}
+
+#[test]
+fn a_push_records_nothing_for_a_remote_removed_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut repo, _) = repo_with_main(dir.path(), "a.txt", "a");
+    let before = repo.op_id();
+    // Removed by another command after this push connected.
+    std::fs::remove_file(repo.repo_dir().join("remotes.toml")).unwrap();
+    let script = Script::default().json(200, info()).echo_push();
+    let client = Client::new(&script, base());
+    let error = push::push(&mut repo, "origin", &client, &["main".to_owned()]).unwrap_err();
+    assert!(error.to_string().contains("removed or changed"), "{error}");
+    assert_eq!(repo.op_id(), before);
 }
 
 #[test]

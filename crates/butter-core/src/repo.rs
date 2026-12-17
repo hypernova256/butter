@@ -497,7 +497,9 @@ impl Repo {
     ///
     /// The lock is waited for while the caller may hold a remote's lock, so
     /// nothing may wait for a remote's lock while holding a workspace's.
-    pub fn transact_relocking(
+    /// `edit` must not change `view.workspaces`: nothing checked the files
+    /// since the lock was given up.
+    pub(crate) fn transact_relocking(
         &mut self,
         description: impl Into<String>,
         revert: Option<Revert>,
@@ -506,11 +508,43 @@ impl Repo {
         if self.workspace_lock.is_some() {
             return self.transact(description, revert, edit);
         }
-        let lock_path = self.workspace_dir.join(WORKSPACE_LOCK_FILE);
-        self.workspace_lock = Some(lock_file(&lock_path, &mut || {})?);
+        self.relock_workspace()?;
         let recorded = self.transact(description, revert, edit);
         self.workspace_lock = None;
         recorded
+    }
+
+    /// Runs `work` without the workspace's lock, such as while it waits on
+    /// a host or for a remote's lock, then takes the lock back if this held
+    /// it before. `work` records operations with
+    /// [`Repo::transact_relocking`].
+    pub(crate) fn while_unlocked<T>(
+        &mut self,
+        work: impl FnOnce(&mut Repo) -> Result<T>,
+    ) -> Result<T> {
+        let held = self.workspace_lock.take();
+        let was_locked = held.is_some();
+        drop(held);
+        let result = work(self);
+        if was_locked {
+            self.relock_workspace()?;
+        }
+        result
+    }
+
+    /// Takes the workspace's lock back, checking it's still this workspace,
+    /// which may have been forgotten or moved while the lock was free.
+    fn relock_workspace(&mut self) -> Result<()> {
+        let changed = || Error::WorkspaceChanged(self.workspace.clone());
+        let lock_path = self.workspace_dir.join(WORKSPACE_LOCK_FILE);
+        let lock = lock_file(&lock_path, &mut || {}).map_err(|_| changed())?;
+        let op_id = read_op_head(&self.repo_dir, &self.root)?;
+        let operation: Operation = self.store.read(&op_id)?;
+        let view: View = self.store.read(&operation.view)?;
+        check_workspace_identity(&view, &self.workspace, &self.root, &self.repo_dir)
+            .map_err(|_| changed())?;
+        self.workspace_lock = Some(lock);
+        Ok(())
     }
 
     /// Takes the repository-wide lock held while an operation is recorded.

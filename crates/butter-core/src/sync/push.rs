@@ -77,7 +77,7 @@ struct SyncState {
 }
 
 /// Holds a remote's state lock while alive.
-struct StateLock {
+pub(super) struct StateLock {
     _file: File,
 }
 
@@ -87,7 +87,7 @@ fn state_path(repo: &Repo, remote: &str) -> PathBuf {
 
 /// Locks `remote`'s upload state, waiting for a push in another workspace
 /// to finish.
-fn lock_state(repo: &Repo, remote: &str) -> Result<StateLock> {
+pub(super) fn lock_state(repo: &Repo, remote: &str) -> Result<StateLock> {
     let dir = repo.repo_dir().join("sync");
     crate::repo::create_private_dir_all(&dir)?;
     let file = crate::repo::lock_file(&dir.join(format!("{remote}.lock")), &mut || {})?;
@@ -212,6 +212,17 @@ fn forget_change_everywhere(repo: &Repo, letters: &str) -> Result<()> {
 /// whole history; reviews and timelines that don't fit that push follow in
 /// pushes that leave the bookmarks where they are.
 pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) -> Result<Pushed> {
+    // The workspace's lock is taken back only to record, while the remote's
+    // is held, so it must not be held when taking the remote's.
+    repo.while_unlocked(|repo| push_unlocked(repo, remote, client, names))
+}
+
+fn push_unlocked(
+    repo: &mut Repo,
+    remote: &str,
+    client: &Client,
+    names: &[String],
+) -> Result<Pushed> {
     if names.len() > MAX_UPDATES {
         return Err(Error::Sync(format!(
             "a push can move at most {MAX_UPDATES} bookmarks"
@@ -389,6 +400,7 @@ pub fn push(repo: &mut Repo, remote: &str, client: &Client, names: &[String]) ->
         .filter(|(name, _)| !name.starts_with(UPLOAD_PREFIX))
         .filter(|(_, target)| matches!(repo.store().kind(target), Ok(ObjectKind::Commit)))
         .collect();
+    super::remote::check_unchanged(repo, remote, &client.base.url)?;
     repo.transact_relocking(format!("push to {remote}"), None, |view| {
         if after.is_empty() {
             view.remote_bookmarks.remove(remote);

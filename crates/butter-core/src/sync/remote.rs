@@ -184,9 +184,30 @@ pub fn add(repo: &Repo, name: &str, url: &str) -> Result<BaseUrl> {
     Ok(base)
 }
 
+/// Fails if remote `name` was removed, or now has another URL than `url`,
+/// since a command started talking to it. Check under the remote's lock.
+pub(crate) fn check_unchanged(repo: &Repo, name: &str, url: &str) -> Result<()> {
+    let same = list(repo)?
+        .get(name)
+        .and_then(|config| BaseUrl::parse(&config.url).ok())
+        .is_some_and(|base| base.url == url);
+    if !same {
+        return Err(Error::Sync(format!(
+            "remote {name:?} was removed or changed while this ran; run it again"
+        )));
+    }
+    Ok(())
+}
+
 /// Removes a remote and its bookmarks. Returns the upload bookmarks an
 /// interrupted push left on it, which nothing will delete now.
 pub fn remove(repo: &mut Repo, name: &str) -> Result<Vec<String>> {
+    // Taking the remote's lock below while holding the workspace's could
+    // deadlock with a push, which takes them the other way round.
+    repo.while_unlocked(|repo| remove_unlocked(repo, name))
+}
+
+fn remove_unlocked(repo: &mut Repo, name: &str) -> Result<Vec<String>> {
     let mut remotes = list(repo)?;
     if remotes.remove(name).is_none() {
         return Err(Error::Sync(format!("there's no remote named {name:?}")));

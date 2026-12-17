@@ -72,7 +72,9 @@ fn fetch_limits(budget: u64) -> pack::Limits {
 /// Local bookmarks and working copies never move.
 pub fn fetch(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> {
     // Whatever goes wrong, nothing staged from this fetch is kept.
-    fetch_staged(repo, remote, client).inspect_err(|_| repo.store().discard_staged())
+    repo.while_unlocked(|repo| {
+        fetch_staged(repo, remote, client).inspect_err(|_| repo.store().discard_staged())
+    })
 }
 
 fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetched> {
@@ -172,7 +174,21 @@ fn fetch_staged(repo: &mut Repo, remote: &str, client: &Client) -> Result<Fetche
         }
     }
     if !fetched.moved.is_empty() {
+        // Under the remote's lock, so a push or a removal of the remote
+        // since the fetch began isn't overwritten with an older listing.
+        let _lock = super::push::lock_state(repo, remote)?;
+        super::remote::check_unchanged(repo, remote, &client.base.url)?;
         repo.transact_relocking(format!("fetch from {remote}"), None, |view| {
+            let now = view
+                .remote_bookmarks
+                .get(remote)
+                .cloned()
+                .unwrap_or_default();
+            if now != before {
+                return Err(Error::Sync(format!(
+                    "{remote}'s bookmarks changed during the fetch; run it again"
+                )));
+            }
             if bookmarks.is_empty() {
                 view.remote_bookmarks.remove(remote);
             } else {
