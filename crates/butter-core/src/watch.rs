@@ -74,21 +74,34 @@ fn socket_path(workspace_dir: &Path, create: bool) -> Option<SocketPath> {
     if path.as_os_str().len() <= MAX_SOCKET_PATH {
         return Some(SocketPath { path, _dir: None });
     }
-    if cfg!(target_os = "linux") {
-        use rustix::fd::AsRawFd;
-        use rustix::fs::{Mode, OFlags};
-        let fd = rustix::fs::open(
-            &dir,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .ok()?;
-        let path = PathBuf::from(format!("/proc/self/fd/{}/sock", fd.as_raw_fd()));
-        return Some(SocketPath {
-            path,
-            _dir: Some(fd),
-        });
-    }
+    deep_socket_path(&dir, workspace_dir, create)
+}
+
+/// A socket path for a watch directory too deep to name directly: through
+/// a descriptor for it, which only Linux can do with `O_PATH` and
+/// `/proc/self/fd`.
+#[cfg(target_os = "linux")]
+fn deep_socket_path(dir: &Path, _workspace_dir: &Path, _create: bool) -> Option<SocketPath> {
+    use rustix::fd::AsRawFd;
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::open(
+        dir,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let path = PathBuf::from(format!("/proc/self/fd/{}/sock", fd.as_raw_fd()));
+    Some(SocketPath {
+        path,
+        _dir: Some(fd),
+    })
+}
+
+/// A socket path for a watch directory too deep to name directly: one named
+/// for the workspace in a private `butter` directory in the user's runtime
+/// directory.
+#[cfg(not(target_os = "linux"))]
+fn deep_socket_path(_dir: &Path, workspace_dir: &Path, create: bool) -> Option<SocketPath> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .or_else(|| std::env::var_os("TMPDIR"))
         .map(PathBuf::from)?;
