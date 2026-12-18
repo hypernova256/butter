@@ -174,6 +174,9 @@ pub struct Scanner {
     keyword_rules: Vec<Vec<usize>>,
     /// Rules without keywords, which run on every text.
     always: Vec<usize>,
+    /// A hash of the rules, which differs for rules that could find
+    /// something different.
+    fingerprint: [u8; 32],
 }
 
 struct CompiledRule {
@@ -206,6 +209,10 @@ impl Scanner {
     /// whose regex doesn't compile then never matches. [`Scanner::check`]
     /// compiles them all.
     pub fn new(rules: RuleSet) -> Result<Scanner, Error> {
+        let fingerprint = *blake3::Hasher::new_derive_key("butter 2026 scan rules v1")
+            .update(format!("{rules:?}").as_bytes())
+            .finalize()
+            .as_bytes();
         let mut global_allowlists = vec![compile_allowlist(&rules.allowlist, "allowlist")?];
         for allowlist in &rules.allowlists {
             global_allowlists.push(compile_allowlist(allowlist, "allowlists")?);
@@ -258,7 +265,14 @@ impl Scanner {
             keywords,
             keyword_rules,
             always,
+            fingerprint,
         })
+    }
+
+    /// A hash of the rules this scanner was made with. Scanners with the same
+    /// fingerprint find the same things.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.fingerprint
     }
 
     /// A scanner with butter's default rules.
@@ -586,6 +600,22 @@ fn shannon_entropy(bytes: &[u8]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprints_follow_the_rules() {
+        let scanner = |disabled: &[&str]| {
+            let custom = Customization {
+                disabled: disabled.iter().map(|id| (*id).to_owned()).collect(),
+                ..Customization::default()
+            };
+            Scanner::new(RuleSet::default_rules().customize(custom).0).unwrap()
+        };
+        assert_eq!(scanner(&[]).fingerprint(), scanner(&[]).fingerprint());
+        assert_ne!(
+            scanner(&[]).fingerprint(),
+            scanner(&["github-pat"]).fingerprint()
+        );
+    }
 
     fn rule_ids(text: &str) -> Vec<String> {
         Scanner::default_rules()

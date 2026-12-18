@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 aho-corasick.workspace = true
+blake3.workspace = true
 regex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
