@@ -554,7 +554,7 @@ const MAX_RULES_PER_FILE: usize = 16;
 /// read and scanned again. Only findings are kept, never that a file looked
 /// clean: anyone who can write `.butter` can edit this, and an edit can then
 /// only add a warning or cause a rescan, never hide a secret. Entries name
-/// only rules the scanner has, for files still stored.
+/// only built-in rules the scanner has, for files still stored.
 struct FindingsCache {
     /// The cache's file name, from the scanner's fingerprint.
     name: String,
@@ -581,8 +581,13 @@ impl FindingsCache {
             let mut rules: Vec<String> = rules.split(',').map(str::to_owned).collect();
             rules.sort();
             rules.dedup();
+            // Built-in rules only: a custom rule's ID is whatever anyone
+            // who can write the config chose, so it could relabel a finding.
+            let built_in = butter_scan::Scanner::default_rules();
             let known = rules.len() <= MAX_RULES_PER_FILE
-                && rules.iter().all(|rule| scanner.has_rule(rule));
+                && rules
+                    .iter()
+                    .all(|rule| scanner.has_rule(rule) && built_in.has_rule(rule));
             if known && repo.store().contains(&id) {
                 found.insert(id, rules);
             }
@@ -649,8 +654,11 @@ impl FindingsCache {
             let Ok(other) = entry.file_name().to_str() else {
                 continue;
             };
+            // Other rules' caches, and temporary files a save left when it
+            // stopped partway.
             let is_cache = other.len() == 64 && other.bytes().all(|b| b.is_ascii_hexdigit());
-            if !is_cache || other == self.name {
+            let is_temporary = other.starts_with(".tmp-") && other != tmp;
+            if !(is_cache || is_temporary) || other == self.name {
                 continue;
             }
             let regular = rustix::fs::statat(&dir, other, AtFlags::SYMLINK_NOFOLLOW)
@@ -826,9 +834,15 @@ mod tests {
         let again = scan_leftovers(&repo, &events, &tree).unwrap();
         assert_eq!(again.leftovers[0].rules, ["generic-api-key"]);
         // ...and scans again if it doesn't, so an entry can't relabel one.
+        let stray = repo
+            .repo_dir()
+            .join(FINDINGS_DIR)
+            .join(".tmp-0123456789abcdef");
+        fs::write(&stray, "left by a crash").unwrap();
         fs::write(&files[0], format!("{} not-a-secret\n", secret.to_hex())).unwrap();
         let relabeled = scan_leftovers(&repo, &events, &tree).unwrap();
         assert_eq!(relabeled.leftovers, scan.leftovers);
+        assert!(!stray.exists());
 
         // Losing the cache only means scanning again.
         fs::remove_file(&files[0]).unwrap();
