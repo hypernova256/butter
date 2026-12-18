@@ -702,9 +702,12 @@ descendants, which nothing depends on, since sync uses bookmarks.
   its timeline until a reviewer removes the file.
 - `butter timeline` and `butter push` scan leftover files again each time,
   up to 1 MiB each, in parallel: 200 leftover versions of a 270 KB file take
-  about 50 ms on 32 cores, and about 490 ms on one. What they found isn't
-  cached, since a cache anyone can write could hide a secret from the
-  warnings. Files left by a timeline that push dropped
+  about 50 ms on 32 cores, and about 490 ms on one. Only files found to hold
+  a secret are remembered, in `.butter/leftover_findings/`, per rule set, so
+  they aren't scanned again; a cache of clean results anyone can write could
+  hide a secret from the warnings. An edit to it can add a false warning,
+  which keeps push from dropping that timeline, but `butter remove-file`
+  scans the file again before a reviewer signs. Files left by a timeline that push dropped
   before any of them had a finding stay in the store with nothing referring
   to them, until butter has garbage collection.
 - Text is scanned whole before it's cut to fit, the cut never goes through
