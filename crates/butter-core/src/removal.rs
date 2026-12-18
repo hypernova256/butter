@@ -504,16 +504,27 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
     }
 
     // Reading and scanning is most of the cost, and each file is separate.
+    // Files found to hold a secret before aren't scanned again.
     let scanner = repo.scanner();
+    let mut cache = FindingsCache::load(repo, scanner);
     let results: Vec<Option<Vec<String>>> = candidates
         .par_iter()
-        .map(
-            |(_, _, id)| match repo.store().read_blob_at_most(id, MAX_SCANNED_LEN) {
+        .map(|(_, _, id)| {
+            if let Some(rules) = cache.found.get(id) {
+                return Some(rules.clone());
+            }
+            match repo.store().read_blob_at_most(id, MAX_SCANNED_LEN) {
                 Ok(Some(contents)) => Some(rules_in(scanner, &contents)),
                 Ok(None) | Err(_) => None,
-            },
-        )
+            }
+        })
         .collect();
+    for ((_, _, id), rules) in candidates.iter().zip(&results) {
+        if let Some(rules) = rules.as_ref().filter(|rules| !rules.is_empty()) {
+            cache.remember(*id, rules);
+        }
+    }
+    cache.save();
     for ((event, path, object), rules) in candidates.into_iter().zip(results) {
         match rules {
             None => scan.unscanned += 1,
@@ -527,6 +538,117 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
         }
     }
     Ok(scan)
+}
+
+/// Where files found to hold a secret are remembered, per rule set.
+const FINDINGS_DIR: &str = "leftover_findings";
+
+/// The most files remembered, and the largest cache file read.
+const MAX_REMEMBERED: usize = 10_000;
+const MAX_FINDINGS_LEN: u64 = 4 << 20;
+
+/// Files a scan with the same rules found secrets in, so they needn't be
+/// read and scanned again. Only findings are kept, never that a file looked
+/// clean: anyone who can write `.butter` can edit this, and an edit can then
+/// only add a warning or cause a rescan, never hide a secret.
+struct FindingsCache {
+    path: PathBuf,
+    found: std::collections::HashMap<ObjectId, Vec<String>>,
+    changed: bool,
+}
+
+impl FindingsCache {
+    fn load(repo: &Repo, scanner: &butter_scan::Scanner) -> FindingsCache {
+        let name = blake3::Hash::from(scanner.fingerprint()).to_hex();
+        let path = repo.repo_dir().join(FINDINGS_DIR).join(name.as_str());
+        let mut found = std::collections::HashMap::new();
+        let text = read_small_file(&path).unwrap_or_default();
+        for line in text.lines().take(MAX_REMEMBERED) {
+            let Some((id, rules)) = line.split_once(' ') else {
+                continue;
+            };
+            let Some(id) = ObjectId::from_hex(id) else {
+                continue;
+            };
+            let rules: Vec<String> = rules.split(',').map(str::to_owned).collect();
+            if rules.iter().all(|rule| plain_rule_id(rule)) {
+                found.insert(id, rules);
+            }
+        }
+        FindingsCache {
+            path,
+            found,
+            changed: false,
+        }
+    }
+
+    fn remember(&mut self, id: ObjectId, rules: &[String]) {
+        let plain = rules.iter().all(|rule| plain_rule_id(rule));
+        if plain && self.found.len() < MAX_REMEMBERED && !self.found.contains_key(&id) {
+            self.found.insert(id, rules.to_vec());
+            self.changed = true;
+        }
+    }
+
+    /// Saves what's new, best effort: a lost cache only costs a rescan.
+    /// Caches for other rules are deleted, since nothing uses them again.
+    fn save(&self) {
+        if !self.changed {
+            return;
+        }
+        let Some(dir) = self.path.parent() else {
+            return;
+        };
+        if crate::repo::create_private_dir_all(dir).is_err() {
+            return;
+        }
+        let mut lines: Vec<String> = self
+            .found
+            .iter()
+            .map(|(id, rules)| format!("{} {}\n", id.to_hex(), rules.join(",")))
+            .collect();
+        lines.sort();
+        if butter_store::durable::write_atomic(&self.path, lines.concat().as_bytes()).is_err() {
+            return;
+        }
+        let Ok(others) = fs::read_dir(dir) else {
+            return;
+        };
+        for other in others.flatten() {
+            let name = other.file_name();
+            let is_cache = name.to_str().is_some_and(|name| {
+                name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+            if is_cache && other.path() != self.path {
+                let _ = fs::remove_file(other.path());
+            }
+        }
+    }
+}
+
+/// Whether a rule ID can be kept in the cache as it is.
+fn plain_rule_id(rule: &str) -> bool {
+    !rule.is_empty()
+        && rule.len() <= 128
+        && rule
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// Reads a regular file of at most [`MAX_FINDINGS_LEN`] bytes, never
+/// through a symlink.
+fn read_small_file(path: &Path) -> Option<String> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read;
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = fs::File::from(rustix::fs::open(path, flags, Mode::empty()).ok()?);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_FINDINGS_LEN).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 #[cfg(test)]
@@ -616,6 +738,66 @@ mod tests {
                 .all(|pair| pair[0].event < pair[1].event)
         );
         assert_eq!(scan.unscanned, 0);
+    }
+
+    /// A change whose timeline left one file with a secret and one without.
+    fn two_leftovers(dir: &Path) -> (Repo, Vec<Event>, ObjectId) {
+        let mut repo = Repo::init(dir, None).unwrap();
+        let token = ["ghp_8xZq2Lm4Rt7Vw1Ny5K", "b9Pc3Hd6Fj0Sg2Ue4A"].concat();
+        fs::write(dir.join("secret.env"), format!("TOKEN={token}\n")).unwrap();
+        fs::write(dir.join("plain.txt"), "nothing here\n").unwrap();
+        crate::working_copy::snapshot(&mut repo).unwrap();
+        fs::remove_file(dir.join("secret.env")).unwrap();
+        fs::remove_file(dir.join("plain.txt")).unwrap();
+        crate::working_copy::snapshot(&mut repo).unwrap();
+        let commit = repo
+            .read_commit(&repo.working_copy_commit_id().unwrap())
+            .unwrap();
+        let events = timeline::events(&repo, &commit.change_id).unwrap();
+        (repo, events, commit.tree)
+    }
+
+    fn cache_files(repo: &Repo) -> Vec<PathBuf> {
+        fs::read_dir(repo.repo_dir().join(FINDINGS_DIR))
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn findings_are_remembered_and_clean_files_never_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, events, tree) = two_leftovers(dir.path());
+        let scan = scan_leftovers(&repo, &events, &tree).unwrap();
+        assert_eq!(scan.leftovers.len(), 1);
+        let secret = scan.leftovers[0].object;
+
+        let files = cache_files(&repo);
+        assert_eq!(files.len(), 1);
+        let text = fs::read_to_string(&files[0]).unwrap();
+        assert_eq!(text, format!("{} github-pat\n", secret.to_hex()));
+
+        // The next scan takes the finding from the cache.
+        fs::write(&files[0], format!("{} remembered-rule\n", secret.to_hex())).unwrap();
+        let again = scan_leftovers(&repo, &events, &tree).unwrap();
+        assert_eq!(again.leftovers[0].rules, ["remembered-rule"]);
+
+        // Losing the cache only means scanning again.
+        fs::remove_file(&files[0]).unwrap();
+        let rescanned = scan_leftovers(&repo, &events, &tree).unwrap();
+        assert_eq!(rescanned.leftovers, scan.leftovers);
+    }
+
+    #[test]
+    fn a_cache_for_other_rules_is_ignored_and_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, events, tree) = two_leftovers(dir.path());
+        let stale = repo.repo_dir().join(FINDINGS_DIR).join("ab".repeat(32));
+        crate::repo::create_private_dir_all(stale.parent().unwrap()).unwrap();
+        fs::write(&stale, "garbage\n").unwrap();
+        let scan = scan_leftovers(&repo, &events, &tree).unwrap();
+        assert_eq!(scan.leftovers.len(), 1);
+        assert!(!stale.exists());
+        assert_eq!(cache_files(&repo).len(), 1);
     }
 
     #[test]
