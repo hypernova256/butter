@@ -40,7 +40,7 @@ pub enum Error {
 
 /// A rules file in the gitleaks format. Unknown keys are ignored, so
 /// existing gitleaks configs load.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct RuleSet {
     pub allowlist: Allowlist,
@@ -174,9 +174,10 @@ pub struct Scanner {
     keyword_rules: Vec<Vec<usize>>,
     /// Rules without keywords, which run on every text.
     always: Vec<usize>,
-    /// A hash of the rules, which differs for rules that could find
-    /// something different.
-    fingerprint: [u8; 32],
+    /// The rules it was made from, hashed for [`Scanner::fingerprint`] when
+    /// first asked, since most scanners never are.
+    source: RuleSet,
+    fingerprint: OnceLock<[u8; 32]>,
 }
 
 struct CompiledRule {
@@ -209,10 +210,7 @@ impl Scanner {
     /// whose regex doesn't compile then never matches. [`Scanner::check`]
     /// compiles them all.
     pub fn new(rules: RuleSet) -> Result<Scanner, Error> {
-        let fingerprint = *blake3::Hasher::new_derive_key("butter 2026 scan rules v1")
-            .update(format!("{rules:?}").as_bytes())
-            .finalize()
-            .as_bytes();
+        let source = rules.clone();
         let mut global_allowlists = vec![compile_allowlist(&rules.allowlist, "allowlist")?];
         for allowlist in &rules.allowlists {
             global_allowlists.push(compile_allowlist(allowlist, "allowlists")?);
@@ -265,14 +263,29 @@ impl Scanner {
             keywords,
             keyword_rules,
             always,
-            fingerprint,
+            source,
+            fingerprint: OnceLock::new(),
         })
     }
 
-    /// A hash of the rules this scanner was made with. Scanners with the same
-    /// fingerprint find the same things.
+    /// A hash of the rules this scanner was made with, and of this version
+    /// of the scanner. Scanners with the same fingerprint find the same
+    /// things.
     pub fn fingerprint(&self) -> [u8; 32] {
-        self.fingerprint
+        *self.fingerprint.get_or_init(|| {
+            let rules = &self.source;
+            *blake3::Hasher::new_derive_key("butter 2026 scan rules v1")
+                .update(env!("CARGO_PKG_VERSION").as_bytes())
+                .update(&[0])
+                .update(format!("{rules:?}").as_bytes())
+                .finalize()
+                .as_bytes()
+        })
+    }
+
+    /// Whether one of the rules has this ID.
+    pub fn has_rule(&self, id: &str) -> bool {
+        self.rules.iter().any(|rule| rule.id == id)
     }
 
     /// A scanner with butter's default rules.
