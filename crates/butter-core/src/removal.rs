@@ -524,7 +524,7 @@ pub fn scan_leftovers(repo: &Repo, events: &[Event], tree: &ObjectId) -> Result<
             cache.remember(*id, rules);
         }
     }
-    cache.save();
+    cache.save(repo);
     for ((event, path, object), rules) in candidates.into_iter().zip(results) {
         match rules {
             None => scan.unscanned += 1,
@@ -547,22 +547,30 @@ const FINDINGS_DIR: &str = "leftover_findings";
 const MAX_REMEMBERED: usize = 10_000;
 const MAX_FINDINGS_LEN: u64 = 4 << 20;
 
+/// The most rules kept per file.
+const MAX_RULES_PER_FILE: usize = 16;
+
 /// Files a scan with the same rules found secrets in, so they needn't be
 /// read and scanned again. Only findings are kept, never that a file looked
 /// clean: anyone who can write `.butter` can edit this, and an edit can then
-/// only add a warning or cause a rescan, never hide a secret.
+/// only add a warning or cause a rescan, never hide a secret. Entries name
+/// only rules the scanner has, for files still stored.
 struct FindingsCache {
-    path: PathBuf,
+    /// The cache's file name, from the scanner's fingerprint.
+    name: String,
     found: std::collections::HashMap<ObjectId, Vec<String>>,
     changed: bool,
 }
 
 impl FindingsCache {
     fn load(repo: &Repo, scanner: &butter_scan::Scanner) -> FindingsCache {
-        let name = blake3::Hash::from(scanner.fingerprint()).to_hex();
-        let path = repo.repo_dir().join(FINDINGS_DIR).join(name.as_str());
+        let name = blake3::Hash::from(scanner.fingerprint())
+            .to_hex()
+            .to_string();
         let mut found = std::collections::HashMap::new();
-        let text = read_small_file(&path).unwrap_or_default();
+        let text = open_findings_dir(repo, false)
+            .and_then(|dir| read_small_file(&dir, &name))
+            .unwrap_or_default();
         for line in text.lines().take(MAX_REMEMBERED) {
             let Some((id, rules)) = line.split_once(' ') else {
                 continue;
@@ -570,21 +578,28 @@ impl FindingsCache {
             let Some(id) = ObjectId::from_hex(id) else {
                 continue;
             };
-            let rules: Vec<String> = rules.split(',').map(str::to_owned).collect();
-            if rules.iter().all(|rule| plain_rule_id(rule)) {
+            let mut rules: Vec<String> = rules.split(',').map(str::to_owned).collect();
+            rules.sort();
+            rules.dedup();
+            let known = rules.len() <= MAX_RULES_PER_FILE
+                && rules.iter().all(|rule| scanner.has_rule(rule));
+            if known && repo.store().contains(&id) {
                 found.insert(id, rules);
             }
         }
         FindingsCache {
-            path,
+            name,
             found,
             changed: false,
         }
     }
 
     fn remember(&mut self, id: ObjectId, rules: &[String]) {
-        let plain = rules.iter().all(|rule| plain_rule_id(rule));
-        if plain && self.found.len() < MAX_REMEMBERED && !self.found.contains_key(&id) {
+        let storable = rules.len() <= MAX_RULES_PER_FILE
+            && rules
+                .iter()
+                .all(|rule| !rule.is_empty() && !rule.contains([',', ' ', '\n', '\r']));
+        if storable && self.found.len() < MAX_REMEMBERED && !self.found.contains_key(&id) {
             self.found.insert(id, rules.to_vec());
             self.changed = true;
         }
@@ -592,57 +607,86 @@ impl FindingsCache {
 
     /// Saves what's new, best effort: a lost cache only costs a rescan.
     /// Caches for other rules are deleted, since nothing uses them again.
-    fn save(&self) {
+    /// Everything goes through the directory, opened without following a
+    /// symlink, so nothing outside it is written or deleted.
+    fn save(&self, repo: &Repo) {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+
         if !self.changed {
             return;
         }
-        let Some(dir) = self.path.parent() else {
+        let Some(dir) = open_findings_dir(repo, true) else {
             return;
         };
-        if crate::repo::create_private_dir_all(dir).is_err() {
-            return;
-        }
         let mut lines: Vec<String> = self
             .found
             .iter()
             .map(|(id, rules)| format!("{} {}\n", id.to_hex(), rules.join(",")))
             .collect();
         lines.sort();
-        if butter_store::durable::write_atomic(&self.path, lines.concat().as_bytes()).is_err() {
-            return;
-        }
-        let Ok(others) = fs::read_dir(dir) else {
+
+        let tmp = format!(".tmp-{}", butter_store::durable::random_name());
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let Ok(file) = rustix::fs::openat(&dir, tmp.as_str(), flags, Mode::from_raw_mode(0o600))
+        else {
             return;
         };
-        for other in others.flatten() {
-            let name = other.file_name();
-            let is_cache = name.to_str().is_some_and(|name| {
-                name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
-            });
-            if is_cache && other.path() != self.path {
-                let _ = fs::remove_file(other.path());
+        let mut file = fs::File::from(file);
+        let written = std::io::Write::write_all(&mut file, lines.concat().as_bytes());
+        drop(file);
+        if written.is_err()
+            || rustix::fs::renameat(&dir, tmp.as_str(), &dir, self.name.as_str()).is_err()
+        {
+            let _ = rustix::fs::unlinkat(&dir, tmp.as_str(), AtFlags::empty());
+            return;
+        }
+
+        let Ok(entries) = rustix::fs::Dir::read_from(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(other) = entry.file_name().to_str() else {
+                continue;
+            };
+            let is_cache = other.len() == 64 && other.bytes().all(|b| b.is_ascii_hexdigit());
+            if !is_cache || other == self.name {
+                continue;
+            }
+            let regular = rustix::fs::statat(&dir, other, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile);
+            if regular {
+                let _ = rustix::fs::unlinkat(&dir, other, AtFlags::empty());
             }
         }
     }
 }
 
-/// Whether a rule ID can be kept in the cache as it is.
-fn plain_rule_id(rule: &str) -> bool {
-    !rule.is_empty()
-        && rule.len() <= 128
-        && rule
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+/// Opens the findings directory, never through a symlink, creating it
+/// first if `create`.
+fn open_findings_dir(repo: &Repo, create: bool) -> Option<rustix::fd::OwnedFd> {
+    use rustix::fs::{CWD, Mode, OFlags};
+
+    let path = repo.repo_dir().join(FINDINGS_DIR);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match rustix::fs::openat(CWD, &path, flags, Mode::empty()) {
+        Ok(dir) => Some(dir),
+        Err(rustix::io::Errno::NOENT) if create => {
+            rustix::fs::mkdirat(CWD, &path, Mode::from_raw_mode(0o700)).ok()?;
+            rustix::fs::openat(CWD, &path, flags, Mode::empty()).ok()
+        }
+        Err(_) => None,
+    }
 }
 
-/// Reads a regular file of at most [`MAX_FINDINGS_LEN`] bytes, never
-/// through a symlink.
-fn read_small_file(path: &Path) -> Option<String> {
+/// Reads a regular file of at most [`MAX_FINDINGS_LEN`] bytes in `dir`,
+/// never through a symlink.
+fn read_small_file(dir: &rustix::fd::OwnedFd, name: &str) -> Option<String> {
     use rustix::fs::{Mode, OFlags};
     use std::io::Read;
 
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = fs::File::from(rustix::fs::open(path, flags, Mode::empty()).ok()?);
+    let file = fs::File::from(rustix::fs::openat(dir, name, flags, Mode::empty()).ok()?);
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -776,10 +820,15 @@ mod tests {
         let text = fs::read_to_string(&files[0]).unwrap();
         assert_eq!(text, format!("{} github-pat\n", secret.to_hex()));
 
-        // The next scan takes the finding from the cache.
-        fs::write(&files[0], format!("{} remembered-rule\n", secret.to_hex())).unwrap();
+        // The next scan takes the finding from the cache, if it names
+        // rules the scanner has...
+        fs::write(&files[0], format!("{} generic-api-key\n", secret.to_hex())).unwrap();
         let again = scan_leftovers(&repo, &events, &tree).unwrap();
-        assert_eq!(again.leftovers[0].rules, ["remembered-rule"]);
+        assert_eq!(again.leftovers[0].rules, ["generic-api-key"]);
+        // ...and scans again if it doesn't, so an entry can't relabel one.
+        fs::write(&files[0], format!("{} not-a-secret\n", secret.to_hex())).unwrap();
+        let relabeled = scan_leftovers(&repo, &events, &tree).unwrap();
+        assert_eq!(relabeled.leftovers, scan.leftovers);
 
         // Losing the cache only means scanning again.
         fs::remove_file(&files[0]).unwrap();
@@ -798,6 +847,21 @@ mod tests {
         assert_eq!(scan.leftovers.len(), 1);
         assert!(!stale.exists());
         assert_eq!(cache_files(&repo).len(), 1);
+    }
+
+    #[test]
+    fn a_symlinked_cache_directory_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, events, tree) = two_leftovers(dir.path());
+        let elsewhere = tempfile::tempdir().unwrap();
+        let bystander = elsewhere.path().join("cd".repeat(32));
+        fs::write(&bystander, "someone else's").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), repo.repo_dir().join(FINDINGS_DIR)).unwrap();
+
+        let scan = scan_leftovers(&repo, &events, &tree).unwrap();
+        assert_eq!(scan.leftovers.len(), 1);
+        assert!(bystander.exists());
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 1);
     }
 
     #[test]
