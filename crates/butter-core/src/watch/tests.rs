@@ -409,6 +409,9 @@ fn the_watcher_leaves_recording_edits_to_active_hooks() {
     );
 }
 
+// Only a watch per directory can fail on an unreadable one, as on Linux;
+// FSEvents watches the whole tree with one stream.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_unreadable_directory_is_listed_in_every_answer_instead_of_stopping_the_watcher() {
     use std::os::unix::fs::PermissionsExt;
@@ -462,6 +465,7 @@ fn a_watcher_that_starts_clears_earlier_failures() {
 }
 
 /// A watched workspace with `files` written before the watcher starts.
+#[cfg(target_os = "linux")]
 fn watched_with(files: &[(&str, &str)]) -> Watched {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
@@ -481,6 +485,7 @@ fn watched_with(files: &[(&str, &str)]) -> Watched {
     watched
 }
 
+#[cfg(target_os = "linux")]
 impl Watched {
     /// Every change so far, and the token after them.
     fn settle(&self, token: &Token) -> Token {

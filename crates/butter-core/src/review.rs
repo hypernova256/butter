@@ -907,14 +907,13 @@ mod tests {
         fs::write(&file, forged).unwrap();
         fs::write(changes_dir.join("junk"), "junk").unwrap();
         // A pipe would block a plain read forever.
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            changes_dir.join("pipe"),
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-            0,
-        )
-        .unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(changes_dir.join("pipe"))
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(reviewed_by(&setup, &commit).is_empty());
     }
 
